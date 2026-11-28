@@ -26,9 +26,10 @@ use tokio::net::TcpStream;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
+use tracing::warn;
 
 pub use self::dial::Local;
-use self::proxy::Proxy;
+use self::proxy::{Kind, Proxy};
 
 /// 与官方客户端相同的连接时限。连上、过代理、TLS 握手都算在里面。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,11 +42,18 @@ const MAX_REDIRECTS: usize = 20;
 pub struct FetchError {
     reason: String,
     status: Option<u16>,
+    /// 连接没有建起来，请求还没发出去。
+    unreached: bool,
 }
 
 impl FetchError {
     fn new(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into(), status: None }
+        Self { reason: reason.into(), status: None, unreached: false }
+    }
+
+    /// 建连接的时候出的岔子。
+    fn while_connecting(error: io::Error) -> Self {
+        Self { unreached: true, ..Self::from(error) }
     }
 
     /// 对方用来拒绝这次请求的 HTTP 状态码；因为别的缘故没成时是 None。
@@ -232,7 +240,7 @@ impl Fetcher {
 
     /// 发起一次 GET，对方的响应头回来后返回。与官方客户端一样，不声明正文长度的响应不收。
     ///
-    /// via_proxy 表示有图片代理时走代理。
+    /// via_proxy 表示有图片代理时走代理；与 hath-rust 一样，经代理连不上就直接去。
     pub async fn get(
         &self,
         url: &str,
@@ -241,13 +249,23 @@ impl Fetcher {
         via_proxy: bool,
     ) -> Result<Incoming, FetchError> {
         let deadline = Instant::now() + limits.total;
-        let proxy = self.proxy.as_ref().filter(|_| via_proxy);
+        let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
         let mut target = Target::parse(url)?;
         for _ in 0..=MAX_REDIRECTS {
-            let exchange = self.exchange(&target, headers, proxy, limits.stall);
-            let (response, driver) = timeout_at(deadline, exchange)
-                .await
-                .map_err(|_| FetchError::new("the request took too long"))??;
+            let (response, driver) = loop {
+                let exchange = self.exchange(&target, headers, proxy, limits.stall);
+                let exchanged = timeout_at(deadline, exchange)
+                    .await
+                    .map_err(|_| FetchError::new("the request took too long"))?;
+                match exchanged {
+                    Err(error) if error.unreached && proxy.take().is_some() => {
+                        warn!(
+                            "Could not connect through the proxy ({error}); connecting directly."
+                        );
+                    }
+                    exchanged => break exchanged?,
+                }
+            };
             if let Some(next) = target.redirected(&response) {
                 target = next;
                 continue;
@@ -255,7 +273,10 @@ impl Fetcher {
             let status = response.status();
             if !status.is_success() {
                 let reason = format!("the remote host answered {status}");
-                return Err(FetchError { reason, status: Some(status.as_u16()) });
+                return Err(FetchError {
+                    status: Some(status.as_u16()),
+                    ..FetchError::new(reason)
+                });
             }
             let length = response
                 .headers()
@@ -276,8 +297,14 @@ impl Fetcher {
         proxy: Option<&Proxy>,
         stall: Duration,
     ) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError> {
-        let absolute = !target.secure && matches!(proxy, Some(Proxy::Http(..)));
-        let request = target.request(headers, absolute)?;
+        // 明文的请求是整个交给 HTTP 代理去转发的：地址要写全，它要认证的话凭据也写在请求里
+        let forwarder = proxy.filter(|proxy| !target.secure && proxy.kind == Kind::Http);
+        let authorization = forwarder.and_then(Proxy::authorization);
+        let mut headers = headers.to_vec();
+        if let Some(authorization) = &authorization {
+            headers.push(("Proxy-Authorization", authorization));
+        }
+        let request = target.request(&headers, forwarder.is_some())?;
         if !target.secure {
             let stream = within(CONNECT_TIMEOUT, self.reach(target, proxy)).await?;
             return converse(stream, request, stall).await;
@@ -293,29 +320,27 @@ impl Fetcher {
     /// 连到目标：直连，或者经图片代理。
     async fn reach(&self, target: &Target, proxy: Option<&Proxy>) -> io::Result<TcpStream> {
         let (host, port) = (target.host.as_str(), target.port);
-        match proxy {
-            None => dial::dial(host, port, self.local).await,
-            Some(Proxy::Socks(proxy_host, proxy_port)) => {
-                let mut stream = dial::dial(proxy_host, *proxy_port, self.local).await?;
-                proxy::socks5(&mut stream, host, port).await?;
-                Ok(stream)
-            }
-            Some(Proxy::Http(proxy_host, proxy_port)) => {
-                let mut stream = dial::dial(proxy_host, *proxy_port, self.local).await?;
-                // 明文的请求直接交给代理转发，用不着隧道
-                if target.secure {
-                    proxy::tunnel(&mut stream, host, port).await?;
-                }
-                Ok(stream)
-            }
+        let Some(proxy) = proxy else {
+            return dial::dial(host, port, self.local).await;
+        };
+        let mut stream = dial::dial(&proxy.host, proxy.port, self.local).await?;
+        match proxy.kind {
+            Kind::Socks => proxy.socks5(&mut stream, host, port).await?,
+            Kind::Http if target.secure => proxy.tunnel(&mut stream, host, port).await?,
+            // 明文的请求直接交给代理转发，用不着隧道
+            Kind::Http => {}
         }
+        Ok(stream)
     }
 }
 
 /// 连接要在 limit 之内建好。
-async fn within<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = io::Result<T>>,
+) -> Result<T, FetchError> {
     let late = || io::Error::new(io::ErrorKind::TimedOut, "connecting took too long");
-    timeout(limit, work).await.unwrap_or_else(|_| Err(late()))
+    timeout(limit, work).await.unwrap_or_else(|_| Err(late())).map_err(FetchError::while_connecting)
 }
 
 /// 在一条连好的连接上发出请求，等对方的响应头。
@@ -513,6 +538,25 @@ mod tests {
         let heads = heads.lock().unwrap();
         assert_eq!(heads[0], "CONNECT localhost:8443 HTTP/1.1\r\nHost: localhost:8443\r\n\r\n");
         assert!(heads[1].starts_with("GET /x HTTP/1.1\r\nHost: localhost:8443\r\n"));
+    }
+
+    #[tokio::test]
+    async fn the_proxy_s_user_name_and_password_go_with_the_tunnel_and_not_into_it() {
+        let (roots, acceptor) = identity();
+        let (port, heads) = serve(acceptor, true).await;
+        let proxy = format!("http://user:pass@127.0.0.1:{port}");
+        let fetcher = Fetcher::trusting(roots, Some(&proxy), Local::default()).unwrap();
+
+        let body = fetch(&fetcher, "https://localhost:8443/x").await.unwrap();
+
+        assert_eq!(body, b"secret");
+        let heads = heads.lock().unwrap();
+        assert_eq!(
+            heads[0],
+            "CONNECT localhost:8443 HTTP/1.1\r\nHost: localhost:8443\r\n\
+             Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
+        );
+        assert!(!heads[1].contains("Proxy-Authorization"), "{}", heads[1]);
     }
 
     #[tokio::test]

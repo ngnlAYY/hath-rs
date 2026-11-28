@@ -21,6 +21,7 @@ hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
 
+base64 = "0.23.1"
 bytes = "1"
 fastrand = "2.5.0"
 fs4 = { version = "1.1.0", default-features = false }

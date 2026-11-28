@@ -339,6 +339,7 @@ dependencies = [
 name = "hath-fetch"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "hath-protocol",
  "hyper",
@@ -347,6 +348,7 @@ dependencies = [
  "rustls",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots",
 ]
 

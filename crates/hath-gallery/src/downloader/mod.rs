@@ -230,7 +230,8 @@ impl Downloader {
     /// 把 source 下载到 path，返回内容的 SHA-1；同一个地址失败了就再试，总共最多三次。
     async fn fetch(&self, source: &str, path: &Path, via_proxy: bool) -> Option<String> {
         for attempt in 1..=FETCH_ATTEMPTS {
-            match self.fetch_once(source, path, via_proxy).await {
+            // 与 hath-rust 一样，最后一次不走代理：也许毛病就出在它身上
+            match self.fetch_once(source, path, via_proxy && attempt < FETCH_ATTEMPTS).await {
                 Ok(digest) => return Some(digest),
                 Err(failure) => {
                     warn!(
@@ -408,7 +409,58 @@ fn host_of(url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hath_fetch::Local;
+    use hath_protocol::sign::sha1_hex;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    /// 一台假服务器：不管问什么都答复 response。返回它的地址，和它被问了几回。
+    async fn answering(response: &'static str) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counting = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                counting.fetch_add(1, Ordering::SeqCst);
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (address, asked)
+    }
+
+    #[tokio::test]
+    async fn the_last_try_at_a_file_passes_the_proxy_by() {
+        let (source, _) = answering("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage").await;
+        let (proxy, forwarded) =
+            answering("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let credentials = Credentials::new(12345, "abcdefghij0123456789").unwrap();
+        let proxy = format!("http://{proxy}");
+        let fetcher = Arc::new(Fetcher::new(Some(&proxy), Local::default()).unwrap());
+        // 下载一个文件用不着问服务器，所以这个 RpcClient 谁也不会去连
+        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+        let downloader =
+            Downloader { credentials, settings, rpc, fetcher, download_dir: dir.path().to_owned() };
+        let path = dir.path().join("page");
+
+        let digest = downloader.fetch(&format!("http://{source}/page"), &path, true).await;
+
+        assert_eq!(digest, Some(sha1_hex("page")));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "page");
+        assert_eq!(forwarded.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn the_host_is_what_failures_are_reported_by() {

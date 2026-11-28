@@ -39,7 +39,12 @@ Network:
   --disable-download-bwm     Do not limit the gallery download speed
   --disable-server-header    Do not send the Server header, by which scanners
                              would tell that this is an H@H client
-  --image-proxy-host=HOST    Fetch files from upstream through this proxy
+  --proxy=URL                Fetch files from upstream through this proxy:
+                             socks5://[USER:PASSWORD@]HOST:PORT or http://...
+                             When it cannot be reached, and on the last try of
+                             a download, the client connects directly
+  --image-proxy-host=HOST    The same proxy, the way the official client names
+                             it; --proxy takes precedence
   --image-proxy-type=TYPE    socks (default) or http
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
   --dscp=N                   Mark the packets of every connection that leaves
@@ -111,6 +116,8 @@ pub struct Options {
     pub log_dir: PathBuf,
     /// 控制台上略去几级日志。
     pub quiet: u8,
+    /// --proxy 给的图片代理的地址。
+    proxy: Option<String>,
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
@@ -142,6 +149,7 @@ impl Default for Options {
             download_dir: PathBuf::from("download"),
             log_dir: PathBuf::from("log"),
             quiet: 0,
+            proxy: None,
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
@@ -170,6 +178,7 @@ impl Options {
             // 不带值的 --quiet 是略去一级
             "quiet" if value == "true" => self.quiet = 1,
             "quiet" => self.quiet = value.parse().map_err(|_| ApplyError::Invalid)?,
+            "proxy" => self.proxy = Some(value.to_owned()),
             "image_proxy_host" => self.image_proxy_host = Some(value.to_ascii_lowercase()),
             "image_proxy_type" => {
                 self.image_proxy_kind = match value.to_ascii_lowercase().as_str() {
@@ -210,6 +219,9 @@ impl Options {
 
     /// 图片代理的地址；没有设置时是 None。
     pub fn image_proxy(&self) -> Option<String> {
+        if self.proxy.is_some() {
+            return self.proxy.clone();
+        }
         let host = self.image_proxy_host.as_deref()?;
         let (scheme, default_port) = match self.image_proxy_kind {
             // 域名交给代理去解析：要靠代理才连得上的地方，本地的解析结果多半也靠不住
@@ -336,6 +348,12 @@ mod tests {
             ])
             .as_deref(),
             Some("socks5h://10.0.0.1:9050")
+        );
+        // hath-rust 的写法给的是整个地址，两种都给了就听它的
+        assert_eq!(
+            proxy(&["--proxy=socks5://User:Pass@Proxy.Local:1080", "--image-proxy-host=10.0.0.1"])
+                .as_deref(),
+            Some("socks5://User:Pass@Proxy.Local:1080")
         );
     }
 

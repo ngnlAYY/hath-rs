@@ -104,18 +104,26 @@ struct Fixture {
     start_downloader: Arc<Notify>,
 }
 
-/// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
-async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
-    bind_naming(cache_dir, files, rpc, true).await
+/// 启动服务时，个别测试要另作安排的地方。
+struct Setup {
+    /// 响应里报不报自己是什么服务器。
+    server_header: bool,
+    /// 图片代理的地址。
+    proxy: Option<String>,
 }
 
-/// 与 bind 一样；server_header 是响应里报不报自己是什么服务器。
-async fn bind_naming(
-    cache_dir: &Path,
-    files: &[HvFile],
-    rpc: SocketAddr,
-    server_header: bool,
-) -> Fixture {
+impl Default for Setup {
+    fn default() -> Self {
+        Self { server_header: true, proxy: None }
+    }
+}
+
+/// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
+async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    bind_with(cache_dir, files, rpc, Setup::default()).await
+}
+
+async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: Setup) -> Fixture {
     let ranges: Vec<String> =
         files.iter().map(|file| format!("{:04x}", file.static_range())).collect();
     let mut settings = Settings::default();
@@ -125,7 +133,7 @@ async fn bind_naming(
     let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+    let fetcher = Arc::new(Fetcher::new(setup.proxy.as_deref(), Local::default()).unwrap());
     let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
 
     let (certificate, p12) = issue();
@@ -140,7 +148,7 @@ async fn bind_naming(
         fetcher,
         temp_dir: temp.path().to_owned(),
         start_downloader: start_downloader.clone(),
-        server_header,
+        server_header: setup.server_header,
     };
     let server = Server::start(listener, &p12, context).unwrap();
     Fixture { server, certificate, temp, start_downloader }
@@ -270,7 +278,8 @@ async fn a_cached_file_is_sent_with_the_official_headers() {
 async fn the_server_does_not_name_itself_when_told_not_to() {
     let dir = tempfile::tempdir().unwrap();
     let file = store(dir.path(), "0123456789");
-    let fixture = bind_naming(dir.path(), &[file], rpc_elsewhere().await, false).await;
+    let setup = Setup { server_header: false, ..Setup::default() };
+    let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
     fixture.server.allow_normal_connections();
 
     let reply = get(&fixture, &file_url(&file)).await;
@@ -534,6 +543,47 @@ async fn visitors_asking_for_the_same_missing_file_share_one_download() {
     downloads_settled(&fixture).await;
     assert_eq!(fs::read_to_string(&path).unwrap(), content);
     assert_eq!(asked.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_download_that_keeps_breaking_off_through_the_proxy_is_finished_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let path = file.local_path(dir.path());
+    let upstream = rpc_answering(content.clone().into_bytes()).await;
+    let source = format!("http://{upstream}/whatever");
+    // 这个代理每一回都只转过来前一半就挂断
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let (counting, half) = (forwarded.clone(), content[..100_000].to_owned());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            counting.fetch_add(1, Ordering::SeqCst);
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n{half}");
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let setup = Setup { proxy: Some(proxy), ..Setup::default() };
+    let rpc = rpc_answering(signed(&[&source])).await;
+    let fixture = bind_with(dir.path(), &[file], rpc, setup).await;
+    fixture.server.allow_normal_connections();
+    fs::remove_file(&path).unwrap();
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.text(), content);
+    downloads_settled(&fixture).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    // 经代理试了两回，最后一回是直接去的
+    assert_eq!(forwarded.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

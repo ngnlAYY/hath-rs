@@ -183,7 +183,7 @@ impl Job {
             StatusCode::INTERNAL_SERVER_ERROR
         };
         for index in 0..self.sources.len() {
-            match self.request(index).await {
+            match self.request(index, true).await {
                 Ok(incoming) => {
                     let (relayed, temp, transfer) = self.begin().await.map_err(|error| {
                         warn!("Could not create a temporary file for {file}: {error}");
@@ -202,11 +202,11 @@ impl Job {
         Err(status)
     }
 
-    /// 向第 index 个来源要这个文件；对方声明的长度不对就不要。
-    async fn request(&self, index: usize) -> Result<Incoming, Failure> {
+    /// 向第 index 个来源要这个文件；对方声明的长度不对就不要。via_proxy 是有图片代理时走不走它。
+    async fn request(&self, index: usize, via_proxy: bool) -> Result<Incoming, Failure> {
         let headers = [("Hath-Request", self.signature.as_str())];
         let incoming =
-            self.shared.fetcher.get(&self.sources[index], &headers, LIMITS, true).await?;
+            self.shared.fetcher.get(&self.sources[index], &headers, LIMITS, via_proxy).await?;
         let length = incoming.length();
         if length > self.shared.settings.read().max_allowed_filesize {
             return Err(Failure::TooLarge(length));
@@ -277,7 +277,8 @@ impl Job {
                     Some(incoming) => incoming,
                     None => {
                         let index = (first_index + attempt) % self.sources.len();
-                        self.request(index).await?
+                        // 与 hath-rust 一样，最后一次不走代理：也许毛病就出在它身上
+                        self.request(index, attempt + 1 < ATTEMPTS).await?
                     }
                 };
                 transfer.absorb(incoming).await

@@ -277,6 +277,57 @@ async fn a_socks_proxy_is_given_the_name_to_look_up() {
 }
 
 #[tokio::test]
+async fn a_socks_proxy_is_given_the_user_name_and_password_it_asks_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut greeting = [0; 4];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 2, 0, 2]);
+        socket.write_all(&[5, 2]).await.unwrap();
+
+        // 用户名和口令各带着自己的长度
+        let mut login = [0; 11];
+        socket.read_exact(&mut login).await.unwrap();
+        socket.write_all(&[1, 0]).await.unwrap();
+
+        let mut request = [0; 10];
+        socket.read_exact(&mut request).await.unwrap();
+        socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        read_head(&mut socket).await;
+        socket.write_all(ok("through socks").as_bytes()).await.unwrap();
+        (login, request)
+    });
+    let proxy = format!("socks5://user:p%40ss@{proxy}");
+    let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
+
+    let incoming = fetcher.get("http://192.0.2.1:8080/x", &[], LIMITS, true).await.unwrap();
+
+    assert_eq!(body(incoming).await.unwrap(), "through socks");
+    let (login, request) = serving.await.unwrap();
+    assert_eq!(&login, b"\x01\x04user\x04p@ss");
+    assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 1, 0x1f, 0x90]);
+}
+
+#[tokio::test]
+async fn an_http_proxy_is_given_the_user_name_and_password_with_the_request() {
+    let (proxy, requests) = answering(|_| ok("through the proxy")).await;
+    let proxy = format!("http://user:pass@{proxy}");
+    let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
+
+    let incoming = fetcher.get("http://files.example/x", &[], LIMITS, true).await.unwrap();
+
+    assert_eq!(body(incoming).await.unwrap(), "through the proxy");
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests[0].contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[tokio::test]
 async fn an_http_proxy_is_asked_for_the_whole_address() {
     let (proxy, requests) = answering(|_| ok("through the proxy")).await;
     let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap();
@@ -296,12 +347,58 @@ async fn an_http_proxy_is_asked_for_the_whole_address() {
 #[tokio::test]
 async fn the_proxy_is_passed_by_when_the_caller_says_so() {
     let (server, _) = answering(|_| ok("direct")).await;
-    let proxy = format!("socks5h://127.0.0.1:{}", closed_port().await);
-    let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
+    let (proxy, _) = answering(|_| ok("through the proxy")).await;
+    let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap();
     let url = format!("http://{server}/");
 
-    assert!(fetcher.get(&url, &[], LIMITS, true).await.is_err());
+    let through = fetcher.get(&url, &[], LIMITS, true).await.unwrap();
+    assert_eq!(body(through).await.unwrap(), "through the proxy");
     assert_eq!(body(fetcher.get(&url, &[], LIMITS, false).await.unwrap()).await.unwrap(), "direct");
+}
+
+#[tokio::test]
+async fn a_proxy_that_cannot_be_reached_is_passed_by() {
+    let (server, requests) = answering(|_| ok("direct")).await;
+    let url = format!("http://{server}/x");
+    // 一个没有人在听，一个连得上却不肯往下连
+    let gone = format!("http://127.0.0.1:{}", closed_port().await);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unwilling = format!("socks5://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            socket.write_all(&[5, 0xff]).await.unwrap();
+        }
+    });
+
+    for proxy in [gone, unwilling] {
+        let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
+        let incoming = fetcher.get(&url, &[], LIMITS, true).await.unwrap();
+        assert_eq!(body(incoming).await.unwrap(), "direct", "{proxy}");
+    }
+    // 直接去的时候，请求是照直接去的样子写的
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().all(|head| head.starts_with("GET /x HTTP/1.1\r\n")), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_host_that_refuses_is_not_asked_again_without_the_proxy() {
+    let (server, requests) = answering(|_| "HTTP/1.1 404 Not Found\r\n\r\n".to_owned()).await;
+    let (proxy, forwarded) = serve(move |_, mut socket| async move {
+        let refusal = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+        socket.write_all(refusal.as_bytes()).await.unwrap();
+    })
+    .await;
+    let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap();
+
+    let error = fetcher.get(&format!("http://{server}/"), &[], LIMITS, true).await.err().unwrap();
+
+    // 代理是连上了的：它转达的拒绝就是答复
+    assert_eq!(error.status(), Some(502));
+    assert_eq!(forwarded.lock().unwrap().len(), 1);
+    assert!(requests.lock().unwrap().is_empty());
 }
 
 #[test]
