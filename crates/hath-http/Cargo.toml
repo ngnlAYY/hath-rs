@@ -3,7 +3,9 @@ name = "hath-http"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
+description = "HTTPS server of the Hentai@Home client"
 
 [dependencies]
 fastrand.workspace = true
@@ -27,3 +29,7 @@ tracing.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+# 照工作区统一的 lint 来，不在单个包里放宽。
+workspace = true

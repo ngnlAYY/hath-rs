@@ -111,7 +111,7 @@ impl Route {
         let (port, lifetime) = (config.port, config.lifetime());
         let gateway = gateway::default_gateway();
         let natpmp_gateway =
-            config.natpmp_gateway.or(gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
+            config.natpmp_gateway.or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
         let natpmp = match natpmp_gateway {
             Some(gateway) => match natpmp::map(gateway, port, lifetime).await {
                 Ok(()) => return Ok(Self::NatPmp(gateway)),

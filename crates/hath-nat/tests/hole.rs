@@ -1,6 +1,9 @@
 //! 在回环上演一遍：假的 STUN 服务器把看到的对端地址报回来，假的 HTTP 服务器答复 HEAD。
 //! 回环上没有 NAT，所以“公网地址”就是 127.0.0.1 加上本地端口。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};

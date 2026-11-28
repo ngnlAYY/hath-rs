@@ -7,6 +7,9 @@
 //!   就够了；路由器外面还隔着运营商的 NAT 时，洞打在外面那一层上，转发让自家的路由器放行
 //!   从洞里进来的连接。
 
+// 测试里的断言直接解包；这条豁免只在测试构建里生效，生产构建照工作区的 lint 拒绝 unwrap/expect。
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
 mod forward;
 mod gateway;
 mod hole;

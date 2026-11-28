@@ -123,7 +123,7 @@ impl Settings {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
             "server_time" => {
-                self.server_time_delta = parse::<i64>(value)?.saturating_sub(unix_now())
+                self.server_time_delta = parse::<i64>(value)?.saturating_sub(unix_now());
             }
             "rpc_server_port" => self.rpc_port = parse(value)?,
             "rpc_server_ip" => {

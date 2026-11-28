@@ -3,7 +3,9 @@ name = "hath-cache"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
+description = "On-disk file cache of the Hentai@Home client"
 
 [dependencies]
 hath-protocol.workspace = true
@@ -14,3 +16,7 @@ tracing.workspace = true
 [dev-dependencies]
 hex.workspace = true
 tempfile.workspace = true
+
+[lints]
+# 照工作区统一的 lint 来，不在单个包里放宽。
+workspace = true

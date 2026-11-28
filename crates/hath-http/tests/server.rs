@@ -4,6 +4,9 @@
 //! rpc_server_ip 写的是不是这个地址。RPC 服务器总是设成本机上的某个地址，这样 RpcClient
 //! 无论如何都不会去连真实的服务器。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs::{self, File};
 use std::io;
 use std::net::SocketAddr;

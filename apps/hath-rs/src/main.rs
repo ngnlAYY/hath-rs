@@ -3,6 +3,12 @@
 //! 协议行为以官方 Java 客户端 1.6.6 (Build 181) 为准；本项目由其源码衍生
 //! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
 
+// 测试里的断言直接解包；这条豁免只在测试构建里生效，生产构建照工作区的 lint 拒绝 unwrap/expect。
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+// 二进制 crate 里从没用过的 pub 条目不在默认的 dead_code 检查之内。测试构建的入口是测试框架，
+// 只从生产入口够得着的条目会被误报，所以只在非测试构建里打开。
+#![cfg_attr(not(test), warn(dead_code_pub_in_binary))]
+
 mod bootstrap;
 mod logging;
 mod upkeep;

@@ -1,5 +1,8 @@
 //! RpcClient 面对一台本地假 RPC 服务器时的行为。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

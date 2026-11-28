@@ -9,6 +9,8 @@ edition = "2024"
 # 与 rust-toolchain.toml 的 channel 相同，升级工具链时两处一起改：只保证固定的这一版能用，
 # 不为更旧的 Rust 保留兼容。
 rust-version = "1.100.1"
+# 这些包只在本仓库里用，不发布到 crates.io。
+publish = false
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
@@ -44,3 +46,38 @@ webpki-roots = "1.0.12"
 
 # 只在测试里用到
 rcgen = "0.14.10"
+
+[workspace.lints.cargo]
+# 没用到的依赖在编译时就拒绝：普通依赖在 check/clippy 时报告，开发依赖在编译测试时报告。
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+
+[workspace.lints.rust]
+# 不许悄悄丢掉 Result 和各种 guard。
+unused_must_use = "deny"
+# unsafe fn 里的操作也要写在 unsafe 块里，审计的边界看得见。
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# 调试时留下的和没写完的标记一律拦住。
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+# 生产路径不许因为 unwrap/expect 而 panic；测试的豁免写在各 crate 根的 cfg_attr(test, allow(...))
+# 和各个集成测试的根上。
+unwrap_used = "deny"
+expect_used = "deny"
+# 多余的克隆、转换和字符串拼接只会多分配。
+redundant_clone = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+manual_string_new = "warn"
+string_lit_as_bytes = "warn"
+single_char_pattern = "warn"
+or_fun_call = "warn"
+needless_collect = "warn"
+# 写法统一：方法引用代替只做转发的闭包，map_or 代替 map 加 unwrap_or，没有返回值的语句末尾加分号。
+redundant_closure_for_method_calls = "warn"
+map_unwrap_or = "warn"
+semicolon_if_nothing_returned = "warn"

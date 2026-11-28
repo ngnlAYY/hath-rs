@@ -1,5 +1,8 @@
 //! Fetcher 面对本地的假服务器和假代理时的行为。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

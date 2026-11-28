@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn prompt_repeats_until_the_input_is_valid() {
-        let mut input = "abc\n999\n 12345 \ntoo short\nabcdefghij0123456789\n".as_bytes();
+        let mut input: &[u8] = b"abc\n999\n 12345 \ntoo short\nabcdefghij0123456789\n";
         let mut output = Vec::new();
         let credentials = prompt(&mut input, &mut output).unwrap();
         assert_eq!(credentials.client_login(), LOGIN);
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn prompt_fails_when_the_input_ends() {
-        let mut input = "12345\n".as_bytes();
+        let mut input: &[u8] = b"12345\n";
         let error = prompt(&mut input, &mut Vec::new()).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }

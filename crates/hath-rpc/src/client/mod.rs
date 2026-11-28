@@ -285,7 +285,7 @@ impl RpcClient {
             match self.fetch_once(url, limits).await {
                 Ok(body) => return Some((body, started.elapsed())),
                 Err(error) => {
-                    warn!("RPC request failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}")
+                    warn!("RPC request failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}");
                 }
             }
         }

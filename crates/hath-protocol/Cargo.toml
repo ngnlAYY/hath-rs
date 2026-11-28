@@ -3,8 +3,14 @@ name = "hath-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
+description = "The parts of the Hentai@Home protocol that involve no I/O"
 
 [dependencies]
 hex.workspace = true
 sha1.workspace = true
+
+[lints]
+# 照工作区统一的 lint 来，不在单个包里放宽。
+workspace = true

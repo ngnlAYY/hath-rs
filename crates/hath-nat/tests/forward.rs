@@ -1,6 +1,9 @@
 //! 在回环上演一遍：假的 NAT-PMP 网关记下收到的请求、照设定答复；假的 UPnP 路由器答复搜索、
 //! 交出设备描述、记下收到的调用。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};

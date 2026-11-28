@@ -1,6 +1,9 @@
 //! Downloader 面对一台本机上的假服务器时的行为。这台服务器既当 RPC 服务器，又当文件的来源，
 //! 所以 RpcClient 不会去连真实的服务器。
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;

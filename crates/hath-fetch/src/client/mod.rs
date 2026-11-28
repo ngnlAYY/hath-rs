@@ -132,7 +132,7 @@ impl Target {
             _ => return None,
         };
         let host = uri.host()?.trim_start_matches('[').trim_end_matches(']').to_owned();
-        let port = uri.port_u16().unwrap_or(default_port(secure));
+        let port = uri.port_u16().unwrap_or_else(|| default_port(secure));
         Some(Self { uri, secure, host, port })
     }
 

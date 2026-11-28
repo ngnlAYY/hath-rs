@@ -21,7 +21,7 @@ pub(super) fn listen(
     if port == 0 {
         return Err("The server did not tell us which port to listen on.".into());
     }
-    let address = SocketAddr::new(host.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), port);
+    let address = SocketAddr::new(host.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), port);
     bind(address, dscp).map_err(|error| {
         notice(&[
             "Could not start the internal HTTP server.",

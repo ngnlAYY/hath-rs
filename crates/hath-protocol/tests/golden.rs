@@ -4,6 +4,9 @@
 //! Java 写的，不放在这个只有 Rust 的仓库里；要增补向量时从历史里取：
 //! git show 60d7558:crates/hath-protocol/tests/golden/Golden.java
 
+// 集成测试里只有测试代码，断言直接解包。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use std::path::Path;
 
 use hath_protocol::hvfile::HvFile;

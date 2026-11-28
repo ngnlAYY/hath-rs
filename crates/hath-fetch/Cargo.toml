@@ -3,7 +3,9 @@ name = "hath-fetch"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+publish.workspace = true
 license.workspace = true
+description = "Outgoing HTTP requests of the Hentai@Home client"
 
 [dependencies]
 base64.workspace = true
@@ -19,3 +21,7 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+
+[lints]
+# 照工作区统一的 lint 来，不在单个包里放宽。
+workspace = true
