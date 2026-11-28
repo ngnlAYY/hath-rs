@@ -348,6 +348,8 @@ impl Cache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // 内容先落盘再改名：不然断电之后，缓存里会留下一个长度对、内容却没写全的文件
+        File::open(temp)?.sync_all()?;
         move_file(temp, &path)?;
 
         let mut state = self.state.lock();

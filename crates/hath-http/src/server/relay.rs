@@ -229,7 +229,12 @@ impl Job {
     async fn begin(&self) -> io::Result<(Relayed, NamedTempFile, Transfer)> {
         let dir = self.shared.temp_dir.clone();
         let (temp, writer, reader) = blocking(move || {
-            let temp = tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(dir)?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(TEMP_FILE_PREFIX);
+            // 临时文件平常只有属主读得了，而这一个下完就是缓存里的文件：给它普通文件的权限
+            #[cfg(unix)]
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+            let temp = builder.tempfile_in(dir)?;
             let (writer, reader) = (temp.reopen()?, temp.reopen()?);
             Ok((temp, writer, reader))
         })

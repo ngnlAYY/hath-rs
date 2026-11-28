@@ -90,6 +90,11 @@ fn fatal_rejection(code: &str) -> Option<&'static str> {
     }
 }
 
+/// 磁盘上有 free 字节空着、要留出 reserve 字节时，现在占着 cache_size 字节的缓存最多能长到多大。
+fn room_for_cache(cache_size: u64, free: u64, reserve: u64) -> u64 {
+    cache_size.saturating_add(free).saturating_sub(reserve)
+}
+
 /// 每隔 period 响一次，第一次在 period 之后。一轮拖得太久时下一轮顺延，不补做。
 fn every(period: Duration) -> Interval {
     let mut interval = interval_at(Instant::now() + period, period);
@@ -205,13 +210,9 @@ impl Upkeep<'_> {
         let mut ticks = every(DISK_INTERVAL);
         loop {
             ticks.tick().await;
-            let (skip, reserve) = {
-                let settings = self.settings.read();
-                (settings.skip_free_space_check, settings.disk_remaining_bytes.max(MIN_FREE_BYTES))
-            };
-            if skip {
+            let Some(reserve) = self.disk_reserve() else {
                 continue;
-            }
+            };
             match fs4::free_space(self.cache_dir) {
                 Ok(free) if free < reserve => {
                     warn!("Minimum free disk space limit reached ({free} bytes free on device)");
@@ -228,7 +229,25 @@ impl Upkeep<'_> {
         }
     }
 
+    /// 磁盘上至少要留多少空闲空间；设置里说不检查时是 None。
+    fn disk_reserve(&self) -> Option<u64> {
+        let settings = self.settings.read();
+        let reserve = settings.disk_remaining_bytes.max(MIN_FREE_BYTES);
+        (!settings.skip_free_space_check).then_some(reserve)
+    }
+
+    /// 磁盘上要留够余量的话，缓存最多能有多大；不检查剩余空间、或者量不出来时不设限。
+    fn room_on_disk(&self) -> u64 {
+        let free = self.disk_reserve().zip(fs4::free_space(self.cache_dir).ok());
+        free.map_or(u64::MAX, |(reserve, free)| {
+            room_for_cache(self.cache.size_with_overhead(), free, reserve)
+        })
+    }
+
     /// 缓存逼近上限时删掉最旧的文件。删文件在阻塞线程里做，每删一个歇一下。
+    ///
+    /// 上限是服务器给的那个，磁盘放不下那么多时是磁盘放得下的大小：与 hath-rust 一样，磁盘
+    /// 快满了就拿旧文件腾地方，不等剩余空间跌破下限、只能退出的那一刻。
     async fn prune_cache(&self) -> Infallible {
         loop {
             let limit = self.settings.read().disk_limit_bytes;
@@ -236,6 +255,7 @@ impl Upkeep<'_> {
             let again = if limit == 0 {
                 PRUNE_RETRY
             } else {
+                let limit = limit.min(self.room_on_disk());
                 let cache = self.cache.clone();
                 let pruning = tokio::task::spawn_blocking(move || {
                     cache.prune(limit, |pause| {
@@ -288,6 +308,16 @@ impl Upkeep<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_may_grow_into_the_free_space_but_not_into_the_reserve() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(room_for_cache(50 * GIB, 10 * GIB, GIB), 59 * GIB);
+        // 已经占进了余量：得缩回去
+        assert_eq!(room_for_cache(50 * GIB, GIB / 2, GIB), 50 * GIB - GIB / 2);
+        assert_eq!(room_for_cache(GIB / 4, GIB / 4, GIB), 0);
+        assert_eq!(room_for_cache(u64::MAX, GIB, 0), u64::MAX);
+    }
 
     #[test]
     fn only_some_rejections_stop_the_client() {

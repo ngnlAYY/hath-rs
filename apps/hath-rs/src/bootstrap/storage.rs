@@ -25,6 +25,9 @@ const CACHE_STATE_FILE: &str = "hath-rs_cache_state";
 /// 缓存目录里的东西比分配到的 static range 还多时，留这么久给用户反悔。
 const UNEXPECTED_CACHE_GRACE: Duration = Duration::from_secs(30);
 
+/// 磁盘的剩余空间不到这么多，就算快满了，与 hath-rust 一致。
+const LOW_DISK: u64 = 100 * 1024 * 1024;
+
 const GIB: u64 = 1 << 30;
 
 /// 缓存在后台进行的那部分清点。
@@ -58,7 +61,8 @@ pub fn cache_state_file(options: &Options) -> PathBuf {
 /// 打开缓存，开始清点。只能在登录之后调用：清点时要用服务器下发的 static range。
 ///
 /// 清点到见着第一个文件就返回，这时缓存已经能用；余下的在后台接着做，交给 watch_scan 去等。
-/// 要核对文件内容时则与官方客户端一样全部核对完才返回，除非用户说了放到后台。
+/// 要核对文件内容时则与官方客户端一样全部核对完才返回，除非用户说了放到后台；磁盘快满时
+/// 也清点完才返回。
 pub async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
@@ -80,8 +84,13 @@ pub async fn open_cache(
 
     let dir = options.cache_dir.clone();
     let state_file = (!options.rescan_cache).then(|| cache_state_file(options));
-    // 坏了的文件不能发出去
-    let foreground = snapshot.verify_cache && !options.force_background_scan;
+    // 淘汰旧文件要等清点完；磁盘快满的时候，不能一边接着往里收文件一边慢慢清点
+    let low_disk = fs4::free_space(&options.cache_dir).is_ok_and(|free| free < LOW_DISK);
+    if low_disk {
+        warn!("Less than 100 MiB of disk space is left; loading the whole cache before serving.");
+    }
+    // 要核对内容的话，坏了的文件不能发出去
+    let foreground = low_disk || (snapshot.verify_cache && !options.force_background_scan);
     // 缓存是不是空的，向服务器报到之前就得知道：带着一堆 static range 却拿不出文件，
     // 会让服务器不再信任这个客户端
     let (cache, snapshot) = tokio::task::spawn_blocking(move || {

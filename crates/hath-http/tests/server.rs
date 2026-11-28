@@ -7,6 +7,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -526,6 +527,11 @@ async fn a_file_that_is_not_cached_is_fetched_from_upstream_and_kept() {
     assert!(reply.has("Cache-Control: public, max-age=31536000, immutable"));
     downloads_settled(&fixture).await;
     assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    // 它和随手建的文件一样谁都读得了，不像临时文件那样只归属主
+    let ordinary = dir.path().join("ordinary");
+    fs::write(&ordinary, "").unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode(&path), mode(&ordinary));
 }
 
 #[tokio::test]
