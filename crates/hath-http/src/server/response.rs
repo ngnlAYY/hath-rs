@@ -14,6 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
 
 use super::body::{self, Body};
+use super::relay::{self, Relayed};
 use super::{Session, Shared, blocking, proxy_test, source};
 use crate::admission::Peer;
 
@@ -36,6 +37,11 @@ enum Content {
         file: HvFile,
         verify: bool,
     },
+    /// 正在从上游下载的一个文件。
+    Relay {
+        relayed: Relayed,
+        file: HvFile,
+    },
     /// 这么多字节的随机数据。
     Random(u64),
 }
@@ -52,6 +58,14 @@ impl Reply {
 
     fn text(content_type: &'static str, text: &str) -> Self {
         Self::ok(content_type, Content::Text(text.to_owned()))
+    }
+
+    /// 一个文件，不管它是来自缓存还是上游。
+    fn file(file: HvFile, content: Content) -> Self {
+        Self {
+            extra: Some((CACHE_CONTROL, "public, max-age=31536000")),
+            ..Self::ok(file.kind().mime(), content)
+        }
     }
 
     /// 官方客户端的错误页。
@@ -73,7 +87,7 @@ impl Content {
     fn length(&self) -> u64 {
         match self {
             Self::Text(text) => u64::try_from(text.len()).unwrap_or(u64::MAX),
-            Self::File { file, .. } => u64::from(file.size()),
+            Self::File { file, .. } | Self::Relay { file, .. } => u64::from(file.size()),
             Self::Random(length) => *length,
         }
     }
@@ -95,6 +109,12 @@ impl Content {
                 let (sink, chunks) = stream();
                 let cache = shared.cache.clone();
                 tokio::spawn(source::send_file(sink, handle, file, verify, cache));
+                Body::Stream(chunks)
+            }
+            Self::Relay { relayed, file } => {
+                let (sink, chunks) = stream();
+                let length = u64::from(file.size());
+                tokio::spawn(source::send_relay(sink, relayed, length));
                 Body::Stream(chunks)
             }
             Self::Random(length) => {
@@ -163,8 +183,11 @@ async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &st
             ..Reply::text(HTML, "")
         },
         Route::Robots => Reply::text(PLAIN, "User-agent: *\nDisallow: /"),
-        // fileindex 和 xres 要到本地没有、向上游取文件时才用得上
-        Route::File { file, .. } => file_reply(shared, file).await,
+        Route::File {
+            file,
+            fileindex,
+            xres,
+        } => file_reply(shared, file, &fileindex, &xres).await,
         Route::SpeedTest(size) => Reply::random(size),
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
@@ -173,8 +196,9 @@ async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &st
     }
 }
 
-/// 发送缓存里的一个文件。
-async fn file_reply(shared: &Arc<Shared>, file: HvFile) -> Reply {
+/// 发送一个文件：缓存里有就发缓存里的，没有就向上游取。fileindex 和 xres 是向上游取时
+/// 要交给服务器的参数。
+async fn file_reply(shared: &Arc<Shared>, file: HvFile, fileindex: &str, xres: &str) -> Reply {
     let cache = shared.cache.clone();
     match blocking(move || cache.open_file(&file)).await {
         Ok(Some((handle, first_access))) => {
@@ -182,19 +206,19 @@ async fn file_reply(shared: &Arc<Shared>, file: HvFile) -> Reply {
             let verify = first_access
                 && !shared.settings.read().disable_file_verification
                 && shared.verification.ready();
-            Reply {
-                extra: Some((CACHE_CONTROL, "public, max-age=31536000")),
-                ..Reply::ok(
-                    file.kind().mime(),
-                    Content::File {
-                        handle,
-                        file,
-                        verify,
-                    },
-                )
-            }
+            Reply::file(
+                file,
+                Content::File {
+                    handle,
+                    file,
+                    verify,
+                },
+            )
         }
-        Ok(None) => Reply::error(StatusCode::NOT_FOUND),
+        Ok(None) => match relay::start(shared, file, fileindex, xres).await {
+            Ok(relayed) => Reply::file(file, Content::Relay { relayed, file }),
+            Err(status) => Reply::error(status),
+        },
         Err(error) => {
             warn!("Could not open {file} in the cache: {error}");
             Reply::error(StatusCode::INTERNAL_SERVER_ERROR)

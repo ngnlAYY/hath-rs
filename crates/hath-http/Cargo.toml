@@ -16,11 +16,11 @@ p12.workspace = true
 parking_lot.workspace = true
 rustls.workspace = true
 sha1.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

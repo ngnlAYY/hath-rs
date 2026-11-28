@@ -21,6 +21,7 @@ use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
@@ -87,10 +88,18 @@ fn store(cache_dir: &Path, content: &str) -> HvFile {
     file
 }
 
+/// 服务器签名的成功答复，数据行是 lines。
+fn signed(lines: &[&str]) -> Vec<u8> {
+    let data: String = lines.iter().map(|line| format!("\n{line}")).collect();
+    format!("OK-1-{}{data}", sha1_hex(&format!("1-{KEY}{data}"))).into_bytes()
+}
+
 struct Fixture {
     server: Server,
     /// 服务握手时出示的证书。
     certificate: CertificateDer<'static>,
+    /// 从上游下载的文件暂时放在这里。
+    temp: TempDir,
 }
 
 /// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
@@ -113,6 +122,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
     let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone()).unwrap());
 
     let (certificate, p12) = issue();
+    let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let context = Context {
         credentials,
@@ -120,11 +130,13 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
         cache,
         rpc,
         fetcher: Arc::new(Fetcher::new(None).unwrap()),
+        temp_dir: temp.path().to_owned(),
     };
     let server = Server::start(listener, &p12, context).unwrap();
     Fixture {
         server,
         certificate,
+        temp,
     }
 }
 
@@ -286,7 +298,7 @@ async fn a_bad_keystamp_is_forbidden() {
 }
 
 #[tokio::test]
-async fn a_file_that_is_not_cached_is_not_found() {
+async fn a_file_that_nobody_can_point_to_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let file = store(dir.path(), "0123456789");
     let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
@@ -296,6 +308,71 @@ async fn a_file_that_is_not_cached_is_not_found() {
 
     assert_eq!(reply.status, "HTTP/1.1 404 Not Found");
     assert_eq!(reply.text(), "An error has occurred. (404)");
+}
+
+/// 等到从上游下载的任务都收了尾：它们的临时文件那时都不在了。
+async fn downloads_settled(fixture: &Fixture) {
+    for _ in 0..500 {
+        if fs::read_dir(fixture.temp.path()).unwrap().next().is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("a download from upstream never finished");
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_cached_is_fetched_from_upstream_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    // 比一块数据大，所以要分几块转发
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let path = file.local_path(dir.path());
+    let upstream = rpc_answering(content.clone().into_bytes()).await;
+    let source = format!("http://{upstream}/whatever");
+    let fixture = start(dir.path(), &[file], rpc_answering(signed(&[&source])).await).await;
+    fs::remove_file(&path).unwrap();
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.text(), content);
+    assert!(reply.has("Content-Type: image/jpeg"));
+    assert!(reply.has("Cache-Control: public, max-age=31536000"));
+    downloads_settled(&fixture).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+}
+
+#[tokio::test]
+async fn what_upstream_sends_is_not_kept_when_it_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let path = file.local_path(dir.path());
+    let upstream = rpc_answering(b"0123456780".to_vec()).await;
+    let source = format!("http://{upstream}/whatever");
+    let fixture = start(dir.path(), &[file], rpc_answering(signed(&[&source])).await).await;
+    fs::remove_file(&path).unwrap();
+
+    // 内容对不对要到收完才知道，那时已经转发出去了
+    let reply = get(&fixture, &file_url(&file)).await;
+    assert_eq!(reply.text(), "0123456780");
+
+    downloads_settled(&fixture).await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn an_upstream_with_the_wrong_length_is_a_bad_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let upstream = rpc_answering(b"too short".to_vec()).await;
+    let source = format!("http://{upstream}/whatever");
+    let fixture = start(dir.path(), &[file], rpc_answering(signed(&[&source])).await).await;
+    fs::remove_file(file.local_path(dir.path())).unwrap();
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 502 Bad Gateway");
 }
 
 #[tokio::test]

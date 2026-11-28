@@ -2,12 +2,14 @@
 
 mod body;
 mod proxy_test;
+mod relay;
 mod response;
 mod source;
 
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -63,6 +65,8 @@ pub struct Context {
     pub cache: Arc<Cache>,
     pub rpc: Arc<RpcClient>,
     pub fetcher: Arc<Fetcher>,
+    /// 从上游下载的文件收进缓存之前放在这里。
+    pub temp_dir: PathBuf,
 }
 
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
@@ -84,6 +88,7 @@ impl Server {
             cache,
             rpc,
             fetcher,
+            temp_dir,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
@@ -116,6 +121,7 @@ impl Server {
             cache,
             rpc,
             fetcher,
+            temp_dir,
             provider,
             identity,
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -157,6 +163,7 @@ struct Shared {
     cache: Arc<Cache>,
     rpc: Arc<RpcClient>,
     fetcher: Arc<Fetcher>,
+    temp_dir: PathBuf,
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,
     tls: TlsAcceptor,

@@ -1,6 +1,7 @@
-//! 流式正文的来源：缓存里的文件，以及测速用的随机数据。
+//! 流式正文的来源：缓存里的文件、正在从上游下载的文件，以及测速用的随机数据。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
@@ -11,7 +12,11 @@ use tracing::warn;
 
 use super::blocking;
 use super::body::Sink;
+use super::relay::Relayed;
 use crate::throttle::MAX_CHUNK;
+
+/// 转发上游的文件时，这么久等不到新的数据就放弃。
+const RELAY_STALL: Duration = Duration::from_secs(30);
 
 /// 接下来这一块的字节数。
 fn next_length(remaining: u64, chunk_size: usize) -> usize {
@@ -50,6 +55,35 @@ pub(crate) async fn send_file(
         );
         if let Err(error) = blocking(move || cache.delete(&file)).await {
             warn!("Could not delete the corrupt file {file}: {error}");
+        }
+    }
+}
+
+/// 把正在从上游下载的文件转给请求方：下载任务写到哪里，就送到哪里。
+pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
+    let Relayed {
+        handle,
+        mut progress,
+    } = relayed;
+    let mut handle = tokio::fs::File::from_std(handle);
+    let mut sent = 0;
+    while sent < length {
+        let news = progress.wait_for(|&written| written > sent);
+        let available = match tokio::time::timeout(RELAY_STALL, news).await {
+            Ok(Ok(written)) => *written,
+            // 下载失败了，或者上游太久没有新数据：正文发不全，连接会被掐断
+            _ => return,
+        };
+        while sent < available {
+            let mut chunk = vec![0; next_length(available - sent, sink.chunk_size())];
+            if let Err(error) = handle.read_exact(&mut chunk).await {
+                warn!("Could not read back a file that is being fetched from upstream: {error}");
+                return;
+            }
+            sent += u64::try_from(chunk.len()).unwrap_or(length);
+            if !sink.send(chunk.into()).await {
+                return;
+            }
         }
     }
 }
