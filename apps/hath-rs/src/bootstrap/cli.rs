@@ -101,14 +101,17 @@ Cache:
   --max-allowed-filesize=N   Largest file to accept from upstream, in bytes
   --max-filename-length=N    Longest gallery directory name (default: 125)
 
-  --help                     Show this help
-  --version                  Show the version
+  --help, -h                 Show this help
+  --version, -V              Show the version
 
 The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
 and a terminal is attached, they are asked for and saved to that file.
 
-Option names are case-insensitive; - and _ are interchangeable.
+Option names are case-insensitive; - and _ are interchangeable. Command lines
+written for hath-rust work as they are: -p PORT, and the value of --port, --host,
+--cache-dir, --data-dir, --download-dir, --log-dir, --temp-dir, --max-connection,
+--proxy and --rpc-server-ip given as a separate argument.
 ";
 
 /// 图片代理说的协议。
@@ -299,17 +302,35 @@ impl Options {
     }
 }
 
-/// 把一个参数拆成键和值；不以 -- 开头的不是合法参数。
-fn split_arg(arg: &str) -> Option<(&str, &str)> {
+/// hath-rust 的写法里，这些选项的值可以另起一个参数。
+const VALUE_APART: [&str; 10] = [
+    "port",
+    "host",
+    "cache_dir",
+    "data_dir",
+    "download_dir",
+    "log_dir",
+    "temp_dir",
+    "max_connection",
+    "proxy",
+    "rpc_server_ip",
+];
+
+/// 把一个参数拆成键和值，没有写值的是 None；不以 -- 开头的不是合法参数。
+fn split_arg(arg: &str) -> Option<(&str, Option<&str>)> {
     let arg = arg.strip_prefix("--")?;
-    Some(arg.split_once('=').unwrap_or((arg, "true")))
+    Some(match arg.split_once('=') {
+        Some((key, value)) => (key, Some(value)),
+        None => (arg, None),
+    })
 }
 
 /// 解析命令行参数。与官方客户端一样，不认识或取值无效的参数只告警，不中止启动。
 pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
     let mut options = Options::default();
     let mut settings = Settings::default();
-    for arg in args {
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
         // hath-rust 的写法：-q 有几个 q，就略去几级
         if let Some(quiet) = arg.strip_prefix('-').filter(|rest| rest.bytes().all(|q| q == b'q'))
             && !quiet.is_empty()
@@ -317,10 +338,21 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Setting
             options.quiet = u8::try_from(quiet.len()).unwrap_or(u8::MAX);
             continue;
         }
+        // hath-rust 的写法：-p 就是 --port
+        let arg = if arg == "-p" { "--port".to_owned() } else { arg };
         let Some((key, value)) = split_arg(&arg) else {
             warn!("Invalid command argument: {arg}");
             continue;
         };
+        // hath-rust 的写法：值另起一个参数
+        let apart = match value {
+            None if VALUE_APART.contains(&setting_key(key).as_str()) => {
+                args.next_if(|next| !next.starts_with('-'))
+            }
+            _ => None,
+        };
+        // 与官方客户端一样，没有写值就是 true
+        let value = value.or(apart.as_deref()).unwrap_or("true");
         let result = match options.apply(key, value) {
             Err(ApplyError::Unknown) => settings.apply(key, value),
             result => result,
@@ -343,11 +375,42 @@ mod tests {
 
     #[test]
     fn splits_arguments_like_the_official_client() {
-        assert_eq!(split_arg("--port=4443"), Some(("port", "4443")));
-        assert_eq!(split_arg("--rpc-path=17/rpc?a=b"), Some(("rpc-path", "17/rpc?a=b")));
-        assert_eq!(split_arg("--flag"), Some(("flag", "true")));
+        assert_eq!(split_arg("--port=4443"), Some(("port", Some("4443"))));
+        assert_eq!(split_arg("--rpc-path=17/rpc?a=b"), Some(("rpc-path", Some("17/rpc?a=b"))));
+        assert_eq!(split_arg("--flag"), Some(("flag", None)));
         assert_eq!(split_arg("-port=4443"), None);
         assert_eq!(split_arg("port=4443"), None);
+    }
+
+    #[test]
+    fn command_lines_written_for_hath_rust_work_as_they_are() {
+        let args = [
+            "-p",
+            "4443",
+            "--cache-dir",
+            "/var/cache/hath",
+            "--max-connection",
+            "77",
+            "--enable-h3",
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+            "-qq",
+        ];
+        let (options, settings) = parse(args.map(String::from));
+        assert_eq!(settings.port, 4443);
+        assert_eq!(options.cache_dir, PathBuf::from("/var/cache/hath"));
+        assert_eq!(settings.max_connections(), 77);
+        assert!(options.enable_h3);
+        assert_eq!(options.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(options.quiet, 2);
+
+        // 值不会从下一个选项那里拿，没有值可拿的选项也不碍着后面的
+        let (options, settings) = parse(["--port", "--enable-h3", "--port"].map(String::from));
+        assert_eq!(settings.port, 0);
+        assert!(options.enable_h3);
+        // 别的选项后面另起的参数不是它的值
+        let (options, _) = parse(["--enable-h3", "false", "--nat-forward"].map(String::from));
+        assert!(options.enable_h3 && options.nat_forward);
     }
 
     #[test]
