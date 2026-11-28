@@ -48,12 +48,7 @@ enum Content {
 
 impl Reply {
     fn ok(content_type: &'static str, content: Content) -> Self {
-        Self {
-            status: StatusCode::OK,
-            content_type,
-            extra: None,
-            content,
-        }
+        Self { status: StatusCode::OK, content_type, extra: None, content }
     }
 
     fn text(content_type: &'static str, text: &str) -> Self {
@@ -71,10 +66,7 @@ impl Reply {
     /// 官方客户端的错误页。
     fn error(status: StatusCode) -> Self {
         let text = format!("An error has occurred. ({})", status.as_u16());
-        Self {
-            status,
-            ..Self::ok(HTML, Content::Text(text))
-        }
+        Self { status, ..Self::ok(HTML, Content::Text(text)) }
     }
 
     /// 测速数据。官方客户端没有给它另定类型，用的也是默认的 text/html。
@@ -101,11 +93,7 @@ impl Content {
         };
         match self {
             Self::Text(text) => Body::full(text),
-            Self::File {
-                handle,
-                file,
-                verify,
-            } => {
+            Self::File { handle, file, verify } => {
                 let (sink, chunks) = stream();
                 let cache = shared.cache.clone();
                 tokio::spawn(source::send_file(sink, handle, file, verify, cache));
@@ -134,24 +122,14 @@ pub(crate) async fn respond(
     request: Request<Incoming>,
 ) -> Response<Body> {
     let method = request.method();
-    let target = request
-        .uri()
-        .path_and_query()
-        .map_or("", |target| target.as_str());
+    let target = request.uri().path_and_query().map_or("", |target| target.as_str());
     let reply = if method == Method::GET || method == Method::HEAD {
         answer(shared, peer, session, target).await
     } else {
-        Reply {
-            extra: Some((ALLOW, "GET,HEAD")),
-            ..Reply::error(StatusCode::METHOD_NOT_ALLOWED)
-        }
+        Reply { extra: Some((ALLOW, "GET,HEAD")), ..Reply::error(StatusCode::METHOD_NOT_ALLOWED) }
     };
     let length = reply.content.length();
-    info!(
-        "{} Code={} Bytes={length} {method} {target}",
-        peer.ip,
-        reply.status.as_u16()
-    );
+    info!("{} Code={} Bytes={length} {method} {target}", peer.ip, reply.status.as_u16());
 
     let body = if method == Method::HEAD {
         Body::empty()
@@ -183,11 +161,7 @@ async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &st
             ..Reply::text(HTML, "")
         },
         Route::Robots => Reply::text(PLAIN, "User-agent: *\nDisallow: /"),
-        Route::File {
-            file,
-            fileindex,
-            xres,
-        } => file_reply(shared, file, &fileindex, &xres).await,
+        Route::File { file, fileindex, xres } => file_reply(shared, file, &fileindex, &xres).await,
         Route::SpeedTest(size) => Reply::random(size),
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
@@ -206,14 +180,7 @@ async fn file_reply(shared: &Arc<Shared>, file: HvFile, fileindex: &str, xres: &
             let verify = first_access
                 && !shared.settings.read().disable_file_verification
                 && shared.verification.ready();
-            Reply::file(
-                file,
-                Content::File {
-                    handle,
-                    file,
-                    verify,
-                },
-            )
+            Reply::file(file, Content::File { handle, file, verify })
         }
         Ok(None) => match relay::start(shared, file, fileindex, xres).await {
             Ok(relayed) => Reply::file(file, Content::Relay { relayed, file }),

@@ -41,9 +41,7 @@ fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         if digits.len() > size_of::<usize>() {
             return None;
         }
-        let length = digits
-            .iter()
-            .fold(0, |length, &digit| length << 8 | usize::from(digit));
+        let length = digits.iter().fold(0, |length, &digit| length << 8 | usize::from(digit));
         (length, rest)
     };
     rest.split_at_checked(length)

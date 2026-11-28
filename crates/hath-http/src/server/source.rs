@@ -61,10 +61,7 @@ pub(crate) async fn send_file(
 
 /// 把正在从上游下载的文件转给请求方：下载任务写到哪里，就送到哪里。
 pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
-    let Relayed {
-        handle,
-        mut progress,
-    } = relayed;
+    let Relayed { handle, mut progress } = relayed;
     let mut handle = tokio::fs::File::from_std(handle);
     let mut sent = 0;
     while sent < length {
@@ -165,10 +162,7 @@ mod tests {
     #[tokio::test]
     async fn corruption_goes_unnoticed_without_verification() {
         let (dir, cache, file) = cache_with("0123456789", "0123456780");
-        assert_eq!(
-            deliver(&cache, file, false, usize::MAX).await,
-            b"0123456780"
-        );
+        assert_eq!(deliver(&cache, file, false, usize::MAX).await, b"0123456780");
         assert!(file.local_path(dir.path()).exists());
     }
 

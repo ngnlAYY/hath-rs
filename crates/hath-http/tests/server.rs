@@ -35,9 +35,7 @@ fn issue() -> (CertificateDer<'static>, Vec<u8>) {
     let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
     let certificate = issued.cert.der().clone();
     let key = issued.signing_key.serialize_der();
-    let p12 = p12::PFX::new(&certificate, &key, None, KEY, "hath.network")
-        .unwrap()
-        .to_der();
+    let p12 = p12::PFX::new(&certificate, &key, None, KEY, "hath.network").unwrap().to_der();
     (certificate, p12)
 }
 
@@ -107,18 +105,12 @@ struct Fixture {
 
 /// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
 async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
-    let ranges: Vec<String> = files
-        .iter()
-        .map(|file| format!("{:04x}", file.static_range()))
-        .collect();
+    let ranges: Vec<String> =
+        files.iter().map(|file| format!("{:04x}", file.static_range())).collect();
     let mut settings = Settings::default();
     settings.apply("static_ranges", &ranges.join(";")).unwrap();
-    settings
-        .apply("rpc_server_ip", &rpc.ip().to_string())
-        .unwrap();
-    settings
-        .apply("rpc_server_port", &rpc.port().to_string())
-        .unwrap();
+    settings.apply("rpc_server_ip", &rpc.ip().to_string()).unwrap();
+    settings.apply("rpc_server_port", &rpc.port().to_string()).unwrap();
     let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
@@ -138,12 +130,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
         start_downloader: start_downloader.clone(),
     };
     let server = Server::start(listener, &p12, context).unwrap();
-    Fixture {
-        server,
-        certificate,
-        temp,
-        start_downloader,
-    }
+    Fixture { server, certificate, temp, start_downloader }
 }
 
 /// 启动服务并对所有人开放。
@@ -186,9 +173,7 @@ async fn exchange(
     let name = ServerName::try_from("hath.network").unwrap();
 
     let stream = TcpStream::connect(server).await?;
-    let mut tls = TlsConnector::from(Arc::new(config))
-        .connect(name, stream)
-        .await?;
+    let mut tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await?;
     tls.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     tls.read_to_end(&mut response).await?;
@@ -208,9 +193,7 @@ async fn exchange(
 
 async fn send(fixture: &Fixture, method: &str, target: &str) -> Reply {
     let request = format!("{method} {target} HTTP/1.1\r\nHost: hath.network\r\n\r\n");
-    exchange(fixture.server.local_addr(), &fixture.certificate, &request)
-        .await
-        .unwrap()
+    exchange(fixture.server.local_addr(), &fixture.certificate, &request).await.unwrap()
 }
 
 async fn get(fixture: &Fixture, target: &str) -> Reply {
@@ -221,17 +204,12 @@ async fn get(fixture: &Fixture, target: &str) -> Reply {
 fn file_url(file: &HvFile) -> String {
     let time = unix_now();
     let signature = sha1_hex(&format!("{time}-{file}-{KEY}-hotlinkthis"));
-    format!(
-        "/h/{file}/keystamp={time}-{};fileindex=1;xres=org/x.jpg",
-        &signature[..10]
-    )
+    format!("/h/{file}/keystamp={time}-{};fileindex=1;xres=org/x.jpg", &signature[..10])
 }
 
 fn command_url(command: &str, additional: &str) -> String {
     let time = unix_now();
-    let key = sha1_hex(&format!(
-        "hentai@home-servercmd-{command}-{additional}-{ID}-{time}-{KEY}"
-    ));
+    let key = sha1_hex(&format!("hentai@home-servercmd-{command}-{additional}-{ID}-{time}-{KEY}"));
     format!("/servercmd/{command}/{additional}/{time}/{key}")
 }
 
@@ -260,11 +238,7 @@ async fn a_cached_file_is_sent_with_the_official_headers() {
         "Cache-Control: public, max-age=31536000",
         "Content-Length: 200000",
     ] {
-        assert!(
-            reply.has(header),
-            "{header} is missing from {:?}",
-            reply.headers
-        );
+        assert!(reply.has(header), "{header} is missing from {:?}", reply.headers);
     }
     assert!(reply.headers.iter().any(|line| line.starts_with("Date: ")));
 }
@@ -295,12 +269,7 @@ async fn a_bad_keystamp_is_forbidden() {
     assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
     assert_eq!(reply.text(), "An error has occurred. (403)");
     assert!(reply.has("Content-Type: text/html; charset=ISO-8859-1"));
-    assert!(
-        !reply
-            .headers
-            .iter()
-            .any(|line| line.starts_with("Cache-Control"))
-    );
+    assert!(!reply.headers.iter().any(|line| line.starts_with("Cache-Control")));
 }
 
 #[tokio::test]
@@ -466,25 +435,13 @@ async fn only_rpc_servers_are_let_in_during_startup() {
 
     let fixture = bind(dir.path(), &[], rpc_elsewhere().await).await;
     let address = fixture.server.local_addr();
-    assert!(
-        exchange(address, &fixture.certificate, request)
-            .await
-            .is_err()
-    );
+    assert!(exchange(address, &fixture.certificate, request).await.is_err());
     fixture.server.allow_normal_connections();
-    assert!(
-        exchange(address, &fixture.certificate, request)
-            .await
-            .is_ok()
-    );
+    assert!(exchange(address, &fixture.certificate, request).await.is_ok());
 
     let fixture = bind(dir.path(), &[], rpc_here().await).await;
     let address = fixture.server.local_addr();
-    assert!(
-        exchange(address, &fixture.certificate, request)
-            .await
-            .is_ok()
-    );
+    assert!(exchange(address, &fixture.certificate, request).await.is_ok());
 }
 
 #[tokio::test]
@@ -513,11 +470,7 @@ async fn refresh_certs_installs_the_newly_issued_certificate() {
     assert!(reply.body.is_empty());
 
     assert!(exchange(address, &renewed, robots).await.is_ok());
-    assert!(
-        exchange(address, &fixture.certificate, robots)
-            .await
-            .is_err()
-    );
+    assert!(exchange(address, &fixture.certificate, robots).await.is_err());
 }
 
 #[tokio::test]

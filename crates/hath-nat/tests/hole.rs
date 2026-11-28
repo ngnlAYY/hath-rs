@@ -89,10 +89,7 @@ async fn connections_to_the_public_address_reach_the_listener() {
 
     let (listener, hole) = Hole::punch(config(stun, http)).await.unwrap();
     let public = hole.public_addr();
-    assert_eq!(
-        public,
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, hole.local_port())
-    );
+    assert_eq!(public, SocketAddrV4::new(Ipv4Addr::LOCALHOST, hole.local_port()));
     assert_eq!(listener.local_addr().unwrap().port(), hole.local_port());
     assert_eq!(requests.load(Ordering::Relaxed), 1);
 
@@ -107,10 +104,7 @@ async fn connections_to_the_public_address_reach_the_listener() {
 
 #[tokio::test]
 async fn a_nat_that_maps_each_destination_differently_is_refused() {
-    let stun = vec![
-        stun_server(no_skew()).await,
-        stun_server(Arc::new(AtomicU16::new(1))).await,
-    ];
+    let stun = vec![stun_server(no_skew()).await, stun_server(Arc::new(AtomicU16::new(1))).await];
     let (http, _) = http_server(usize::MAX).await;
 
     let Err(error) = Hole::punch(config(stun, http)).await else {
@@ -145,9 +139,7 @@ async fn a_change_of_the_public_address_is_noticed() {
     assert!(unchanged.is_err(), "the address did not change yet");
 
     skew.store(7, Ordering::Relaxed);
-    let moved = timeout(Duration::from_secs(10), hole.moved(original))
-        .await
-        .unwrap();
+    let moved = timeout(Duration::from_secs(10), hole.moved(original)).await.unwrap();
     assert_eq!(moved.port(), original.port() + 7);
     assert_eq!(hole.public_addr(), moved);
 }

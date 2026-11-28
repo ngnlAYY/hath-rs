@@ -168,10 +168,7 @@ impl Options {
         if !self.nat_punch {
             return None;
         }
-        let mut config = Config {
-            local_port: self.nat_local_port,
-            ..Config::default()
-        };
+        let mut config = Config { local_port: self.nat_local_port, ..Config::default() };
         if !self.nat_stun_servers.is_empty() {
             config.stun_servers.clone_from(&self.nat_stun_servers);
         }
@@ -220,10 +217,7 @@ mod tests {
     #[test]
     fn splits_arguments_like_the_official_client() {
         assert_eq!(split_arg("--port=4443"), Some(("port", "4443")));
-        assert_eq!(
-            split_arg("--rpc-path=17/rpc?a=b"),
-            Some(("rpc-path", "17/rpc?a=b"))
-        );
+        assert_eq!(split_arg("--rpc-path=17/rpc?a=b"), Some(("rpc-path", "17/rpc?a=b")));
         assert_eq!(split_arg("--flag"), Some(("flag", "true")));
         assert_eq!(split_arg("-port=4443"), None);
         assert_eq!(split_arg("port=4443"), None);
@@ -248,11 +242,7 @@ mod tests {
 
     #[test]
     fn the_image_proxy_defaults_to_socks_on_its_usual_port() {
-        let proxy = |args: &[&str]| {
-            parse(args.iter().map(|&arg| arg.to_owned()))
-                .0
-                .image_proxy()
-        };
+        let proxy = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.image_proxy();
         assert_eq!(proxy(&[]), None);
         assert_eq!(proxy(&["--image-proxy-port=9050"]), None);
         assert_eq!(
@@ -276,11 +266,7 @@ mod tests {
 
     #[test]
     fn with_nat_punching_the_port_option_names_the_local_port() {
-        let args = [
-            "--nat-punch",
-            "--port=4443",
-            "--nat-stun-servers=a.example, b.example:3479,",
-        ];
+        let args = ["--nat-punch", "--port=4443", "--nat-stun-servers=a.example, b.example:3479,"];
         let (options, settings) = parse(args.map(String::from));
         let config = options.nat().unwrap();
         assert_eq!(config.local_port, 4443);

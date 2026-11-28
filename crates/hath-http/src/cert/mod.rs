@@ -57,11 +57,8 @@ pub(crate) fn parse(
     if !pfx.verify_mac(password) {
         return Err(CertError::Unreadable);
     }
-    let key = pfx
-        .key_bags(password)
-        .map_err(|_| CertError::Unreadable)?
-        .pop()
-        .ok_or(CertError::NoKey)?;
+    let key =
+        pfx.key_bags(password).map_err(|_| CertError::Unreadable)?.pop().ok_or(CertError::NoKey)?;
     let chain: Vec<CertificateDer<'static>> = pfx
         .cert_x509_bags(password)
         .map_err(|_| CertError::Unreadable)?
@@ -69,16 +66,11 @@ pub(crate) fn parse(
         .map(CertificateDer::from)
         .collect();
     // 链上的第一张是本客户端自己的证书
-    let not_after = chain
-        .first()
-        .and_then(|leaf| validity::not_after(leaf))
-        .ok_or(CertError::Undated)?;
+    let not_after =
+        chain.first().and_then(|leaf| validity::not_after(leaf)).ok_or(CertError::Undated)?;
     let key = CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
         .map_err(CertError::Unusable)?;
-    Ok(Issued {
-        key: Arc::new(key),
-        not_after,
-    })
+    Ok(Issued { key: Arc::new(key), not_after })
 }
 
 /// 握手时出示的证书；运行中可以换成新签发的，已经建立的连接不受影响。
@@ -121,16 +113,11 @@ mod tests {
     /// 一张自签名证书和它的私钥（PKCS#8）。
     fn self_signed() -> (Vec<u8>, Vec<u8>) {
         let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
-        (
-            issued.cert.der().to_vec(),
-            issued.signing_key.serialize_der(),
-        )
+        (issued.cert.der().to_vec(), issued.signing_key.serialize_der())
     }
 
     fn p12(cert: &[u8], key: &[u8]) -> Vec<u8> {
-        p12::PFX::new(cert, key, None, KEY, "hath.network")
-            .unwrap()
-            .to_der()
+        p12::PFX::new(cert, key, None, KEY, "hath.network").unwrap().to_der()
     }
 
     #[test]
@@ -162,11 +149,7 @@ mod tests {
     fn the_private_key_must_belong_to_the_certificate() {
         let (cert, _) = self_signed();
         let (_, other_key) = self_signed();
-        let result = parse(
-            &p12(&cert, &other_key),
-            &credentials(KEY),
-            &default_provider(),
-        );
+        let result = parse(&p12(&cert, &other_key), &credentials(KEY), &default_provider());
         assert!(matches!(result, Err(CertError::Unusable(_))));
     }
 }

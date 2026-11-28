@@ -53,10 +53,9 @@ impl fmt::Display for Failure {
                 f,
                 "the reported length {length} does not match the expected length of the file"
             ),
-            Self::TooLarge(length) => write!(
-                f,
-                "the reported length {length} exceeds the maximum allowed file size"
-            ),
+            Self::TooLarge(length) => {
+                write!(f, "the reported length {length} exceeds the maximum allowed file size")
+            }
             Self::Disk(error) => write!(f, "could not write the temporary file: {error}"),
         }
     }
@@ -83,11 +82,7 @@ pub(crate) async fn start(
     xres: &str,
 ) -> Result<Relayed, StatusCode> {
     let fileid = file.to_string();
-    let sources = match shared
-        .rpc
-        .static_range_fetch(fileindex, xres, &fileid)
-        .await
-    {
+    let sources = match shared.rpc.static_range_fetch(fileindex, xres, &fileid).await {
         Ok(sources) => sources,
         Err(error) => {
             warn!("Could not ask the server where to fetch {fileid} from: {error}");
@@ -139,11 +134,8 @@ impl Job {
     /// 向第 index 个来源要这个文件；对方声明的长度不对就不要。
     async fn request(&self, index: usize) -> Result<Incoming, Failure> {
         let headers = [("Hath-Request", self.signature.as_str())];
-        let incoming = self
-            .shared
-            .fetcher
-            .get(&self.sources[index], &headers, DOWNLOAD_LIMIT, true)
-            .await?;
+        let incoming =
+            self.shared.fetcher.get(&self.sources[index], &headers, DOWNLOAD_LIMIT, true).await?;
         let length = incoming.length();
         if length > self.shared.settings.read().max_allowed_filesize {
             return Err(Failure::TooLarge(length));
@@ -158,9 +150,7 @@ impl Job {
     async fn begin(self, incoming: Incoming, index: usize) -> io::Result<Relayed> {
         let dir = self.shared.temp_dir.clone();
         let (temp, writer, handle) = blocking(move || {
-            let temp = tempfile::Builder::new()
-                .prefix(TEMP_FILE_PREFIX)
-                .tempfile_in(dir)?;
+            let temp = tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(dir)?;
             let (writer, reader) = (temp.reopen()?, temp.reopen()?);
             Ok((temp, writer, reader))
         })
@@ -173,10 +163,7 @@ impl Job {
             progress,
         };
         tokio::spawn(self.download(incoming, index, temp, transfer));
-        Ok(Relayed {
-            handle,
-            progress: watching,
-        })
+        Ok(Relayed { handle, progress: watching })
     }
 
     /// 把文件收全、核对、收进缓存。请求方中途走了也照样做完。
@@ -189,10 +176,7 @@ impl Job {
     ) {
         let file = self.file;
         let fetching = self.fetch(first, first_index, &mut transfer);
-        if tokio::time::timeout(DOWNLOAD_LIMIT, fetching)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(DOWNLOAD_LIMIT, fetching).await.is_err() {
             warn!("The download time limit has expired while fetching {file} from upstream.");
         }
         let (written, digest) = transfer.finish();

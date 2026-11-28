@@ -168,13 +168,7 @@ pub(crate) fn parse(meta: &str, client_key: &str) -> Result<Gallery, MetaError> 
     if gid == 0 || file_count == 0 || !pages.eq(1..=file_count) {
         return Err(MetaError::Malformed("the file list is incomplete"));
     }
-    Ok(Gallery {
-        gid,
-        minxres,
-        title,
-        files: files.into_values().collect(),
-        information,
-    })
+    Ok(Gallery { gid, minxres, title, files: files.into_values().collect(), information })
 }
 
 fn number(value: &str, complaint: &'static str) -> Result<u32, MetaError> {
@@ -313,14 +307,8 @@ mod tests {
     #[test]
     fn the_directory_is_named_after_the_title_gid_and_resolution() {
         assert_eq!(titled("Title", "org").directory_name(125), "Title [1234]");
-        assert_eq!(
-            titled("Title", "780").directory_name(125),
-            "Title [1234-780x]"
-        );
-        assert_eq!(
-            titled("Title", "780").fallback_directory_name(),
-            "1234-780x"
-        );
+        assert_eq!(titled("Title", "780").directory_name(125), "Title [1234-780x]");
+        assert_eq!(titled("Title", "780").fallback_directory_name(), "1234-780x");
     }
 
     #[test]

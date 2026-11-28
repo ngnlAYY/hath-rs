@@ -153,7 +153,5 @@ fn decimal(s: &str, max_len: usize) -> Option<u32> {
     if s.is_empty() || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse()
-        .ok()
-        .filter(|&n: &u32| n <= i32::MAX.unsigned_abs())
+    s.parse().ok().filter(|&n: &u32| n <= i32::MAX.unsigned_abs())
 }

@@ -36,9 +36,7 @@ pub(crate) async fn connect(port: u16, target: &str, default_port: u16) -> io::R
         socket.set_zero_linger()?;
         socket.connect(remote).await
     };
-    timeout(CONNECT_LIMIT, connecting)
-        .await
-        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+    timeout(CONNECT_LIMIT, connecting).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 /// 映射是 IPv4 上的事，所以只要 IPv4 地址。
@@ -46,9 +44,7 @@ async fn resolve(target: &str, default_port: u16) -> io::Result<SocketAddr> {
     let found = if target.contains(':') {
         lookup_host(target).await?.find(SocketAddr::is_ipv4)
     } else {
-        lookup_host((target, default_port))
-            .await?
-            .find(SocketAddr::is_ipv4)
+        lookup_host((target, default_port)).await?.find(SocketAddr::is_ipv4)
     };
     found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address"))
 }

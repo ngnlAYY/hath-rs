@@ -24,10 +24,7 @@ pub(crate) struct Throttle {
 impl Throttle {
     /// bytes_per_second 为 0 表示不限速。
     pub(crate) fn new(bytes_per_second: u64) -> Option<Self> {
-        (bytes_per_second > 0).then(|| Self {
-            bytes_per_second,
-            next: Mutex::new(Instant::now()),
-        })
+        (bytes_per_second > 0).then(|| Self { bytes_per_second, next: Mutex::new(Instant::now()) })
     }
 
     /// 限速时一份数据该有多大：大约是一个时间片的额度。
@@ -57,10 +54,7 @@ pub(crate) struct Cooldown {
 
 impl Cooldown {
     pub(crate) fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last: Mutex::new(None),
-        }
+        Self { interval, last: Mutex::new(None) }
     }
 
     /// 现在可以再来一次吗？可以的话从现在起重新计时。

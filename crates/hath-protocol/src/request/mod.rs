@@ -114,19 +114,11 @@ fn file_route(
     if !signed {
         return Route::Reject(403);
     }
-    match (
-        HvFile::parse(fileid),
-        additional.get("fileindex"),
-        additional.get("xres"),
-    ) {
+    match (HvFile::parse(fileid), additional.get("fileindex"), additional.get("xres")) {
         (Some(file), Some(&fileindex), Some(&xres))
             if is_digits(fileindex) && (xres == "org" || is_digits(xres)) =>
         {
-            Route::File {
-                file,
-                fileindex: fileindex.to_owned(),
-                xres: xres.to_owned(),
-            }
+            Route::File { file, fileindex: fileindex.to_owned(), xres: xres.to_owned() }
         }
         _ => Route::Reject(404),
     }
@@ -203,20 +195,11 @@ mod tests {
 
         // 没有 protocol 时用 http
         let plain = additional.replace("protocol=https;", "");
-        let expected = ProxyTest {
-            protocol: "http".to_owned(),
-            ..expected
-        };
-        assert_eq!(
-            Command::parse("threaded_proxy_test", &plain),
-            Command::ProxyTest(expected)
-        );
+        let expected = ProxyTest { protocol: "http".to_owned(), ..expected };
+        assert_eq!(Command::parse("threaded_proxy_test", &plain), Command::ProxyTest(expected));
 
         // 其余参数缺一不可
         let incomplete = additional.replace("port=443;", "");
-        assert_eq!(
-            Command::parse("threaded_proxy_test", &incomplete),
-            Command::Invalid
-        );
+        assert_eq!(Command::parse("threaded_proxy_test", &incomplete), Command::Invalid);
     }
 }

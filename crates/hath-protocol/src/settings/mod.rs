@@ -228,9 +228,7 @@ pub fn setting_key(key: &str) -> String {
 
 /// 本机的 Unix 时间（秒）。
 pub fn unix_now() -> i64 {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
 }
 
@@ -254,9 +252,7 @@ mod tests {
     fn server_time_follows_the_server_clock() {
         let mut settings = Settings::default();
         let server_now = unix_now() + 1000;
-        settings
-            .apply("server_time", &server_now.to_string())
-            .unwrap();
+        settings.apply("server_time", &server_now.to_string()).unwrap();
         assert!((999..=1001).contains(&settings.server_time_delta));
         assert!((server_now..=server_now + 2).contains(&settings.server_time()));
     }
@@ -264,28 +260,20 @@ mod tests {
     #[test]
     fn an_absurd_server_time_does_not_overflow() {
         let mut settings = Settings::default();
-        settings
-            .apply("server_time", &i64::MIN.to_string())
-            .unwrap();
+        settings.apply("server_time", &i64::MIN.to_string()).unwrap();
         assert_eq!(settings.server_time_delta, i64::MIN);
         assert!(settings.server_time() < 0);
 
-        settings
-            .apply("server_time", &i64::MAX.to_string())
-            .unwrap();
+        settings.apply("server_time", &i64::MAX.to_string()).unwrap();
         assert_eq!(settings.server_time(), i64::MAX);
     }
 
     #[test]
     fn rpc_servers_are_canonical_and_skip_garbage() {
         let mut settings = Settings::default();
-        settings
-            .apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1")
-            .unwrap();
-        let expected: Vec<IpAddr> = ["1.2.3.4", "5.6.7.8", "2001:db8::1"]
-            .iter()
-            .map(|s| s.parse().unwrap())
-            .collect();
+        settings.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
+        let expected: Vec<IpAddr> =
+            ["1.2.3.4", "5.6.7.8", "2001:db8::1"].iter().map(|s| s.parse().unwrap()).collect();
         assert_eq!(settings.rpc_servers, expected);
     }
 
@@ -307,10 +295,7 @@ mod tests {
         let mut settings = Settings::default();
         assert_eq!(settings.filesystem_blocksize, 4096);
         assert_eq!(settings.apply("filesystem_blocksize", "65536"), Ok(()));
-        assert_eq!(
-            settings.apply("filesystem_blocksize", "65537"),
-            Err(ApplyError::Invalid)
-        );
+        assert_eq!(settings.apply("filesystem_blocksize", "65537"), Err(ApplyError::Invalid));
         assert_eq!(settings.filesystem_blocksize, 65536);
     }
 
@@ -326,12 +311,6 @@ mod tests {
         ]);
         assert_eq!(settings.throttle_bytes, 50000);
         assert_eq!(settings.rpc_path, "17/rpc?x=1");
-        assert_eq!(
-            rejected,
-            [
-                ("bogus=1", ApplyError::Unknown),
-                ("port=abc", ApplyError::Invalid)
-            ]
-        );
+        assert_eq!(rejected, [("bogus=1", ApplyError::Unknown), ("port=abc", ApplyError::Invalid)]);
     }
 }

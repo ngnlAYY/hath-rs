@@ -30,12 +30,7 @@ impl KeepAlive {
         let request = format!(
             "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: keep-alive\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
         );
-        Self {
-            port,
-            host,
-            request: request.into_bytes(),
-            stream: None,
-        }
+        Self { port, host, request: request.into_bytes(), stream: None }
     }
 
     /// 发一个请求并等到答复。返回这次是不是换了一条新的连接。

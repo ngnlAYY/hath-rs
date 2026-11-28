@@ -71,12 +71,7 @@ fn keystamp_matches_java() {
     for row in vectors("keystamp") {
         let server_time = row[2].parse().unwrap();
         let accepted = credentials.verify_keystamp(row[1], row[0], server_time);
-        assert_eq!(
-            verdict(accepted),
-            row[3],
-            "keystamp {:?} at {server_time}",
-            row[1]
-        );
+        assert_eq!(verdict(accepted), row[3], "keystamp {:?} at {server_time}", row[1]);
     }
 }
 
@@ -176,12 +171,7 @@ fn route_matches_java() {
     let credentials = credentials();
     for row in vectors("route") {
         let (target, from_rpc_server) = (row[0], row[1] == "true");
-        let actual = route(
-            target,
-            from_rpc_server,
-            &credentials,
-            row[2].parse().unwrap(),
-        );
+        let actual = route(target, from_rpc_server, &credentials, row[2].parse().unwrap());
         if row[5].ends_with("|OK:0-0") {
             // 一份都不取的测速：官方照常执行，汇报 0 次成功
             let proxy_test = matches!(actual, Route::Command(Command::ProxyTest(_)));

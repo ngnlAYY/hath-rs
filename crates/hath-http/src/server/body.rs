@@ -42,9 +42,9 @@ impl hyper::body::Body for Body {
             Self::Full(content) => {
                 Poll::Ready(content.take().map(|content| Ok(Frame::data(content))))
             }
-            Self::Stream(chunks) => chunks
-                .poll_recv(cx)
-                .map(|chunk| chunk.map(|chunk| Ok(Frame::data(chunk)))),
+            Self::Stream(chunks) => {
+                chunks.poll_recv(cx).map(|chunk| chunk.map(|chunk| Ok(Frame::data(chunk))))
+            }
         }
     }
 
@@ -74,9 +74,7 @@ pub(crate) struct Sink {
 impl Sink {
     /// 每一块数据该有多大。
     pub(crate) fn chunk_size(&self) -> usize {
-        self.throttle
-            .as_ref()
-            .map_or(MAX_CHUNK, |throttle| throttle.chunk_size())
+        self.throttle.as_ref().map_or(MAX_CHUNK, |throttle| throttle.chunk_size())
     }
 
     /// 送出一块数据。返回 false 表示连接已经没了，或者对端太久不读，不用再送。
@@ -104,14 +102,7 @@ pub(crate) fn channel(
     session: Arc<Session>,
 ) -> (Sink, mpsc::Receiver<Bytes>) {
     let (chunks, receiver) = mpsc::channel(1);
-    (
-        Sink {
-            chunks,
-            throttle,
-            session,
-        },
-        receiver,
-    )
+    (Sink { chunks, throttle, session }, receiver)
 }
 
 #[cfg(test)]

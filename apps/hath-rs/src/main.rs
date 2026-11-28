@@ -19,9 +19,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    tracing_subscriber::fmt().with_ansi(std::io::stdout().is_terminal()).init();
 
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,

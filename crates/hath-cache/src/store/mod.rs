@@ -224,10 +224,7 @@ impl Cache {
             state.add(file);
         }
         state.mark(file);
-        state
-            .oldest
-            .entry(file.static_range())
-            .or_insert_with(SystemTime::now);
+        state.oldest.entry(file.static_range()).or_insert_with(SystemTime::now);
         Ok(())
     }
 
@@ -269,10 +266,7 @@ impl Cache {
         }
         let path = file.local_path(&self.dir);
         if let Err(error) = touch_if_stale(&path) {
-            warn!(
-                "Cache: could not update the access time of {}: {error}",
-                path.display()
-            );
+            warn!("Cache: could not update the access time of {}: {error}", path.display());
         }
         true
     }
@@ -311,11 +305,7 @@ impl Cache {
 
         let again = Duration::from_secs(1);
         // 已经超出上限时删得急一些
-        let delay = if size > limit {
-            Duration::from_millis(100)
-        } else {
-            Duration::from_secs(1)
-        };
+        let delay = if size > limit { Duration::from_millis(100) } else { Duration::from_secs(1) };
         let now = SystemTime::now();
         let cutoff = oldest + prune_window(now.duration_since(oldest).unwrap_or_default());
         let dir = self.range_dir(range);
@@ -413,10 +403,7 @@ fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
             .and_then(|name| u8::from_str_radix(name, 16).ok());
         match byte {
             Some(byte) if path.is_dir() => dirs.push((byte, path)),
-            _ => warn!(
-                "Cache: leaving {} alone, it is not part of the cache",
-                path.display()
-            ),
+            _ => warn!("Cache: leaving {} alone, it is not part of the cache", path.display()),
         }
     }
     Ok(dirs)
@@ -498,10 +485,8 @@ mod tests {
 
     /// 把这些文件所在的 static range 都分配给本客户端的设置。
     fn settings_for(files: &[HvFile]) -> Settings {
-        let ranges: Vec<String> = files
-            .iter()
-            .map(|file| format!("{:04x}", file.static_range()))
-            .collect();
+        let ranges: Vec<String> =
+            files.iter().map(|file| format!("{:04x}", file.static_range())).collect();
         let mut settings = Settings::default();
         settings.apply("static_ranges", &ranges.join(";")).unwrap();
         settings
@@ -684,18 +669,9 @@ mod tests {
         let size = cache.size_with_overhead();
         let never = |_| panic!("nothing should be pruned");
 
-        assert_eq!(
-            cache.prune(size + 10 * PRUNE_HEADROOM + 1, never),
-            Duration::from_secs(600)
-        );
-        assert_eq!(
-            cache.prune(size + PRUNE_HEADROOM + 1, never),
-            Duration::from_secs(60)
-        );
-        assert_eq!(
-            cache.prune(size + PRUNE_HEADROOM, never),
-            Duration::from_secs(10)
-        );
+        assert_eq!(cache.prune(size + 10 * PRUNE_HEADROOM + 1, never), Duration::from_secs(600));
+        assert_eq!(cache.prune(size + PRUNE_HEADROOM + 1, never), Duration::from_secs(60));
+        assert_eq!(cache.prune(size + PRUNE_HEADROOM, never), Duration::from_secs(10));
         assert_eq!(cache.count(), 1);
     }
 

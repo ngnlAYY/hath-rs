@@ -48,19 +48,13 @@ impl From<reqwest::Error> for FetchError {
             reason.push_str(&format!(": {cause}"));
             source = cause.source();
         }
-        Self {
-            reason,
-            status: error.status().map(|status| status.as_u16()),
-        }
+        Self { reason, status: error.status().map(|status| status.as_u16()) }
     }
 }
 
 impl From<rustls::Error> for FetchError {
     fn from(error: rustls::Error) -> Self {
-        Self {
-            reason: error.to_string(),
-            status: None,
-        }
+        Self { reason: error.to_string(), status: None }
     }
 }
 
@@ -77,10 +71,7 @@ impl Fetcher {
             Some(proxy) => Some(client(Some(reqwest::Proxy::all(proxy)?))?),
             None => None,
         };
-        Ok(Self {
-            direct: client(None)?,
-            proxied,
-        })
+        Ok(Self { direct: client(None)?, proxied })
     }
 
     /// 发起一次 GET，对方的响应头回来后返回。与官方客户端一样，不声明正文长度的响应不收。

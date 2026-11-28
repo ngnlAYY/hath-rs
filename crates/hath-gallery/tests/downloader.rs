@@ -48,11 +48,9 @@ async fn serve(
             let target = head.split(' ').nth(1).unwrap().to_owned();
             let (status, body) = respond(&target, address);
             seen.lock().push(target);
-            let mut response = format!(
-                "HTTP/1.1 {status} Fake\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
+            let mut response =
+                format!("HTTP/1.1 {status} Fake\r\nContent-Length: {}\r\n\r\n", body.len())
+                    .into_bytes();
             response.extend_from_slice(&body);
             socket.write_all(&response).await.unwrap();
         }
@@ -63,12 +61,8 @@ async fn serve(
 /// 一个把假服务器当作唯一 RPC 服务器的下载器，往 download_dir 里下载。
 fn downloader(server: SocketAddr, download_dir: &std::path::Path) -> Downloader {
     let mut settings = Settings::default();
-    settings
-        .apply("rpc_server_ip", &server.ip().to_string())
-        .unwrap();
-    settings
-        .apply("rpc_server_port", &server.port().to_string())
-        .unwrap();
+    settings.apply("rpc_server_ip", &server.ip().to_string()).unwrap();
+    settings.apply("rpc_server_port", &server.port().to_string()).unwrap();
     settings.apply("skip_free_space_check", "true").unwrap();
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
@@ -83,10 +77,8 @@ fn downloader(server: SocketAddr, download_dir: &std::path::Path) -> Downloader 
 
 /// 一个两页的画廊的元数据；第一页的内容有哈希可以核对，第二页没有。
 fn two_page_gallery(first_page: &str) -> String {
-    let files = format!(
-        "\n1 500 org {} jpg first\n2 501 org unknown png second",
-        sha1_hex(first_page)
-    );
+    let files =
+        format!("\n1 500 org {} jpg first\n2 501 org unknown png second", sha1_hex(first_page));
     let dlhash = sha1_hex(&format!("{KEY}{files}"));
     format!(
         "GID 77\nFILECOUNT 2\nMINXRES org\nDLHASH {dlhash}\nTITLE A \"test\" gallery\nFILELIST{files}\nINFORMATION\nTitle: A test gallery\n"
@@ -138,11 +130,7 @@ async fn a_queued_gallery_is_downloaded_and_reported_done() {
 async fn a_gallery_with_a_forged_file_list_is_not_downloaded() {
     let (server, requests) = serve(|target, _| {
         let forged = two_page_gallery("first page").replace("1 500 org", "1 999 org");
-        if target.starts_with("/16/dl?") {
-            (200, forged.into_bytes())
-        } else {
-            (404, Vec::new())
-        }
+        if target.starts_with("/16/dl?") { (200, forged.into_bytes()) } else { (404, Vec::new()) }
     })
     .await;
     let dir = tempfile::tempdir().unwrap();

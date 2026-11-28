@@ -28,10 +28,7 @@ impl Credentials {
     /// ID 必须为正数，密钥必须正好是 20 位字母数字。
     pub fn new(id: u32, key: &str) -> Option<Self> {
         let valid = id > 0 && key.len() == 20 && key.bytes().all(|b| b.is_ascii_alphanumeric());
-        valid.then(|| Self {
-            id,
-            key: key.to_owned(),
-        })
+        valid.then(|| Self { id, key: key.to_owned() })
     }
 
     /// 解析 client_login 文件的内容 {id}-{key}，忽略首尾空白。
@@ -92,10 +89,7 @@ impl Credentials {
     pub fn verify_speedtest(&self, size: u32, time: i64, key: &str, server_time: i64) -> bool {
         let (id, secret) = (self.id, &self.key);
         time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT
-            && key
-                == sha1_hex(&format!(
-                    "hentai@home-speedtest-{size}-{time}-{id}-{secret}"
-                ))
+            && key == sha1_hex(&format!("hentai@home-speedtest-{size}-{time}-{id}-{secret}"))
     }
 
     /// 向上游取文件时发送的 Hath-Request 头。

@@ -158,10 +158,7 @@ impl Upkeep<'_> {
             ticks.tick().await;
             let (skip, reserve) = {
                 let settings = self.settings.read();
-                (
-                    settings.skip_free_space_check,
-                    settings.disk_remaining_bytes.max(MIN_FREE_BYTES),
-                )
+                (settings.skip_free_space_check, settings.disk_remaining_bytes.max(MIN_FREE_BYTES))
             };
             if skip {
                 continue;

@@ -25,12 +25,7 @@ const GIB: u64 = 1 << 30;
 
 /// 建好程序要用的几个目录。
 pub fn create_directories(options: &Options) -> Result<(), String> {
-    let dirs = [
-        &options.data_dir,
-        &options.cache_dir,
-        &options.temp_dir,
-        &options.download_dir,
-    ];
+    let dirs = [&options.data_dir, &options.cache_dir, &options.temp_dir, &options.download_dir];
     for dir in dirs {
         fs::create_dir_all(dir).map_err(|error| {
             format!(
@@ -86,19 +81,12 @@ fn clear_leftovers(options: &Options) {
     match fs::read_dir(&options.temp_dir) {
         Ok(entries) => {
             for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(TEMP_FILE_PREFIX)
-                {
+                if entry.file_name().to_string_lossy().starts_with(TEMP_FILE_PREFIX) {
                     remove(&entry.path());
                 }
             }
         }
-        Err(error) => warn!(
-            "Could not list the directory {}: {error}",
-            options.temp_dir.display()
-        ),
+        Err(error) => warn!("Could not list the directory {}: {error}", options.temp_dir.display()),
     }
     // 官方客户端的缓存清单：缓存接下来会变，清单就不准了，留着会让官方客户端下次启动时
     // 信以为真
@@ -112,10 +100,7 @@ fn remove(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) => debug!("Deleted the leftover file {}", path.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => warn!(
-            "Could not delete the leftover file {}: {error}",
-            path.display()
-        ),
+        Err(error) => warn!("Could not delete the leftover file {}: {error}", path.display()),
     }
 }
 
@@ -159,14 +144,9 @@ mod tests {
         options.temp_dir = dir.path().join("tmp");
         fs::create_dir_all(&options.data_dir).unwrap();
         fs::create_dir_all(&options.temp_dir).unwrap();
-        let kept = [
-            options.data_dir.join("client_login"),
-            options.temp_dir.join("something_else"),
-        ];
-        let cleared = [
-            options.data_dir.join("pcache_info"),
-            options.temp_dir.join("proxyfile_123"),
-        ];
+        let kept = [options.data_dir.join("client_login"), options.temp_dir.join("something_else")];
+        let cleared =
+            [options.data_dir.join("pcache_info"), options.temp_dir.join("proxyfile_123")];
         for path in kept.iter().chain(&cleared) {
             fs::write(path, "x").unwrap();
         }

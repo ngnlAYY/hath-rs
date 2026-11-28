@@ -89,11 +89,7 @@ impl Mapping {
     /// 映射还是打洞时的那个，才值得向服务器报到。
     pub fn check(&self) -> Result<(), String> {
         let current = self.hole.public_addr();
-        if current == self.public {
-            Ok(())
-        } else {
-            Err(self.changed_to(current))
-        }
+        if current == self.public { Ok(()) } else { Err(self.changed_to(current)) }
     }
 
     /// 等到映射变了，返回没法继续的原因。

@@ -107,11 +107,7 @@ async fn contact(rpc: &RpcClient, settings: &RwLock<Settings>) -> Result<(), Box
 
     let (min_build, cur_build, time_delta) = {
         let settings = settings.read();
-        (
-            settings.min_client_build,
-            settings.cur_client_build,
-            settings.server_time_delta,
-        )
+        (settings.min_client_build, settings.cur_client_build, settings.server_time_delta)
     };
     if min_build > CLIENT_BUILD {
         return Err(format!(
@@ -155,7 +151,7 @@ async fn log_in(rpc: &RpcClient) -> Result<(), Box<dyn Error>> {
             &code,
         ]);
         return Err(
-            "The client appears to be located in a country that H@H does not support.".into(),
+            "The client appears to be located in a country that H@H does not support.".into()
         );
     }
     Err(format!("Authentication failed; check your Client ID and Key (Code: {code})").into())

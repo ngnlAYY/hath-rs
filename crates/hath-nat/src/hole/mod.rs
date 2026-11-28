@@ -112,11 +112,7 @@ impl Hole {
             stun_servers: config.stun_servers,
             next_server: 0,
         };
-        keeper
-            .keepalive
-            .beat()
-            .await
-            .map_err(PunchError::KeepAlive)?;
+        keeper.keepalive.beat().await.map_err(PunchError::KeepAlive)?;
         // 问两台不同的服务器：完全锥形的 NAT 不管连到哪里都用同一个映射
         let first = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
         let second = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
@@ -126,11 +122,7 @@ impl Hole {
 
         let (announce, public) = watch::channel(first);
         let keeper = tokio::spawn(keeper.run(announce));
-        let hole = Self {
-            local_port,
-            public,
-            keeper,
-        };
+        let hole = Self { local_port, public, keeper };
         Ok((listener, hole))
     }
 
@@ -147,10 +139,7 @@ impl Hole {
     /// 等到公网地址不再是 known，返回新的地址。
     pub async fn moved(&self, known: SocketAddrV4) -> SocketAddrV4 {
         let mut public = self.public.clone();
-        let moved = public
-            .wait_for(|&current| current != known)
-            .await
-            .map(|current| *current);
+        let moved = public.wait_for(|&current| current != known).await.map(|current| *current);
         match moved {
             Ok(current) => current,
             // 后台任务只随 Hole 一起结束，走不到这里

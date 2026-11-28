@@ -53,10 +53,9 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fetch(error) => write!(f, "{error}"),
-            Self::TooLarge(length) => write!(
-                f,
-                "the reported length {length} exceeds the maximum allowed file size"
-            ),
+            Self::TooLarge(length) => {
+                write!(f, "the reported length {length} exceeds the maximum allowed file size")
+            }
             Self::Disk(error) => write!(f, "could not write the file: {error}"),
         }
     }
@@ -91,19 +90,14 @@ impl Downloader {
         let mut failures = Vec::new();
         loop {
             self.report_failures(&failures).await;
-            let done = finished
-                .as_ref()
-                .map(|(gid, minxres)| (*gid, minxres.as_str()));
+            let done = finished.as_ref().map(|(gid, minxres)| (*gid, minxres.as_str()));
             let Some(gallery) = self.next_gallery(done).await else {
                 break;
             };
             let Some(dir) = self.prepare_directory(&gallery).await else {
                 break;
             };
-            info!(
-                "GalleryDownloader: Starting download of gallery: {}",
-                gallery.title
-            );
+            info!("GalleryDownloader: Starting download of gallery: {}", gallery.title);
             failures = self.download_gallery(&gallery, &dir).await;
             finished = Some((gallery.gid, gallery.minxres));
         }
@@ -160,10 +154,7 @@ impl Downloader {
         match tokio::fs::create_dir_all(&dir).await {
             Ok(()) => Some(dir),
             Err(error) => {
-                warn!(
-                    "GalleryDownloader: Could not create {}: {error}",
-                    dir.display()
-                );
+                warn!("GalleryDownloader: Could not create {}: {error}", dir.display());
                 None
             }
         }
@@ -171,12 +162,7 @@ impl Downloader {
 
     /// 下载一个画廊，返回失败过的来源。
     async fn download_gallery(&self, gallery: &Gallery, dir: &Path) -> Vec<String> {
-        let mut job = Job {
-            downloader: self,
-            gallery,
-            dir,
-            failures: Vec::new(),
-        };
+        let mut job = Job { downloader: self, gallery, dir, failures: Vec::new() };
         let count = gallery.files.len();
         let mut complete = vec![false; count];
         let mut attempts = vec![0u32; count];
@@ -212,19 +198,13 @@ impl Downloader {
         }
 
         if complete.iter().all(|&done| done) {
-            info!(
-                "GalleryDownloader: Finished download of gallery: {}",
-                gallery.title
-            );
+            info!("GalleryDownloader: Finished download of gallery: {}", gallery.title);
             let info_file = dir.join(INFO_FILENAME);
             if let Err(error) = tokio::fs::write(info_file, &gallery.information).await {
                 warn!("GalleryDownloader: Could not write galleryinfo file: {error}");
             }
         } else {
-            warn!(
-                "GalleryDownloader: Permanently failed downloading gallery: {}",
-                gallery.title
-            );
+            warn!("GalleryDownloader: Permanently failed downloading gallery: {}", gallery.title);
         }
         job.failures
     }
@@ -274,17 +254,10 @@ impl Downloader {
     ) -> Result<String, Failure> {
         let (limit, rate) = {
             let settings = self.settings.read();
-            let rate = if settings.disable_download_bwm {
-                0
-            } else {
-                settings.throttle_bytes
-            };
+            let rate = if settings.disable_download_bwm { 0 } else { settings.throttle_bytes };
             (settings.max_allowed_filesize, rate)
         };
-        let mut incoming = self
-            .fetcher
-            .get(source, &[], DOWNLOAD_LIMIT, via_proxy)
-            .await?;
+        let mut incoming = self.fetcher.get(source, &[], DOWNLOAD_LIMIT, via_proxy).await?;
         if incoming.length() > limit {
             return Err(Failure::TooLarge(incoming.length()));
         }
@@ -325,9 +298,9 @@ impl Job<'_> {
         }
         let intact = metadata.len() > 0
             && match &file.sha1 {
-                Some(expected) => sha1_of(path.clone())
-                    .await
-                    .is_ok_and(|actual| actual == *expected),
+                Some(expected) => {
+                    sha1_of(path.clone()).await.is_ok_and(|actual| actual == *expected)
+                }
                 None => true,
             };
         if !intact {
@@ -340,20 +313,18 @@ impl Job<'_> {
     async fn download(&mut self, file: &GalleryFile, attempt: u32) -> bool {
         let (gid, page) = (self.gallery.gid, file.page);
         let rpc = &self.downloader.rpc;
-        let source = match rpc
-            .downloader_fetch(gid, page, file.fileindex, &file.xres, attempt)
-            .await
-        {
-            Ok(Some(source)) => source,
-            Ok(None) => {
-                warn!("Failed to fetch source URL for page={page}");
-                return false;
-            }
-            Err(error) => {
-                warn!("Failed to fetch source URL for page={page}: {error}");
-                return false;
-            }
-        };
+        let source =
+            match rpc.downloader_fetch(gid, page, file.fileindex, &file.xres, attempt).await {
+                Ok(Some(source)) => source,
+                Ok(None) => {
+                    warn!("Failed to fetch source URL for page={page}");
+                    return false;
+                }
+                Err(error) => {
+                    warn!("Failed to fetch source URL for page={page}: {error}");
+                    return false;
+                }
+            };
         if !source.starts_with("http://") && !source.starts_with("https://") {
             warn!("Invalid protocol for source URL for page={page}");
             return false;
@@ -411,9 +382,7 @@ async fn sha1_of(path: PathBuf) -> io::Result<String> {
         }
         Ok(hex::encode(digest.finalize()))
     });
-    hashing
-        .await
-        .unwrap_or_else(|error| Err(io::Error::other(error)))
+    hashing.await.unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 
 /// 删掉一个文件；它本来就不在不算错。
@@ -421,10 +390,7 @@ async fn remove(path: &Path) {
     match tokio::fs::remove_file(path).await {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => warn!(
-            "GalleryDownloader: Could not delete {}: {error}",
-            path.display()
-        ),
+        Err(error) => warn!("GalleryDownloader: Could not delete {}: {error}", path.display()),
     }
 }
 
@@ -432,9 +398,7 @@ async fn remove(path: &Path) {
 fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     // 去掉端口。方括号里的 IPv6 地址自己也带冒号
     match host.rfind(':') {
         Some(colon) if !host[colon..].contains(']') => &host[..colon],

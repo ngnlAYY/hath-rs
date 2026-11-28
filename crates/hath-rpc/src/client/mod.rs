@@ -41,17 +41,10 @@ impl ServerPick {
     /// 当前应当使用的服务器；列表为空时是 None。
     fn pick(&mut self, servers: &[IpAddr]) -> Option<IpAddr> {
         if !self.current.is_some_and(|ip| servers.contains(&ip)) {
-            let healthy: Vec<IpAddr> = servers
-                .iter()
-                .copied()
-                .filter(|&ip| Some(ip) != self.last_failed)
-                .collect();
+            let healthy: Vec<IpAddr> =
+                servers.iter().copied().filter(|&ip| Some(ip) != self.last_failed).collect();
             // 只剩刚失败的那一台时，仍然用它
-            let pool = if healthy.is_empty() {
-                servers
-            } else {
-                &healthy
-            };
+            let pool = if healthy.is_empty() { servers } else { &healthy };
             self.current = fastrand::choice(pool.iter().copied());
         }
         self.current
@@ -131,12 +124,7 @@ impl RpcClient {
             .pool_max_idle_per_host(0)
             .build()
             .map_err(io::Error::other)?;
-        Ok(Self {
-            http,
-            credentials,
-            settings,
-            servers: Mutex::default(),
-        })
+        Ok(Self { http, credentials, settings, servers: Mutex::default() })
     }
 
     /// 向服务器同步时钟，并取得它要求的最低 build 和当前的官方 build。
@@ -310,10 +298,7 @@ impl RpcClient {
 
     /// 应用服务器下发的设置行，没有被应用的逐条告警。
     fn apply_settings(&self, lines: &[String]) {
-        let rejected = self
-            .settings
-            .write()
-            .update(lines.iter().map(String::as_str));
+        let rejected = self.settings.write().update(lines.iter().map(String::as_str));
         for (line, error) in rejected {
             warn!("Setting {line} was not applied: {error}");
         }

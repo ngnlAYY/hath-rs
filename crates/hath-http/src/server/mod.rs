@@ -85,15 +85,8 @@ impl Server {
     /// 一开始只有 RPC 服务器连得进来，供它在登录过程中测试本客户端；
     /// allow_normal_connections 之后才对所有人开放。
     pub fn start(listener: TcpListener, p12: &[u8], context: Context) -> io::Result<Self> {
-        let Context {
-            credentials,
-            settings,
-            cache,
-            rpc,
-            fetcher,
-            temp_dir,
-            start_downloader,
-        } = context;
+        let Context { credentials, settings, cache, rpc, fetcher, temp_dir, start_downloader } =
+            context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -109,11 +102,7 @@ impl Server {
         .map_err(io::Error::other)?;
         let throttle = {
             let settings = settings.read();
-            let rate = if settings.disable_bwm {
-                0
-            } else {
-                settings.throttle_bytes
-            };
+            let rate = if settings.disable_bwm { 0 } else { settings.throttle_bytes };
             Throttle::new(rate).map(Arc::new)
         };
 
@@ -136,11 +125,7 @@ impl Server {
             server_name,
         });
         let accepting = tokio::spawn(accept(shared.clone(), listener));
-        Ok(Self {
-            local_addr,
-            shared,
-            accepting,
-        })
+        Ok(Self { local_addr, shared, accepting })
     }
 
     /// 实际监听的地址。
