@@ -1,0 +1,29 @@
+# 本仓库的工具与命令入口。用到的工具只有 Rust 工具链，它的版本写在 rust-toolchain.toml，
+# mise 照着那个文件安装；任务（`mise run <名字>`）总在这套工具链的环境里执行。
+# 第一次使用先 mise trust，再 mise install。
+
+[settings]
+# Rust 的版本和组件只在 rust-toolchain.toml 维护，这里不另写一份：
+# rustup、cargo 和 Dockerfile 的构建阶段读的也是那个文件。
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tasks.fmt]
+description = "只检查 rustfmt 格式，不写文件"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "对工作区的全部目标跑 Clippy，警告即失败"
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "工作区的全部测试"
+run = "cargo test --locked --workspace"
+
+[tasks.verify]
+description = "提交前的完整检查：格式 → Clippy → 测试"
+# 三项依次执行，前一项失败就停下。后两项共用 target，写成 depends 会被并行启动、互相等锁。
+run = [{ task = "fmt" }, { task = "lint" }, { task = "test" }]
+
+[tasks.build]
+description = "发布构建，产物是 target/release/hath-rs"
+run = "cargo build --locked --release --bin hath-rs"

@@ -1,1 +1,3 @@
 /target
+# mise 的本机覆盖配置不入库。
+mise.local.toml

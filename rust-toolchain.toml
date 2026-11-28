@@ -1,5 +1,5 @@
 [toolchain]
-# 固定到 rustup 已能下载的最新 stable。本机的构建、检查和 Dockerfile 的构建阶段都以这里为准。
+# 固定到 rustup 已能下载的最新 stable。rustup、mise 和 Dockerfile 的构建阶段都以这里为准。
 channel = "1.100.1"
 # 静态检查用到的组件：cargo clippy 和 cargo fmt。
 components = ["clippy", "rustfmt"]
