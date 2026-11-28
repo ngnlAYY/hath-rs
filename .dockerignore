@@ -1,2 +1,4 @@
 .git
 target
+# 构建镜像用的工具链由基础镜像的标签固定，不必为这个文件声明的组件再去下载
+rust-toolchain.toml

@@ -1,0 +1,7 @@
+[toolchain]
+# 固定开发和测试时用的 stable；Dockerfile 里构建镜像用的版本与它保持一致。
+channel = "1.88.0"
+# 静态检查用到的组件。
+components = ["clippy", "rustfmt"]
+# 最小安装，额外的组件由上一项声明。
+profile = "minimal"
