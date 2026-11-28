@@ -11,6 +11,7 @@ hath-fetch.workspace = true
 hath-metrics.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true
+hath-throttle.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 sha1.workspace = true
@@ -19,4 +20,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "test-util"] }

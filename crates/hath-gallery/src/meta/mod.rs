@@ -54,7 +54,7 @@ pub(crate) struct Gallery {
     pub(crate) information: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GalleryFile {
     pub(crate) page: u32,
     pub(crate) fileindex: u32,

@@ -36,7 +36,9 @@ Network:
                              when a proxy or NAT rewrites the source address
   --disable-flood-control    Do not block addresses that connect too often
   --disable-bwm              Do not limit the upload speed
-  --disable-download-bwm     Do not limit the gallery download speed
+  --disable-download-bwm     Do not limit the gallery download speed. Without a
+                             limit, up to four files of a gallery are
+                             downloaded at once; with one, one at a time
   --disable-server-header    Do not send the Server header, by which scanners
                              would tell that this is an H@H client
   --sni-strict               Show the certificate only to those who ask for a

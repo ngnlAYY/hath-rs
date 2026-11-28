@@ -367,6 +367,7 @@ dependencies = [
  "hath-metrics",
  "hath-protocol",
  "hath-rpc",
+ "hath-throttle",
  "hex",
  "parking_lot",
  "sha1 0.11.0",

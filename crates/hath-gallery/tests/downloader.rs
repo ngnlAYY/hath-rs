@@ -4,6 +4,8 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use hath_fetch::{Fetcher, Local};
 use hath_gallery::Downloader;
@@ -112,9 +114,12 @@ async fn a_queued_gallery_is_downloaded_and_reported_done() {
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
+    let started = Instant::now();
 
     downloader(server, dir.path()).run().await;
 
+    // 向服务器要第二页的来源之前，歇了一秒
+    assert!(started.elapsed() >= Duration::from_secs(1));
     let gallery = dir.path().join("A test gallery [77]");
     let read = |name: &str| fs::read_to_string(gallery.join(name)).unwrap();
     assert_eq!(read("first.jpg"), "first page");
@@ -126,6 +131,93 @@ async fn a_queued_gallery_is_downloaded_and_reported_done() {
     assert!(requests[0].starts_with("/16/dl?clientbuild=181&act=fetchqueue&add=&"));
     let last = requests.last().unwrap();
     assert!(last.starts_with("/16/dl?clientbuild=181&act=fetchqueue&add=77;org&"));
+}
+
+/// 一台慢吞吞的文件来源：每个请求都压上 hold 这么久才给。返回它的地址，和它手上同时压着的
+/// 请求最多有过几个。
+async fn slow_source(hold: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (held, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let peak = most.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (held, peak) = (held.clone(), peak.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                peak.fetch_max(held.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(hold).await;
+                held.fetch_sub(1, Ordering::SeqCst);
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage")
+                    .await
+                    .unwrap();
+            });
+        }
+    });
+    (address, most)
+}
+
+/// 一台假的 RPC 服务器：队列里只有一个 pages 页的画廊，哪一页都要从 source 取，都没有哈希
+/// 可以核对。
+async fn queueing(pages: u32, source: SocketAddr) -> SocketAddr {
+    let (server, _) = serve(move |target, _| {
+        let body = if target.starts_with("/16/dl?") {
+            if target.contains("add=78;org&") {
+                b"NO_PENDING_DOWNLOADS".to_vec()
+            } else {
+                let files: String = (1..=pages)
+                    .map(|page| format!("\n{page} {} org unknown jpg page{page}", 500 + page))
+                    .collect();
+                let dlhash = sha1_hex(&format!("{KEY}{files}"));
+                format!(
+                    "GID 78\nFILECOUNT {pages}\nMINXRES org\nDLHASH {dlhash}\nTITLE Many pages\nFILELIST{files}\nINFORMATION\n"
+                )
+                .into_bytes()
+            }
+        } else if target.contains("act=dlfetch&add=78;") {
+            signed(&[&format!("http://{source}/page")])
+        } else {
+            return (404, Vec::new());
+        };
+        (200, body)
+    })
+    .await;
+    server
+}
+
+#[tokio::test]
+async fn up_to_four_files_of_a_gallery_are_downloaded_at_once() {
+    // 每秒向服务器要一个来源：第五个文件轮到的时候，头四个都还压在来源手上
+    let (source, most) = slow_source(Duration::from_millis(4300)).await;
+    let server = queueing(5, source).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    downloader(server, dir.path()).run().await;
+
+    let gallery = dir.path().join("Many pages [78]");
+    // 五页，加上说明文字
+    assert_eq!(fs::read_dir(&gallery).unwrap().count(), 6);
+    assert_eq!(fs::read_to_string(gallery.join("page5.jpg")).unwrap(), "page");
+    assert_eq!(most.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn under_a_speed_limit_the_files_are_downloaded_one_at_a_time() {
+    let (source, most) = slow_source(Duration::from_millis(1500)).await;
+    let server = queueing(2, source).await;
+    let dir = tempfile::tempdir().unwrap();
+    let downloader = downloader(server, dir.path());
+    downloader.settings.write().apply("throttle_bytes", "1000000000").unwrap();
+
+    downloader.run().await;
+
+    assert_eq!(fs::read_dir(dir.path().join("Many pages [78]")).unwrap().count(), 3);
+    assert_eq!(most.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
