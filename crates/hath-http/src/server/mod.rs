@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use hath_cache::Cache;
 use hath_fetch::Fetcher;
+use hath_metrics::Metrics;
 use hath_protocol::CLIENT_VERSION;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
@@ -75,6 +76,10 @@ pub struct Context {
     pub start_downloader: Arc<Notify>,
     /// 响应里带不带 Server 头。不带的话，扫描器就认不出这是个 H@H 客户端。
     pub server_header: bool,
+    /// 服务做了什么都记在这里面。
+    pub metrics: Arc<Metrics>,
+    /// 谁来要 /metrics 就把这些读数给谁。
+    pub metrics_endpoint: bool,
 }
 
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
@@ -99,6 +104,8 @@ impl Server {
             temp_dir,
             start_downloader,
             server_header,
+            metrics,
+            metrics_endpoint,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
@@ -144,6 +151,8 @@ impl Server {
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
             verification: Cooldown::new(VERIFICATION_INTERVAL),
             server_name,
+            metrics,
+            metrics_endpoint,
         });
         let accepting = tokio::spawn(accept(shared.clone(), listener));
         Ok(Self { local_addr, shared, accepting })
@@ -207,6 +216,9 @@ struct Shared {
     verification: Cooldown,
     /// Server 头的内容；不发这个头时是 None。
     server_name: Option<HeaderValue>,
+    metrics: Arc<Metrics>,
+    /// /metrics 这个地址有没有人答。
+    metrics_endpoint: bool,
 }
 
 impl Shared {

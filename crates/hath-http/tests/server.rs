@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 use hath_cache::Cache;
 use hath_fetch::{Fetcher, Local};
 use hath_http::{Context, Server};
+use hath_metrics::Metrics;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
 use hath_protocol::sign::{Credentials, sha1_hex};
@@ -110,11 +111,13 @@ struct Setup {
     server_header: bool,
     /// 图片代理的地址。
     proxy: Option<String>,
+    /// 读数给不给人看。
+    metrics_endpoint: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { server_header: true, proxy: None }
+        Self { server_header: true, proxy: None, metrics_endpoint: false }
     }
 }
 
@@ -149,6 +152,8 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
         temp_dir: temp.path().to_owned(),
         start_downloader: start_downloader.clone(),
         server_header: setup.server_header,
+        metrics: Arc::new(Metrics::new()),
+        metrics_endpoint: setup.metrics_endpoint,
     };
     let server = Server::start(listener, &p12, context).unwrap();
     Fixture { server, certificate, temp, start_downloader }
@@ -318,6 +323,63 @@ async fn a_file_is_handed_over_under_the_name_at_the_end_of_its_address() {
     let reply = get(&fixture, &url.replace("keystamp=", "keystamp=1")).await;
     assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
     assert_eq!(disposition(&reply), [] as [&str; 0]);
+}
+
+#[tokio::test]
+async fn the_metrics_are_handed_out_only_when_that_was_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    assert_eq!(get(&fixture, "/metrics").await.status, "HTTP/1.1 404 Not Found");
+
+    let setup = Setup { metrics_endpoint: true, ..Setup::default() };
+    let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+    fixture.server.allow_normal_connections();
+    assert_eq!(get(&fixture, &file_url(&file)).await.text(), "0123456789");
+
+    let reply = get(&fixture, "/metrics").await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    let kind = "Content-Type: application/openmetrics-text; version=1.0.0; charset=utf-8";
+    assert!(reply.has(kind), "{:?}", reply.headers);
+    // 算上要读数的这一个，来过两个请求；眼下正在处理的至少有这一个
+    assert!(!reply.text().lines().any(|written| written == "hath_connections 0"));
+    for line in [
+        "hath_cache_sent_total 2",
+        "hath_cache_count 1",
+        "hath_static_range 1",
+        "hath_cache_size_bytes 2058",
+    ] {
+        assert!(reply.text().lines().any(|written| written == line), "{line}: {}", reply.text());
+    }
+    assert!(reply.text().ends_with("# EOF\n"));
+}
+
+#[tokio::test]
+async fn a_file_fetched_from_upstream_shows_in_the_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "fetched from upstream";
+    let fileid = format!("{}-{}-jpg", sha1_hex(content), content.len());
+    let file = HvFile::parse(&fileid).unwrap();
+    let upstream = rpc_answering(content.as_bytes().to_vec()).await;
+    let source = format!("http://{upstream}/image");
+    let rpc = rpc_answering(signed(&[&source])).await;
+    let setup = Setup { metrics_endpoint: true, ..Setup::default() };
+    let fixture = bind_with(dir.path(), &[file], rpc, setup).await;
+    fixture.server.allow_normal_connections();
+
+    assert_eq!(get(&fixture, &file_url(&file)).await.text(), content);
+    downloads_settled(&fixture).await;
+
+    let reply = get(&fixture, "/metrics").await;
+    for line in [
+        "hath_cache_received_total 1",
+        "hath_cache_received_size_bytes_total 21",
+        "hath_cache_received_duration_seconds_count{phase=\"FetchUrl\"} 1",
+        "hath_cache_received_duration_seconds_count{phase=\"Download\"} 1",
+    ] {
+        assert!(reply.text().lines().any(|written| written == line), "{line}: {}", reply.text());
+    }
 }
 
 #[tokio::test]

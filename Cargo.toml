@@ -17,6 +17,7 @@ hath-cache = { path = "crates/hath-cache" }
 hath-fetch = { path = "crates/hath-fetch" }
 hath-gallery = { path = "crates/hath-gallery" }
 hath-http = { path = "crates/hath-http" }
+hath-metrics = { path = "crates/hath-metrics" }
 hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
@@ -30,6 +31,7 @@ hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 p12 = "0.6.3"
 parking_lot = "0.12.5"
+prometheus-client = "0.26.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha1 = "0.11.0"
 tempfile = "3.27.0"

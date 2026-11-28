@@ -4,8 +4,9 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use hath_metrics::Metrics;
 use hyper::body::{Bytes, Frame, SizeHint};
 use tokio::sync::mpsc;
 
@@ -64,6 +65,54 @@ impl hyper::body::Body for Body {
     }
 }
 
+/// 记着账的正文：送出了多少字节、从收到请求算起用了多久，送完或者连接没了的时候报上去。
+pub(crate) struct Accounted {
+    body: Body,
+    sent: u64,
+    since: Instant,
+    metrics: Arc<Metrics>,
+}
+
+impl Accounted {
+    /// since 是收到请求的时候。
+    pub(crate) fn new(body: Body, since: Instant, metrics: Arc<Metrics>) -> Self {
+        Self { body, sent: 0, since, metrics }
+    }
+}
+
+impl hyper::body::Body for Accounted {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            this.sent += u64::try_from(data.len()).unwrap_or(u64::MAX);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl Drop for Accounted {
+    fn drop(&mut self) {
+        self.metrics.response_finished(self.sent, self.since.elapsed());
+    }
+}
+
 /// 流式正文的写入端：按限速把数据一块一块地送给连接。
 pub(crate) struct Sink {
     chunks: mpsc::Sender<Bytes>,
@@ -107,9 +156,45 @@ pub(crate) fn channel(
 
 #[cfg(test)]
 mod tests {
+    use hyper::body::Body as _;
     use tokio::time::Instant;
 
     use super::*;
+
+    /// 此刻的读数里，名字是 name 的那一行的值。
+    fn reading(metrics: &Metrics, name: &str) -> String {
+        let readings = hath_metrics::Readings {
+            connections: 0,
+            static_ranges: 0,
+            cache_capacity: 0,
+            cache_count: 0,
+            cache_size: 0,
+        };
+        let text = metrics.encode(&readings).unwrap();
+        let line = text.lines().find(|line| line.starts_with(name)).unwrap();
+        line.rsplit(' ').next().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn what_was_sent_is_reported_when_the_body_is_done_with() {
+        const SENT: &str = "hath_cache_sent_size_bytes_total";
+        const DONE: &str = "hath_cache_sent_duration_seconds_count";
+        let metrics = Arc::new(Metrics::new());
+        let (sink, chunks) = channel(None, Arc::new(Session::default()));
+        let since = std::time::Instant::now();
+        let mut body = Accounted::new(Body::Stream(chunks), since, metrics.clone());
+
+        for chunk in ["first", "second"] {
+            assert!(sink.send(Bytes::from_static(chunk.as_bytes())).await);
+            let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            assert_eq!(frame.unwrap().unwrap().into_data().unwrap(), chunk);
+        }
+        // 对端中途走了：送出去的也就是这些
+        drop(body);
+
+        assert_eq!(reading(&metrics, SENT), "11");
+        assert_eq!(reading(&metrics, DONE), "1");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_stops_reading_is_reported_as_stalled() {

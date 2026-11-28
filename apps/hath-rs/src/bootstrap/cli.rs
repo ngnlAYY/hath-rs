@@ -39,6 +39,8 @@ Network:
   --disable-download-bwm     Do not limit the gallery download speed
   --disable-server-header    Do not send the Server header, by which scanners
                              would tell that this is an H@H client
+  --enable-metrics           Answer /metrics on the same port with the client's
+                             counters in the OpenMetrics format, for Prometheus
   --proxy=URL                Fetch files from upstream through this proxy:
                              socks5://[USER:PASSWORD@]HOST:PORT or http://...
                              When it cannot be reached, and on the last try of
@@ -131,6 +133,8 @@ pub struct Options {
     pub dscp: u8,
     /// 响应里不带 Server 头。
     pub disable_server_header: bool,
+    /// 谁来要 /metrics 就把读数给谁。
+    pub enable_metrics: bool,
     /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
     pub rescan_cache: bool,
     /// 要核对缓存文件的内容时也不等，放到后台去做。
@@ -164,6 +168,7 @@ impl Default for Options {
             host: None,
             dscp: 0,
             disable_server_header: false,
+            enable_metrics: false,
             rescan_cache: false,
             force_background_scan: false,
             nat_forward: false,
@@ -202,6 +207,7 @@ impl Options {
             }
             "host" => self.host = Some(value.parse().map_err(|_| ApplyError::Invalid)?),
             "disable_server_header" => self.disable_server_header = value == "true",
+            "enable_metrics" => self.enable_metrics = value == "true",
             "rescan_cache" => self.rescan_cache = value == "true",
             "force_background_scan" => self.force_background_scan = value == "true",
             "dscp" => {
@@ -450,6 +456,15 @@ mod tests {
         assert_eq!(asked(&["--nat-forward"]), (true, false));
         assert_eq!(asked(&["--nat_forward=false"]), (false, false));
         assert_eq!(asked(&["--nat-punch", "--nat-forward"]), (true, true));
+    }
+
+    #[test]
+    fn the_metrics_are_kept_to_ourselves_unless_asked_for() {
+        let enabled =
+            |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.enable_metrics;
+        assert!(!enabled(&[]));
+        assert!(enabled(&["--enable-metrics"]));
+        assert!(!enabled(&["--enable_metrics=false"]));
     }
 
     #[test]

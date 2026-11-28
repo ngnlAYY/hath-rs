@@ -73,6 +73,7 @@ fn downloader(server: SocketAddr, download_dir: &std::path::Path) -> Downloader 
         rpc: Arc::new(RpcClient::new(credentials, settings, fetcher.clone())),
         fetcher,
         download_dir: download_dir.to_owned(),
+        metrics: Arc::default(),
     }
 }
 

@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hath_fetch::{FetchError, Incoming, Limits};
+use hath_metrics::Metrics;
 use hath_protocol::hvfile::HvFile;
 use hyper::StatusCode;
 use parking_lot::Mutex;
@@ -149,14 +150,20 @@ struct Job {
     sources: Vec<String>,
     /// Hath-Request 头的内容，上游凭它确认请求来自本客户端。
     signature: String,
+    /// 知道了去哪里取、开始向上游要的时候。
+    started: Instant,
 }
 
 impl Job {
     /// 问服务器 file 可以去哪里取。
     async fn new(shared: &Arc<Shared>, file: HvFile, fileindex: &str, xres: &str) -> Self {
         let fileid = file.to_string();
+        let asked = Instant::now();
         let sources = match shared.rpc.static_range_fetch(fileindex, xres, &fileid).await {
-            Ok(sources) => sources,
+            Ok(sources) => {
+                shared.metrics.sources_fetched(asked.elapsed());
+                sources
+            }
             Err(error) => {
                 warn!("Could not ask the server where to fetch {fileid} from: {error}");
                 Vec::new()
@@ -167,6 +174,7 @@ impl Job {
             file,
             sources,
             signature: shared.credentials.hath_request(&fileid),
+            started: Instant::now(),
         }
     }
 
@@ -251,6 +259,7 @@ impl Job {
             warn!("The download time limit has expired while fetching {file} from upstream.");
         }
         let (written, digest) = transfer.finish();
+        let took = self.started.elapsed();
         if written != u64::from(file.size()) {
             debug!(
                 "Proxy-downloaded file {file} is incomplete, and will not be stored. (bytes={written})"
@@ -261,6 +270,7 @@ impl Job {
             debug!("Proxy-downloaded file {file} is corrupt, and will not be stored.");
             return;
         }
+        self.shared.metrics.file_received(took);
         let cache = self.shared.cache.clone();
         match blocking(move || cache.import(temp.path(), &file)).await {
             Ok(()) => debug!("Proxy-downloaded file {file} was successfully stored in cache."),
@@ -281,7 +291,7 @@ impl Job {
                         self.request(index, attempt + 1 < ATTEMPTS).await?
                     }
                 };
-                transfer.absorb(incoming).await
+                transfer.absorb(incoming, &self.shared.metrics).await
             };
             match received.await {
                 Ok(()) => return,
@@ -305,7 +315,7 @@ struct Transfer {
 
 impl Transfer {
     /// 收下一个响应的正文。重试时对方又从头发起，已经收下的部分跳过。
-    async fn absorb(&mut self, mut incoming: Incoming) -> Result<(), Failure> {
+    async fn absorb(&mut self, mut incoming: Incoming, metrics: &Metrics) -> Result<(), Failure> {
         let mut skip = self.written;
         while let Some(mut chunk) = incoming.chunk().await? {
             let skipped = usize::try_from(skip).map_or(chunk.len(), |skip| skip.min(chunk.len()));
@@ -318,7 +328,9 @@ impl Transfer {
             // 数据真正落进文件之后，才能让读的那一边看到
             self.writer.flush().await?;
             self.digest.update(&chunk);
-            self.written += u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+            metrics.upstream_bytes(length);
+            self.written += length;
             self.progress.send_replace(self.written);
         }
         Ok(())

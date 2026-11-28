@@ -4,7 +4,9 @@ use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
+use hath_metrics::Readings;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::request::{Command, Route, route};
 use hyper::body::Incoming;
@@ -15,13 +17,17 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
 
-use super::body::{self, Body};
+use super::body::{self, Accounted, Body};
 use super::relay::{self, Relayed};
 use super::{Session, Shared, blocking, conditional, proxy_test, source};
 use crate::admission::Peer;
 
 const HTML: &str = "text/html; charset=ISO-8859-1";
 const PLAIN: &str = "text/plain; charset=ISO-8859-1";
+const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+/// 读数在这个地址上，与 hath-rust 一致。
+const METRICS_PATH: &str = "/metrics";
 
 /// 文件由内容的 SHA-1 命名，同一个地址下的内容永远不变。官方客户端没有写 immutable。
 const FILE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
@@ -155,7 +161,9 @@ pub(crate) async fn respond(
     peer: Peer,
     session: &Arc<Session>,
     request: Request<Incoming>,
-) -> Response<Body> {
+) -> Response<Accounted> {
+    let since = Instant::now();
+    shared.metrics.request_started();
     let method = request.method();
     let target = request.uri().path_and_query().map_or("", |target| target.as_str());
     let reply = if method == Method::GET || method == Method::HEAD {
@@ -176,7 +184,7 @@ pub(crate) async fn respond(
     } else {
         reply.content.into_body(shared, peer, session)
     };
-    let mut response = Response::new(body);
+    let mut response = Response::new(Accounted::new(body, since, shared.metrics.clone()));
     *response.status_mut() = reply.status;
     let headers = response.headers_mut();
     if let Some(name) = &shared.server_name {
@@ -204,6 +212,9 @@ async fn answer(
     headers: &HeaderMap,
     target: &str,
 ) -> Reply {
+    if shared.metrics_endpoint && target.split('?').next() == Some(METRICS_PATH) {
+        return metrics_reply(shared);
+    }
     let server_time = shared.settings.read().server_time();
     match route(target, peer.rpc_server, &shared.credentials, server_time) {
         Route::Reject(code) => {
@@ -228,6 +239,24 @@ async fn answer(
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
             command_reply(shared, command).await
+        }
+    }
+}
+
+/// 此刻的各种读数。
+fn metrics_reply(shared: &Shared) -> Reply {
+    let readings = Readings {
+        connections: shared.gate.open_connections(),
+        static_ranges: u64::try_from(shared.cache.range_count()).unwrap_or(u64::MAX),
+        cache_capacity: shared.settings.read().disk_limit_bytes,
+        cache_count: shared.cache.count(),
+        cache_size: shared.cache.size_with_overhead(),
+    };
+    match shared.metrics.encode(&readings) {
+        Ok(text) => Reply::text(OPENMETRICS, &text),
+        Err(error) => {
+            warn!("Could not write out the metrics: {error}");
+            Reply::error(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }

@@ -18,6 +18,7 @@ use hath_cache::Cache;
 use hath_fetch::Fetcher;
 use hath_gallery::Downloader;
 use hath_http::{Context, Server};
+use hath_metrics::Metrics;
 use hath_nat::Forward;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
@@ -138,6 +139,8 @@ struct Client {
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
     server: Server,
+    /// HTTPS 服务和画廊下载器做了什么都记在这里面。
+    metrics: Arc<Metrics>,
     /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
     mapping: Option<Mapping>,
     /// 请路由器转发监听的端口的那份差事；没有要求转发时是 None。
@@ -194,6 +197,7 @@ impl Client {
             None => listener::listen(options.host, port, options.dscp)?,
         };
         let start_downloader = Arc::new(Notify::new());
+        let metrics = Arc::new(Metrics::new());
         let context = Context {
             credentials: credentials.clone(),
             settings: settings.clone(),
@@ -203,6 +207,8 @@ impl Client {
             temp_dir: options.temp_dir.clone(),
             start_downloader: start_downloader.clone(),
             server_header: !options.disable_server_header,
+            metrics: metrics.clone(),
+            metrics_endpoint: options.enable_metrics,
         };
         let server = Server::start(listener, &p12, context)
             .map_err(|error| format!("Could not start the internal HTTP server: {error}"))?;
@@ -213,6 +219,9 @@ impl Client {
             "Internal HTTP Server was successfully started, and is listening on port {}",
             server.local_addr().port()
         );
+        if options.enable_metrics {
+            info!("Metrics endpoint enabled at '/metrics'");
+        }
 
         if let Some(mapping) = &mapping {
             mapping.check()?;
@@ -232,6 +241,7 @@ impl Client {
             cache,
             fetcher,
             server,
+            metrics,
             mapping,
             forward,
             start_downloader,
@@ -344,6 +354,7 @@ impl Client {
             rpc: self.rpc.clone(),
             fetcher: self.fetcher.clone(),
             download_dir: self.options.download_dir.clone(),
+            metrics: self.metrics.clone(),
         };
         loop {
             self.start_downloader.notified().await;

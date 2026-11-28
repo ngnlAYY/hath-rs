@@ -13,6 +13,7 @@ hath-cache.workspace = true
 hath-fetch.workspace = true
 hath-gallery.workspace = true
 hath-http.workspace = true
+hath-metrics.workspace = true
 hath-nat.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true

@@ -4,9 +4,10 @@ use std::fmt;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hath_fetch::{FetchError, Fetcher, Limits};
+use hath_metrics::Metrics;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_rpc::RpcClient;
@@ -80,6 +81,8 @@ pub struct Downloader {
     pub fetcher: Arc<Fetcher>,
     /// 每个画廊在这下面有一个自己的目录。
     pub download_dir: PathBuf,
+    /// 下载了多少都记在这里面。
+    pub metrics: Arc<Metrics>,
 }
 
 impl Downloader {
@@ -97,6 +100,7 @@ impl Downloader {
             let Some(dir) = self.prepare_directory(&gallery).await else {
                 break;
             };
+            self.metrics.gallery_started();
             info!("GalleryDownloader: Starting download of gallery: {}", gallery.title);
             failures = self.download_gallery(&gallery, &dir).await;
             finished = Some((gallery.gid, gallery.minxres));
@@ -267,6 +271,7 @@ impl Downloader {
         while let Some(chunk) = incoming.chunk().await? {
             output.write_all(&chunk).await?;
             digest.update(&chunk);
+            self.metrics.gallery_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             if rate > 0 {
                 // 限速：每收下一块，就歇到这一块按限速该用的时间过完
                 let seconds = chunk.len() as f64 / rate as f64;
@@ -333,6 +338,7 @@ impl Job<'_> {
 
         let path = self.dir.join(&file.filename);
         let partial = self.dir.join(format!("{}{PARTIAL_SUFFIX}", file.filename));
+        let started = Instant::now();
         // 与官方客户端一样，头一次直连，再试时才走图片代理
         let digest = self.downloader.fetch(&source, &partial, attempt > 1).await;
         let complete = match (digest, &file.sha1) {
@@ -353,6 +359,7 @@ impl Job<'_> {
             },
         };
         if complete {
+            self.downloader.metrics.gallery_file_downloaded(started.elapsed());
             info!(
                 "GalleryDownloader: Finished downloading gid={gid} page={page}: {}",
                 file.filename
@@ -451,8 +458,14 @@ mod tests {
         let fetcher = Arc::new(Fetcher::new(Some(&proxy), Local::default()).unwrap());
         // 下载一个文件用不着问服务器，所以这个 RpcClient 谁也不会去连
         let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
-        let downloader =
-            Downloader { credentials, settings, rpc, fetcher, download_dir: dir.path().to_owned() };
+        let downloader = Downloader {
+            credentials,
+            settings,
+            rpc,
+            fetcher,
+            download_dir: dir.path().to_owned(),
+            metrics: Arc::default(),
+        };
         let path = dir.path().join("page");
 
         let digest = downloader.fetch(&format!("http://{source}/page"), &path, true).await;

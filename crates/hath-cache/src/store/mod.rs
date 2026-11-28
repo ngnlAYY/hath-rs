@@ -329,6 +329,11 @@ impl Cache {
         self.state.lock().count
     }
 
+    /// 清点过的、有文件的 static range 有几个。
+    pub fn range_count(&self) -> usize {
+        self.state.lock().ranges.len()
+    }
+
     /// 估计的磁盘占用：平均每个文件在文件系统里多占半个块。
     pub fn size_with_overhead(&self) -> u64 {
         let state = self.state.lock();
