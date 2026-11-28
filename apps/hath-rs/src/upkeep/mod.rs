@@ -41,7 +41,7 @@ const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
 /// 每隔这么久清理一次黑名单里的文件，每次回看的时间比间隔长一倍。
 const BLACKLIST_INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const BLACKLIST_WINDOW: u64 = 12 * 3600;
+const BLACKLIST_WINDOW: Duration = Duration::from_secs(12 * 3600);
 
 /// 证书在这么多秒之内到期就算过期，与官方客户端一致。
 const CERTIFICATE_MARGIN: i64 = 86400;
@@ -131,10 +131,10 @@ impl Upkeep<'_> {
         }
     }
 
-    /// 删掉最近 seconds 秒内被列入黑名单的文件。
-    pub(crate) async fn process_blacklist(&self, seconds: u64) {
+    /// 删掉最近 window 这么久之内被列入黑名单的文件。
+    pub(crate) async fn process_blacklist(&self, window: Duration) {
         info!("Retrieving list of blacklisted files...");
-        let fileids = match self.rpc.blacklist(seconds).await {
+        let fileids = match self.rpc.blacklist(window).await {
             Ok(fileids) => fileids,
             Err(error) => {
                 warn!("Failed to retrieve file blacklist, will try again later: {error}");

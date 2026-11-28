@@ -35,7 +35,7 @@ use crate::logging::Logs;
 use crate::upkeep::{self, Upkeep};
 
 /// 启动完成后回看这么久的黑名单，与官方客户端一致。
-const STARTUP_BLACKLIST_WINDOW: u64 = 259_200;
+const STARTUP_BLACKLIST_WINDOW: Duration = Duration::from_secs(3 * 24 * 3600);
 
 /// 告诉服务器要下线之后，它还会有一小会儿把请求派过来：这段时间里继续接受连接。
 const LINGER: Duration = Duration::from_secs(5);

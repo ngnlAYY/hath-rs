@@ -178,9 +178,9 @@ impl RpcClient {
         self.call("still_alive", "resume").await.map(drop)
     }
 
-    /// 最近 seconds 秒内被列入黑名单的文件的 fileid。
-    pub async fn blacklist(&self, seconds: u64) -> Result<Vec<String>, RpcError> {
-        self.call("get_blacklist", &seconds.to_string()).await
+    /// 最近 window 这么久之内被列入黑名单的文件的 fileid。
+    pub async fn blacklist(&self, window: Duration) -> Result<Vec<String>, RpcError> {
+        self.call("get_blacklist", &window.as_secs().to_string()).await
     }
 
     /// 本地没有的文件可以从哪些地址取。

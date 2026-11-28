@@ -10,6 +10,17 @@ min_version = "2026.11.12"
 # Rust 的版本和组件只在 rust-toolchain.toml 维护，这里不另写一份：rustup 和 cargo 读的也是那个文件。
 idiomatic_version_file_enable_tools = ["rust"]
 
+[tasks.rust-version]
+description = "Cargo.toml 的 rust-version 与 rust-toolchain.toml 固定的工具链是同一版"
+run = '''
+toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+declared=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+if [ -z "$toolchain" ] || [ "$toolchain" != "$declared" ]; then
+    echo "rust-toolchain.toml 固定的工具链是 '$toolchain'，Cargo.toml 的 rust-version 是 '$declared'：两处要一样" >&2
+    exit 1
+fi
+'''
+
 [tasks.fmt]
 description = "只检查 rustfmt 格式，不写文件"
 run = "cargo fmt --all -- --check"
@@ -28,9 +39,15 @@ description = "工作区的全部测试"
 run = "cargo test --locked --workspace"
 
 [tasks.verify]
-description = "提交前的完整检查：格式 → Clippy → rustdoc → 测试"
+description = "提交前的完整检查：工具链版本 → 格式 → Clippy → rustdoc → 测试"
 # 几项依次执行，前一项失败就停下。后三项共用 target，写成 depends 会被并行启动、互相等锁。
-run = [{ task = "fmt" }, { task = "lint" }, { task = "doc" }, { task = "test" }]
+run = [
+    { task = "rust-version" },
+    { task = "fmt" },
+    { task = "lint" },
+    { task = "doc" },
+    { task = "test" },
+]
 
 [tasks.build]
 description = "发布构建，产物是 target/release/hath-rs"
