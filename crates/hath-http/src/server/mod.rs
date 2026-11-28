@@ -3,6 +3,7 @@
 
 mod body;
 mod conditional;
+mod kx;
 mod proxy_test;
 mod quic;
 mod relay;

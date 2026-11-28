@@ -35,6 +35,8 @@ hex = "0.4.3"
 httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# 后量子的密钥交换里 ML-KEM 的那一半：随机数向系统要，用过的私钥抹掉。
+ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"] }
 p12 = "0.6.3"
 parking_lot = "0.12.5"
 prometheus-client = "0.26.0"
