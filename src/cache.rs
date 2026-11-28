@@ -29,6 +29,11 @@ const LRU_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 /// 清点时每处理这么多个文件报告一次进度。
 const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
 
+/// 缓存离上限不足这么多字节时开始淘汰。
+const PRUNE_HEADROOM: u64 = 100 * 1024 * 1024;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
 pub struct Cache {
     dir: PathBuf,
     /// 估算磁盘占用时假定的文件系统块大小。
@@ -104,8 +109,8 @@ impl Cache {
 
         let mut state = self.state.lock();
         let recent = SystemTime::now() - LRU_WINDOW;
-        for l1 in range_dirs(&self.dir)? {
-            for l2 in range_dirs(&l1)? {
+        for (high, l1) in range_dirs(&self.dir)? {
+            for (low, l2) in range_dirs(&l1)? {
                 let mut oldest = None;
                 for entry in read_dir(&l2)? {
                     let (file, modified) = match self.examine(entry, settings) {
@@ -129,7 +134,7 @@ impl Cache {
 
                 match oldest {
                     Some(oldest) => {
-                        state.oldest.insert(static_range(&l1, &l2), oldest);
+                        state.oldest.insert(u16::from_be_bytes([high, low]), oldest);
                     }
                     // 目录里还有不属于缓存的东西时删不掉，那就留着
                     None => {
@@ -174,16 +179,25 @@ impl Cache {
 
     /// path 上长度为 len 的文件如果是完好的、仍归本客户端负责的缓存文件，返回它的身份。
     fn intact(&self, path: &Path, len: u64, settings: &Settings) -> io::Result<Option<HvFile>> {
-        let name = path.file_name().and_then(OsStr::to_str);
-        let Some(file) = name.and_then(HvFile::parse) else {
+        let Some(file) = self.file_at(path) else {
             return Ok(None);
         };
-        // 名字不规范或放错目录的文件按 fileid 是找不到的，留着只会占地方
-        let intact = file.local_path(&self.dir) == path
-            && u64::from(file.size()) == len
+        let intact = u64::from(file.size()) == len
             && settings.is_static_range(&file)
             && (!settings.verify_cache || sha1_file(path)? == *file.hash());
         Ok(intact.then_some(file))
+    }
+
+    /// 按名字和位置看，path 应当是哪个缓存文件。
+    /// 名字不规范或放错目录的不算：按 fileid 找不到它们，而按名字删除会删到别的文件。
+    fn file_at(&self, path: &Path) -> Option<HvFile> {
+        let name = path.file_name().and_then(OsStr::to_str)?;
+        HvFile::parse(name).filter(|file| file.local_path(&self.dir) == path)
+    }
+
+    fn range_dir(&self, range: u16) -> PathBuf {
+        let [l1, l2] = range.to_be_bytes();
+        self.dir.join(format!("{l1:02x}")).join(format!("{l2:02x}"))
     }
 
     /// 缓存里的文件数。
@@ -258,6 +272,113 @@ impl Cache {
         state.lru[start..end].fill(0);
         state.lru_cursor = end % LRU_SLOTS;
     }
+
+    /// 缓存逼近或超过 limit 时，从最久没有人访问的 static range 里删掉最旧的一批文件。
+    ///
+    /// limit 必须是登录后服务器下发的缓存上限：传 0 等于要求把缓存清空。
+    /// 每删一个文件就调用一次 pause 让出磁盘；它返回 false 表示应当立刻停手，比如正在关闭。
+    /// 返回值是过多久应当再来检查一次。
+    pub fn prune(&self, limit: u64, mut pause: impl FnMut(Duration) -> bool) -> Duration {
+        let size = self.size_with_overhead();
+        let headroom = limit.saturating_sub(size);
+        if headroom > 10 * PRUNE_HEADROOM {
+            return Duration::from_secs(600);
+        }
+        if headroom > PRUNE_HEADROOM {
+            return Duration::from_secs(60);
+        }
+        let oldest_range = {
+            let state = self.state.lock();
+            let oldest = state.oldest.iter().min_by_key(|&(_, &modified)| modified);
+            oldest.map(|(&range, &modified)| (range, modified))
+        };
+        let Some((range, oldest)) = oldest_range.filter(|_| headroom < PRUNE_HEADROOM) else {
+            return Duration::from_secs(10);
+        };
+
+        let again = Duration::from_secs(1);
+        // 已经超出上限时删得急一些
+        let delay = if size > limit {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
+        let now = SystemTime::now();
+        let cutoff = oldest + prune_window(now.duration_since(oldest).unwrap_or_default());
+        let dir = self.range_dir(range);
+        debug!("Cache: pruning static range {range:04x}");
+
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // 不把它摘掉的话，下一轮还会选中它
+                warn!("Cache: no longer tracking static range {range:04x}: {error}");
+                self.state.lock().oldest.remove(&range);
+                return again;
+            }
+        };
+        let mut remaining_oldest: Option<SystemTime> = None;
+        for entry in entries {
+            // 列目录之后才消失的文件读不到 mtime，跳过即可
+            let found = entry.ok().and_then(|entry| {
+                let path = entry.path();
+                let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
+                Some((self.file_at(&path)?, modified.ok()?))
+            });
+            let Some((file, mut modified)) = found else {
+                continue;
+            };
+            if modified < cutoff {
+                match self.delete(&file) {
+                    Ok(()) => {
+                        debug!("Cache: pruned {file}");
+                        if !pause(delay) {
+                            return again;
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        warn!("Cache: could not prune {file}: {error}");
+                        // 算作刚访问过，免得下一轮又卡在这个删不掉的文件上
+                        modified = now;
+                    }
+                }
+            }
+            remaining_oldest =
+                Some(remaining_oldest.map_or(modified, |oldest| oldest.min(modified)));
+        }
+
+        let mut state = self.state.lock();
+        match remaining_oldest {
+            Some(oldest) => {
+                state.oldest.insert(range, oldest);
+            }
+            None => match fs::remove_dir(&dir) {
+                Ok(()) => {
+                    state.oldest.remove(&range);
+                }
+                // 目录里还有东西，比如刚刚导入的文件；留着下次再看
+                Err(error) => {
+                    debug!("Cache: kept {}: {error}", dir.display());
+                    state.oldest.insert(range, now);
+                }
+            },
+        }
+        again
+    }
+}
+
+/// 一轮淘汰删到多新的文件为止：static range 里最旧的文件越旧，一次清掉的时间跨度越大。
+fn prune_window(age: Duration) -> Duration {
+    if age > 180 * DAY {
+        30 * DAY
+    } else if age > 90 * DAY {
+        7 * DAY
+    } else if age > 30 * DAY {
+        3 * DAY
+    } else {
+        DAY
+    }
 }
 
 /// 列目录；失败时在错误里带上是哪个目录。
@@ -266,31 +387,26 @@ fn read_dir(dir: &Path) -> io::Result<fs::ReadDir> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))
 }
 
-/// dir 下名字是两位十六进制数的子目录。其余的东西不属于缓存，原样留着。
-fn range_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
+/// dir 下名字是两位十六进制数的子目录，连同名字表示的那个字节。
+/// 其余的东西不属于缓存，原样留着。
+fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
     let mut dirs = Vec::new();
     for entry in read_dir(dir)? {
         let path = entry?.path();
-        let name = path.file_name().and_then(OsStr::to_str);
-        if name.is_some_and(|name| name.len() == 2 && is_lower_hex(name)) && path.is_dir() {
-            dirs.push(path);
-        } else {
-            warn!(
+        let byte = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| name.len() == 2 && is_lower_hex(name))
+            .and_then(|name| u8::from_str_radix(name, 16).ok());
+        match byte {
+            Some(byte) if path.is_dir() => dirs.push((byte, path)),
+            _ => warn!(
                 "Cache: leaving {} alone, it is not part of the cache",
                 path.display()
-            );
+            ),
         }
     }
     Ok(dirs)
-}
-
-/// 由两级目录名还原 static range；目录名已经由 range_dirs 确认是两位十六进制数。
-fn static_range(l1: &Path, l2: &Path) -> u16 {
-    let byte = |dir: &Path| {
-        let name = dir.file_name().and_then(OsStr::to_str).unwrap_or_default();
-        u8::from_str_radix(name, 16).unwrap_or_default()
-    };
-    u16::from_be_bytes([byte(l1), byte(l2)])
 }
 
 /// 文件内容的 SHA-1。
@@ -335,7 +451,16 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const DAY: Duration = Duration::from_secs(24 * 3600);
+    /// 在指定的 static range 里放一个 10 字节的文件，mtime 设为 age 之前。
+    /// 哈希是编出来的，所以只能用在不校验内容的测试里。
+    fn store_in(dir: &Path, range: u16, serial: u8, age: Duration) -> HvFile {
+        let file = HvFile::parse(&format!("{range:04x}{serial:036x}-10-jpg")).unwrap();
+        let path = file.local_path(dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [serial; 10]).unwrap();
+        set_age(&path, age);
+        file
+    }
 
     /// 在缓存目录里按规范的位置写一个内容为 content 的文件，mtime 设为 age 之前。
     fn store(dir: &Path, content: &[u8], age: Duration) -> HvFile {
@@ -500,5 +625,102 @@ mod tests {
         // 已经不在了也不算错
         cache.delete(&file).unwrap();
         assert_eq!(cache.count(), 0);
+    }
+
+    #[test]
+    fn prune_window_grows_with_age() {
+        assert_eq!(prune_window(Duration::ZERO), DAY);
+        assert_eq!(prune_window(30 * DAY), DAY);
+        assert_eq!(prune_window(31 * DAY), 3 * DAY);
+        assert_eq!(prune_window(91 * DAY), 7 * DAY);
+        assert_eq!(prune_window(180 * DAY), 7 * DAY);
+        assert_eq!(prune_window(181 * DAY), 30 * DAY);
+    }
+
+    #[test]
+    fn prune_waits_while_there_is_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store_in(dir.path(), 0x0a1b, 1, 200 * DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
+        let size = cache.size_with_overhead();
+        let never = |_| panic!("nothing should be pruned");
+
+        assert_eq!(
+            cache.prune(size + 10 * PRUNE_HEADROOM + 1, never),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            cache.prune(size + PRUNE_HEADROOM + 1, never),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            cache.prune(size + PRUNE_HEADROOM, never),
+            Duration::from_secs(10)
+        );
+        assert_eq!(cache.count(), 1);
+    }
+
+    #[test]
+    fn prune_takes_the_oldest_files_of_the_oldest_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a1 = store_in(root, 0x0a1b, 1, 200 * DAY);
+        let a2 = store_in(root, 0x0a1b, 2, 190 * DAY);
+        let a3 = store_in(root, 0x0a1b, 3, 100 * DAY);
+        let b1 = store_in(root, 0xffff, 1, 150 * DAY);
+        let cache = Cache::open(root, &settings_for(&[a1, b1])).unwrap();
+        let exists = |file: &HvFile| file.local_path(root).exists();
+        let mut pauses = Vec::new();
+        let mut pause = |delay| {
+            pauses.push(delay);
+            true
+        };
+
+        // 最旧的文件有 200 天，于是删掉比它新不超过 30 天的那些
+        assert_eq!(cache.prune(0, &mut pause), Duration::from_secs(1));
+        assert_eq!([&a1, &a2, &a3, &b1].map(exists), [false, false, true, true]);
+        assert_eq!(cache.count(), 2);
+
+        // 现在最旧的是另一个 range 里 150 天的文件；删完后那个目录也不留
+        cache.prune(0, &mut pause);
+        assert_eq!([&a3, &b1].map(exists), [true, false]);
+        assert!(!b1.local_path(root).parent().unwrap().exists());
+
+        cache.prune(0, &mut pause);
+        assert_eq!(cache.count(), 0);
+        // 没有可删的了
+        assert_eq!(cache.prune(0, &mut pause), Duration::from_secs(10));
+        // 超出上限时每删一个文件只歇 100 毫秒
+        assert_eq!(pauses, [Duration::from_millis(100); 4]);
+    }
+
+    #[test]
+    fn prune_is_gentle_below_the_limit_and_stops_when_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let a1 = store_in(dir.path(), 0x0a1b, 1, 10 * DAY);
+        let a2 = store_in(dir.path(), 0x0a1b, 2, 10 * DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[a1, a2])).unwrap();
+        let limit = cache.size_with_overhead();
+        let mut pauses = Vec::new();
+
+        cache.prune(limit, |delay| {
+            pauses.push(delay);
+            false
+        });
+
+        assert_eq!(pauses, [Duration::from_secs(1)]);
+        assert_eq!(cache.count(), 1);
+    }
+
+    #[test]
+    fn prune_forgets_a_range_whose_directory_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store_in(dir.path(), 0x0a1b, 1, 10 * DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
+        fs::remove_dir_all(dir.path().join("0a")).unwrap();
+
+        assert_eq!(cache.prune(0, |_| true), Duration::from_secs(1));
+        assert!(cache.state.lock().oldest.is_empty());
+        assert_eq!(cache.prune(0, |_| true), Duration::from_secs(10));
     }
 }
