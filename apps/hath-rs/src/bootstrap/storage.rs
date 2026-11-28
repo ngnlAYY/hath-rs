@@ -31,10 +31,10 @@ const LOW_DISK: u64 = 100 * 1024 * 1024;
 const GIB: u64 = 1 << 30;
 
 /// 缓存在后台进行的那部分清点。
-pub type Scan = JoinHandle<io::Result<()>>;
+pub(super) type Scan = JoinHandle<io::Result<()>>;
 
 /// 建好程序要用的几个目录。
-pub fn create_directories(options: &Options) -> Result<(), String> {
+pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>> {
     let dirs = [
         &options.data_dir,
         &options.cache_dir,
@@ -54,7 +54,7 @@ pub fn create_directories(options: &Options) -> Result<(), String> {
 }
 
 /// 缓存的清单存在哪里。
-pub fn cache_state_file(options: &Options) -> PathBuf {
+pub(super) fn cache_state_file(options: &Options) -> PathBuf {
     options.data_dir.join(CACHE_STATE_FILE)
 }
 
@@ -63,7 +63,7 @@ pub fn cache_state_file(options: &Options) -> PathBuf {
 /// 清点到见着第一个文件就返回，这时缓存已经能用；余下的在后台接着做，交给 watch_scan 去等。
 /// 要核对文件内容时则与官方客户端一样全部核对完才返回，除非用户说了放到后台；磁盘快满时
 /// 也清点完才返回。
-pub async fn open_cache(
+pub(super) async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
     client_id: u32,
@@ -119,7 +119,7 @@ pub async fn open_cache(
 }
 
 /// 等后台的清点做完，再确认磁盘放得下缓存。一切正常就一直等下去；返回值是没法继续运行的原因。
-pub async fn watch_scan(
+pub(super) async fn watch_scan(
     scanning: Scan,
     cache_dir: &Path,
     cache: &Cache,

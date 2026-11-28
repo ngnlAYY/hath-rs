@@ -44,6 +44,7 @@ pub struct Readings {
     pub cache_size: u64,
 }
 
+/// 运行中记下的各种读数，可以按 OpenMetrics 的格式写出来。
 pub struct Metrics {
     registry: Registry,
     requests: Counter,

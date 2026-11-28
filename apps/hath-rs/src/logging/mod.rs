@@ -86,14 +86,14 @@ impl Write for &LogFile {
 }
 
 /// 装好的日志输出，和它的几个开关。
-pub struct Logs {
+pub(crate) struct Logs {
     out: Arc<LogFile>,
     err: Arc<LogFile>,
     console: reload::Handle<LevelFilter, Registry>,
 }
 
 /// 装上全局的日志输出。这时只打到控制台，open 之后才往文件里写。
-pub fn init() -> Logs {
+pub(crate) fn init() -> Logs {
     let out = Arc::new(LogFile::new(OUT_LIMIT));
     let err = Arc::new(LogFile::new(ERR_LIMIT));
     let (shown, console) = reload::Layer::new(LevelFilter::INFO);
@@ -111,13 +111,13 @@ pub fn init() -> Logs {
 
 impl Logs {
     /// 开始往 dir 下的 log_out 和 log_err 里写；上一次运行留下的改名为 .old。
-    pub fn open(&self, dir: &Path) -> io::Result<()> {
+    pub(crate) fn open(&self, dir: &Path) -> io::Result<()> {
         self.err.open(dir.join("log_err"))?;
         self.out.open(dir.join("log_out"))
     }
 
     /// 让控制台安静些：quiet 每加一，就再略去一级。0 是照常，3 和以上什么也不打。
-    pub fn quiet(&self, quiet: u8) {
+    pub(crate) fn quiet(&self, quiet: u8) {
         let shown = match quiet {
             0 => LevelFilter::INFO,
             1 => LevelFilter::WARN,
@@ -130,7 +130,7 @@ impl Logs {
     }
 
     /// log_out 写还是不写。log_err 不归它管：出了岔子总要留下记录。
-    pub fn write_out(&self, enabled: bool) {
+    pub(crate) fn write_out(&self, enabled: bool) {
         self.out.enabled.store(enabled, Ordering::Relaxed);
     }
 }

@@ -89,6 +89,7 @@ impl From<FetchError> for Failure {
     }
 }
 
+/// 向 H@H 服务器发 RPC 请求的客户端。服务器不止一台，哪台出了岔子就换一台。
 pub struct RpcClient {
     fetcher: Arc<Fetcher>,
     credentials: Credentials,

@@ -10,7 +10,7 @@ use hath_protocol::sign::Credentials;
 use tracing::{info, warn};
 
 /// 数据目录里保存凭据的文件名，与官方客户端相同。
-pub const CLIENT_LOGIN_FILENAME: &str = "client_login";
+pub(super) const CLIENT_LOGIN_FILENAME: &str = "client_login";
 
 const ID_VAR: &str = "HATH_CLIENT_ID";
 const KEY_VAR: &str = "HATH_CLIENT_KEY";
@@ -21,7 +21,7 @@ const MIN_CLIENT_ID: u32 = 1000;
 /// 依次尝试环境变量、client_login 文件和终端输入。
 ///
 /// 没有终端时不等待输入而是直接报错，这样容器里缺少凭据能立刻看出来。
-pub async fn load(data_dir: &Path) -> io::Result<Credentials> {
+pub(super) async fn load(data_dir: &Path) -> io::Result<Credentials> {
     if let Some(credentials) = from_env(env::var(ID_VAR).ok(), env::var(KEY_VAR).ok())? {
         return Ok(credentials);
     }
@@ -38,7 +38,7 @@ pub async fn load(data_dir: &Path) -> io::Result<Credentials> {
 }
 
 /// 服务器不认手上的凭据时，到终端上另问一份。没有终端可问时是 None。
-pub async fn renew(data_dir: &Path) -> io::Result<Option<Credentials>> {
+pub(super) async fn renew(data_dir: &Path) -> io::Result<Option<Credentials>> {
     enter(&data_dir.join(CLIENT_LOGIN_FILENAME)).await
 }
 

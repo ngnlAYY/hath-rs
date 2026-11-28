@@ -65,10 +65,15 @@ const VERIFICATION_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 服务要用到的、由应用装配好的东西。
 pub struct Context {
+    /// 客户端的 ID 和密钥：验证请求的签名、解开服务器发来的证书都要用。
     pub credentials: Credentials,
+    /// 运行期设置；服务器随时可能改它。
     pub settings: Arc<RwLock<Settings>>,
+    /// 要发送的文件从这里面找；从上游取来的也收进这里面。
     pub cache: Arc<Cache>,
+    /// 向服务器打听上游的地址、报告连接数吃紧、换证书，都经过它。
     pub rpc: Arc<RpcClient>,
+    /// 向上游取文件、向别的客户端取测速数据用的 HTTP 客户端。
     pub fetcher: Arc<Fetcher>,
     /// 从上游下载的文件收进缓存之前放在这里。
     pub temp_dir: PathBuf,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use hath_nat::{Config, Hole, PunchError};
+use hath_nat::{Hole, HoleConfig, PunchError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{sleep, timeout};
@@ -72,8 +72,8 @@ async fn http_server(per_connection: usize) -> (String, Arc<AtomicUsize>) {
     (address.to_string(), requests)
 }
 
-fn config(stun_servers: Vec<String>, keepalive_host: String) -> Config {
-    Config {
+fn config(stun_servers: Vec<String>, keepalive_host: String) -> HoleConfig {
+    HoleConfig {
         local_address: Ipv4Addr::UNSPECIFIED,
         local_port: 0,
         stun_servers,

@@ -202,6 +202,7 @@ impl Drop for Driver {
     }
 }
 
+/// 向外发请求的 HTTP 客户端。各处共用一个：TLS 的配置、代理和本地地址的设定都在它身上。
 pub struct Fetcher {
     tls: TlsConnector,
     /// 图片代理；没有设置时是 None。

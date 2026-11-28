@@ -37,6 +37,7 @@ impl Credentials {
         Self::new(id.parse().ok()?, key)
     }
 
+    /// 客户端 ID。
     pub fn id(&self) -> u32 {
         self.id
     }

@@ -18,14 +18,19 @@ run = "cargo fmt --all -- --check"
 description = "对工作区的全部目标跑 Clippy，警告即失败"
 run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
+[tasks.doc]
+description = "文档注释里的链接、标签和代码块都要能被 rustdoc 解析"
+env = { RUSTDOCFLAGS = "-D rustdoc::all" }
+run = "cargo doc --locked --workspace --no-deps --document-private-items"
+
 [tasks.test]
 description = "工作区的全部测试"
 run = "cargo test --locked --workspace"
 
 [tasks.verify]
-description = "提交前的完整检查：格式 → Clippy → 测试"
-# 三项依次执行，前一项失败就停下。后两项共用 target，写成 depends 会被并行启动、互相等锁。
-run = [{ task = "fmt" }, { task = "lint" }, { task = "test" }]
+description = "提交前的完整检查：格式 → Clippy → rustdoc → 测试"
+# 几项依次执行，前一项失败就停下。后三项共用 target，写成 depends 会被并行启动、互相等锁。
+run = [{ task = "fmt" }, { task = "lint" }, { task = "doc" }, { task = "test" }]
 
 [tasks.build]
 description = "发布构建，产物是 target/release/hath-rs"

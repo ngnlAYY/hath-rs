@@ -6,13 +6,21 @@ use std::path::{Path, PathBuf};
 /// 图库系统允许的文件类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileType {
+    /// JPEG。
     Jpg,
+    /// PNG。
     Png,
+    /// GIF。
     Gif,
+    /// MP4。
     Mp4,
+    /// WebM。
     Wbm,
+    /// WebP。
     Wbp,
+    /// AVIF。
     Avf,
+    /// JPEG XL。
     Jxl,
 }
 
@@ -102,6 +110,7 @@ impl HvFile {
         self.size
     }
 
+    /// 文件的类型。
     pub fn kind(&self) -> FileType {
         self.kind
     }

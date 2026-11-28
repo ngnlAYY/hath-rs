@@ -1,7 +1,7 @@
 //! 从证书里读出到期时间。只为这一件事，不值得引入一整套 X.509 解析。
 
 const SEQUENCE: u8 = 0x30;
-/// TBSCertificate 开头可选的版本号：[0] EXPLICIT。
+/// TBSCertificate 开头可选的版本号：`[0] EXPLICIT`。
 const VERSION: u8 = 0xa0;
 const UTC_TIME: u8 = 0x17;
 const GENERALIZED_TIME: u8 = 0x18;

@@ -57,6 +57,10 @@ unused_workspace_dependencies = "deny"
 unused_must_use = "deny"
 # unsafe fn 里的操作也要写在 unsafe 块里，审计的边界看得见。
 unsafe_op_in_unsafe_fn = "deny"
+# 库对外的每一项都要有文档注释。
+missing_docs = "warn"
+# crate 外面够不着的条目不写成 pub：只在本 crate 里用的写 pub(crate) 或者 pub(super)。
+unreachable_pub = "warn"
 
 [workspace.lints.clippy]
 # 调试时留下的和没写完的标记一律拦住。

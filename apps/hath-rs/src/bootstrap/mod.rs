@@ -1,7 +1,7 @@
 //! 启动流程：读命令行和凭据、登录、清点缓存、开始监听、向服务器报到；之后转入正常运行，
 //! 直到被要求退出，或者出了没法继续的错。对应官方客户端的 HentaiAtHomeClient。
 
-pub mod cli;
+pub(crate) mod cli;
 mod handshake;
 mod listener;
 mod login;
@@ -80,7 +80,7 @@ const SKULL: &str = r"
 ";
 
 /// 把客户端从头跑到尾；返回的是进程的退出码。
-pub async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
+pub(crate) async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
     let Err(failure) = run_client(args, logs).await else {
         return ExitCode::SUCCESS;
     };

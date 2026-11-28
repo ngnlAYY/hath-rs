@@ -21,7 +21,7 @@ const LAST_CHUNK: &[u8] = b"\r\n0\r\n\r\n";
 
 const AGENT: &str = "hath-rs UPnP/1.1";
 
-/// 把 http://地址[:端口]/路径 拆成主机和路径。只认 IPv4 地址：路由器给的都是这样的，
+/// 把 `http://地址[:端口]/路径` 拆成主机和路径。只认 IPv4 地址：路由器给的都是这样的，
 /// 也就不必去解析域名。路径要原样写进请求里，所以里面不能有空白和控制字符。
 pub(crate) fn split_url(url: &str) -> Option<(SocketAddrV4, &str)> {
     let rest = url.strip_prefix("http://")?;

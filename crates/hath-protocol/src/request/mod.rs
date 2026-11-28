@@ -15,11 +15,15 @@ pub enum Route {
     Reject(u16),
     /// 重定向到主站的图标。
     Favicon,
+    /// 发送 robots.txt。
     Robots,
     /// 发送一个文件。fileindex 和 xres 只在本地没有、要向上游取时用到。
     File {
+        /// 要的是哪个文件。
         file: HvFile,
+        /// 这个文件在服务器那边的编号。
         fileindex: String,
+        /// 要的是哪一档横向分辨率；org 是原图。
         xres: String,
     },
     /// 发送这么多字节的随机数据。
@@ -28,14 +32,20 @@ pub enum Route {
     Command(Command),
 }
 
+/// RPC 服务器经 servercmd 下发的命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// 问一声客户端还在不在。
     StillAlive,
     /// 发送这么多字节的随机数据。
     SpeedTest(u32),
+    /// 向另一个客户端取测速数据，看取得有多快。
     ProxyTest(ProxyTest),
+    /// 重新向服务器要一遍设置。
     RefreshSettings,
+    /// 去下载排在队列里的画廊。
     StartDownloader,
+    /// 重新向服务器要一张证书。
     RefreshCerts,
     /// 不认识的命令，或者参数不全。
     Invalid,
@@ -44,12 +54,19 @@ pub enum Command {
 /// threaded_proxy_test 的参数：向另一个客户端并发取 count 份测速数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyTest {
+    /// http 或者 https；服务器没说就是 http。
     pub protocol: String,
+    /// 那个客户端的主机名。
     pub hostname: String,
+    /// 那个客户端的端口。
     pub port: u16,
+    /// 每一份的字节数。
     pub size: u32,
+    /// 一共取几份。
     pub count: u32,
+    /// 服务器给这次测速签名时的时间，原样带给那个客户端。
     pub time: i64,
+    /// 服务器给这次测速的签名，原样带给那个客户端。
     pub key: String,
 }
 

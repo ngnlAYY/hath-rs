@@ -5,11 +5,11 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use hath_fetch::Local;
-use hath_nat::Config;
+use hath_nat::HoleConfig;
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
 
-pub const HELP: &str = "\
+pub(crate) const HELP: &str = "\
 Usage: hath-rs [--option=value]...
 
 Directories:
@@ -115,7 +115,7 @@ enum ProxyKind {
 
 /// 只能在命令行上指定的选项；服务器下发的设置改不了它们。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Options {
+pub(super) struct Options {
     /// 存放 client_login 的目录。
     pub data_dir: PathBuf,
     /// 缓存目录。
@@ -192,7 +192,7 @@ impl Default for Options {
 
 impl Options {
     /// 应用一个选项。键的写法规则与 Settings::apply 相同。
-    pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
+    pub(super) fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
             "data_dir" => self.data_dir = PathBuf::from(value),
             "cache_dir" => self.cache_dir = PathBuf::from(value),
@@ -246,7 +246,7 @@ impl Options {
     }
 
     /// 图片代理的地址；没有设置时是 None。
-    pub fn image_proxy(&self) -> Option<String> {
+    pub(super) fn image_proxy(&self) -> Option<String> {
         if self.proxy.is_some() {
             return self.proxy.clone();
         }
@@ -261,18 +261,21 @@ impl Options {
     }
 
     /// 向外的连接在本机的这一头。
-    pub fn local(&self) -> Local {
+    pub(super) fn local(&self) -> Local {
         // 监听可以不挑地址，出门时“不挑”就是交给系统去挑
         Local { address: self.host.filter(|host| !host.is_unspecified()), dscp: self.dscp }
     }
 
     /// 打洞用的配置；没有要求打洞时是 None。
-    pub fn nat(&self) -> Option<Config> {
+    pub(super) fn nat(&self) -> Option<HoleConfig> {
         if !self.nat_punch {
             return None;
         }
-        let mut config =
-            Config { local_port: self.nat_local_port, dscp: self.dscp, ..Config::default() };
+        let mut config = HoleConfig {
+            local_port: self.nat_local_port,
+            dscp: self.dscp,
+            ..HoleConfig::default()
+        };
         // 映射是 IPv4 上的事，IPv6 的地址在这里用不上
         if let Some(IpAddr::V4(host)) = self.host {
             config.local_address = host;
@@ -294,7 +297,7 @@ fn split_arg(arg: &str) -> Option<(&str, &str)> {
 }
 
 /// 解析命令行参数。与官方客户端一样，不认识或取值无效的参数只告警，不中止启动。
-pub fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
+pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
     let mut options = Options::default();
     let mut settings = Settings::default();
     for arg in args {
@@ -392,7 +395,7 @@ mod tests {
         let config = options.nat().unwrap();
         assert_eq!(config.local_port, 4443);
         assert_eq!(config.stun_servers, ["a.example", "b.example:3479"]);
-        assert_eq!(config.keepalive_host, Config::default().keepalive_host);
+        assert_eq!(config.keepalive_host, HoleConfig::default().keepalive_host);
         assert_eq!(settings.port, 0);
 
         let (options, settings) = parse(["--port=4443".to_owned()]);

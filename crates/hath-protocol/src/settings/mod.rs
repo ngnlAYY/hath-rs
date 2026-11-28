@@ -1,6 +1,7 @@
 //! 运行期设置：服务器下发的 key=value，对应官方客户端 Settings 里的同名项。
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -32,6 +33,9 @@ impl fmt::Display for ApplyError {
     }
 }
 
+impl Error for ApplyError {}
+
+/// 客户端的运行期设置。初值是官方客户端的默认值，之后照服务器下发的和命令行给的改。
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// 服务器要求的最低 build；高于本客户端时不能接入网络。
@@ -42,7 +46,9 @@ pub struct Settings {
     pub server_time_delta: i64,
     /// 可用的 RPC 服务器；为空时使用默认域名。
     pub rpc_servers: Vec<IpAddr>,
+    /// RPC 服务器的端口。
     pub rpc_port: u16,
+    /// RPC 请求的地址里，主机后面、各项参数前面的那一段。
     pub rpc_path: String,
     /// 服务器看到的本客户端公网地址。
     pub host: String,

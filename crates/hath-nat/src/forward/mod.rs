@@ -2,6 +2,7 @@
 //! 不成再用 UPnP 在局域网里找路由器。
 
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt;
 use std::iter;
 use std::mem;
@@ -17,6 +18,7 @@ use crate::gateway;
 use crate::natpmp;
 use crate::upnp::{self, Service};
 
+/// 请路由器转发端口时的各项设定。
 #[derive(Debug, Clone)]
 pub struct ForwardConfig {
     /// 要转进来的 TCP 端口：路由器 WAN 口上的，和本机上的，是同一个号。
@@ -66,7 +68,7 @@ impl fmt::Display for ForwardError {
     }
 }
 
-impl std::error::Error for ForwardError {}
+impl Error for ForwardError {}
 
 /// 请路由器转发一个端口的这份差事：做成了就一直续着，没做成就隔一阵再试。丢掉它，后台任务
 /// 就去请路由器撤销。

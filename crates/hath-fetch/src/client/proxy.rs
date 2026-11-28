@@ -27,7 +27,7 @@ pub(crate) struct Proxy {
 }
 
 impl Proxy {
-    /// 认 socks5h://、socks5:// 和 http://，后面是 [用户名:口令@]主机:端口。
+    /// 认 socks5h://、socks5:// 和 http://，后面是 `[用户名:口令@]主机:端口`。
     pub(crate) fn parse(url: &str) -> Option<Self> {
         let (scheme, rest) = url.split_once("://")?;
         let kind = match scheme {

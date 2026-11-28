@@ -56,12 +56,12 @@ const MIN_FREE_BYTES: u64 = 104_857_600;
 const PRUNE_RETRY: Duration = Duration::from_secs(60);
 
 /// 服务现在出示的证书是不是已经（或者马上就要）过期。
-pub fn certificate_expiring(server: &Server) -> bool {
+pub(crate) fn certificate_expiring(server: &Server) -> bool {
     server.certificate_expiry() < unix_now().saturating_add(CERTIFICATE_MARGIN)
 }
 
 /// 把缓存的清单存进 state_file，下次启动时就不必把每个文件再看一遍。
-pub async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
+pub(crate) async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
     let (cache, path) = (cache.clone(), state_file.to_owned());
     match tokio::task::spawn_blocking(move || cache.save(&path)).await {
         Ok(Ok(true)) => debug!("Saved the cache state to {}", state_file.display()),
@@ -103,7 +103,7 @@ fn every(period: Duration) -> Interval {
 }
 
 /// 例行事务要用到的东西。
-pub struct Upkeep<'a> {
+pub(crate) struct Upkeep<'a> {
     pub client_id: u32,
     pub settings: &'a RwLock<Settings>,
     pub rpc: &'a RpcClient,
@@ -117,7 +117,7 @@ pub struct Upkeep<'a> {
 
 impl Upkeep<'_> {
     /// 一直做下去；只有客户端没法再运行时才返回，返回值是原因。
-    pub async fn run(&self) -> String {
+    pub(crate) async fn run(&self) -> String {
         tokio::select! {
             reason = self.report_alive() => reason,
             reason = self.watch_clock_and_certificate() => reason,
@@ -132,7 +132,7 @@ impl Upkeep<'_> {
     }
 
     /// 删掉最近 seconds 秒内被列入黑名单的文件。
-    pub async fn process_blacklist(&self, seconds: u64) {
+    pub(crate) async fn process_blacklist(&self, seconds: u64) {
         info!("Retrieving list of blacklisted files...");
         let fileids = match self.rpc.blacklist(seconds).await {
             Ok(fileids) => fileids,

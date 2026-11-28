@@ -35,6 +35,7 @@ const LRU_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 /// 清点时每处理这么多个文件报告一次进度。
 const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
 
+/// 磁盘上的文件缓存。文件在 dir 下面；有哪些文件、占了多少、谁最久没人要，记在内存里。
 pub struct Cache {
     dir: PathBuf,
     /// 估算磁盘占用时假定的文件系统块大小。

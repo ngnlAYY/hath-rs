@@ -1,6 +1,7 @@
 //! 打洞，并且守住它：定期在 keep-alive 连接上发请求，断了就重连，再隔一阵向 STUN
 //! 服务器复查公网地址有没有变。
 
+use std::error::Error;
 use std::fmt;
 use std::future;
 use std::io;
@@ -39,8 +40,9 @@ const STUN_LIMIT: Duration = Duration::from_secs(5);
 /// 每发这么多次 keep-alive 请求，复查一次公网地址。
 const BEATS_PER_CHECK: u32 = 20;
 
+/// 打洞时的各项设定。
 #[derive(Debug, Clone)]
-pub struct Config {
+pub struct HoleConfig {
     /// 本地地址；0.0.0.0 表示哪个都行。
     pub local_address: Ipv4Addr,
     /// 本地端口；0 表示由系统挑一个。
@@ -55,7 +57,7 @@ pub struct Config {
     pub dscp: u8,
 }
 
-impl Default for Config {
+impl Default for HoleConfig {
     fn default() -> Self {
         Self {
             local_address: Ipv4Addr::UNSPECIFIED,
@@ -68,6 +70,7 @@ impl Default for Config {
     }
 }
 
+/// 洞没有打成的原因。
 #[derive(Debug)]
 pub enum PunchError {
     /// 本地端口用不了。
@@ -98,7 +101,7 @@ impl fmt::Display for PunchError {
     }
 }
 
-impl std::error::Error for PunchError {}
+impl Error for PunchError {}
 
 /// 一个打好的洞。它在，守着映射的后台任务就在。
 pub struct Hole {
@@ -109,7 +112,7 @@ pub struct Hole {
 
 impl Hole {
     /// 打洞。返回的监听套接字收得到发往公网地址的连接。须在 runtime 里调用。
-    pub async fn punch(config: Config) -> Result<(TcpListener, Self), PunchError> {
+    pub async fn punch(config: HoleConfig) -> Result<(TcpListener, Self), PunchError> {
         let asked =
             Local { address: config.local_address, port: config.local_port, dscp: config.dscp };
         let listener = shared_port::listen(asked).map_err(PunchError::Listen)?;

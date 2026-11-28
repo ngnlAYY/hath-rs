@@ -20,4 +20,4 @@ mod stun;
 mod upnp;
 
 pub use forward::{Forward, ForwardConfig, ForwardError};
-pub use hole::{Config, Hole, PunchError};
+pub use hole::{Hole, HoleConfig, PunchError};

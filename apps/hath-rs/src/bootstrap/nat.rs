@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddrV4};
 use std::path::Path;
 use std::process::Stdio;
 
-use hath_nat::{Config, Forward, ForwardConfig, Hole};
+use hath_nat::{Forward, ForwardConfig, Hole, HoleConfig};
 use hath_protocol::settings::Settings;
 use hath_rpc::RpcClient;
 use parking_lot::RwLock;
@@ -18,15 +18,15 @@ use super::handshake::log_in;
 use super::notice;
 
 /// 穿过 NAT 的映射，和打洞时它的公网地址。
-pub struct Mapping {
+pub(super) struct Mapping {
     hole: Hole,
     public: SocketAddrV4,
 }
 
 impl Mapping {
     /// 打洞。洞打好之后执行用户给的程序，等它结束才返回。
-    pub async fn open(
-        config: Config,
+    pub(super) async fn open(
+        config: HoleConfig,
         notify: Option<&Path>,
     ) -> Result<(TcpListener, Self), Box<dyn Error>> {
         info!("Punching a hole through the NAT...");
@@ -42,7 +42,7 @@ impl Mapping {
     }
 
     /// 等到服务器登记的端口与公网端口一致：在那之前它的连接测试进不来，报到也是白报。
-    pub async fn settle(
+    pub(super) async fn settle(
         &self,
         rpc: &RpcClient,
         settings: &RwLock<Settings>,
@@ -90,13 +90,13 @@ impl Mapping {
     }
 
     /// 映射还是打洞时的那个，才值得向服务器报到。
-    pub fn check(&self) -> Result<(), String> {
+    pub(super) fn check(&self) -> Result<(), Box<dyn Error>> {
         let current = self.hole.public_addr();
-        if current == self.public { Ok(()) } else { Err(self.changed_to(current)) }
+        if current == self.public { Ok(()) } else { Err(self.changed_to(current).into()) }
     }
 
     /// 等到映射变了，返回没法继续的原因。
-    pub async fn lost(&self) -> String {
+    pub(super) async fn lost(&self) -> String {
         self.changed_to(self.hole.moved(self.public).await)
     }
 
@@ -110,7 +110,7 @@ impl Mapping {
 
 /// 请路由器把它 WAN 口上的 port 转给本机的同一个端口；返回的第二项说这一回做成了没有。
 /// 做不成只告警，不拦着启动：端口也可能是用户自己在路由器上转好的。后台隔一阵再试。
-pub async fn forward(port: u16) -> (Forward, bool) {
+pub(super) async fn forward(port: u16) -> (Forward, bool) {
     info!("Asking the router to forward TCP port {port} to this machine...");
     let config = ForwardConfig { port, ..ForwardConfig::default() };
     let (forward, outcome) = Forward::open(config).await;

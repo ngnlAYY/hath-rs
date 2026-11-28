@@ -36,10 +36,15 @@ const PAUSE_WHEN_FULL: Duration = Duration::from_secs(300);
 /// 画廊下载完之后，说明文字存成这个文件。
 const INFO_FILENAME: &str = "galleryinfo.txt";
 
+/// 画廊下载器，和它要用到的、由应用装配好的东西。
 pub struct Downloader {
+    /// 客户端的 ID 和密钥：核对画廊的文件清单是不是服务器发给本客户端的要用。
     pub credentials: Credentials,
+    /// 运行期设置：限速多少、文件最大多大，都照它来。
     pub settings: Arc<RwLock<Settings>>,
+    /// 向服务器要队列里的画廊、打听文件的来源、报告下载失败，都经过它。
     pub rpc: Arc<RpcClient>,
+    /// 下载文件用的 HTTP 客户端。
     pub fetcher: Arc<Fetcher>,
     /// 每个画廊在这下面有一个自己的目录。
     pub download_dir: PathBuf,
