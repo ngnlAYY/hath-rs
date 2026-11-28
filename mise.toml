@@ -1,6 +1,6 @@
-# 本仓库的工具与命令入口。工具的版本只在本文件和 rust-toolchain.toml 里维护，下载地址和校验和
-# 记在 mise.lock 里；任务（`mise run <名字>`）总在这些工具的环境里执行。
-# 第一次使用先 mise trust，再 mise install。改过工具的版本之后跑 mise install 和 mise lock，
+# 本仓库的工具与命令入口。工具只有 Rust 工具链一样，版本在 rust-toolchain.toml 里维护，由
+# mise.lock 锁住；任务（`mise run <名字>`）总在这套工具链的环境里执行。
+# 第一次使用先 mise trust，再 mise install。改过工具链的版本之后跑 mise install 和 mise lock，
 # 把 mise.lock 一并提交。
 #
 # 本文件的写法和 mise.lock 的格式是在这一版 mise 上生成并验证的，更早的版本没有试过。
@@ -9,9 +9,6 @@ min_version = "2026.11.12"
 [settings]
 # Rust 的版本和组件只在 rust-toolchain.toml 维护，这里不另写一份：rustup 和 cargo 读的也是那个文件。
 idiomatic_version_file_enable_tools = ["rust"]
-# 锁文件里要分平台记下载地址的只有 golden 任务的 JDK，这个任务只在 Linux x86_64 的开发机上跑过。
-# Rust 只记版本号，不分平台。
-lockfile_platforms = ["linux-x64"]
 
 [tasks.fmt]
 description = "只检查 rustfmt 格式，不写文件"
@@ -34,25 +31,3 @@ run = [{ task = "fmt" }, { task = "lint" }, { task = "test" }]
 description = "发布构建，产物是 target/release/hath-rs"
 # Dockerfile 的构建阶段执行的就是这个任务，构建命令只写在这里。
 run = "cargo build --locked --release --bin hath-rs"
-
-[tasks.golden]
-description = "用官方 Java 客户端的源码重新生成对照向量 vectors.tsv"
-# JDK 只有这个任务用得到，所以写在任务上：运行它的时候才安装，mise install 不装。
-# 现有的向量就是用 OpenJDK 的这一版生成的。
-tools.java = "temurin-25.0.5.1+2.0.LTS"
-usage = '''
-arg "<official>" help="官方客户端 1.6.6 的源码目录，里面有 src/hath/base"
-'''
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-official=$(realpath -- "${usage_official?}")
-[[ -d "$official/src/hath/base" ]] || { printf '%s 里没有 src/hath/base\n' "$official" >&2; exit 1; }
-golden="$PWD/crates/hath-protocol/tests/golden"
-# 官方代码会在当前目录创建 data、log、cache 等目录，所以到一个临时的空目录里编译和运行。
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
-cd "$scratch"
-javac -nowarn -d classes "$official"/src/hath/base/*.java "$golden/Golden.java"
-java -cp classes Golden "$golden/vectors.tsv"
-'''

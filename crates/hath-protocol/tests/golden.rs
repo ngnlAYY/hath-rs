@@ -1,6 +1,8 @@
 //! 与官方 Java 客户端 1.6.6 的对照测试。
 //!
-//! 期望值在 tests/golden/vectors.tsv 里，由 tests/golden/Golden.java 调用官方客户端的真实代码生成。
+//! 期望值在 tests/golden/vectors.tsv 里，是用官方客户端的真实代码算出来的。生成它的程序是
+//! Java 写的，不放在这个只有 Rust 的仓库里；要增补向量时从历史里取：
+//! git show 60d7558:crates/hath-protocol/tests/golden/Golden.java
 
 use std::path::Path;
 
