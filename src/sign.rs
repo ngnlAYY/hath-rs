@@ -44,6 +44,11 @@ impl Credentials {
         self.id
     }
 
+    /// 密钥本身：服务器用它加密下发的证书。
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
     /// RPC 请求的查询串（不含问号）。time 是服务器时间。
     pub fn rpc_query(&self, act: &str, add: &str, time: i64) -> String {
         let (id, key) = (self.id, &self.key);

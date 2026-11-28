@@ -4,6 +4,7 @@
 //! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
 
 pub mod cache;
+pub mod cert;
 pub mod cli;
 pub mod hvfile;
 pub mod login;

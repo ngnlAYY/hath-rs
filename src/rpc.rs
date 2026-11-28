@@ -194,6 +194,12 @@ impl RpcClient {
         Ok(())
     }
 
+    /// 取回服务器为本客户端签发的证书：PKCS#12，口令是客户端密钥。
+    pub async fn certificate(&self) -> Result<Vec<u8>, RpcError> {
+        let (_, url) = self.url("get_cert", "");
+        self.fetch(&url).await.ok_or(RpcError::NoResponse)
+    }
+
     /// 发起一次 RPC。服务器说签名用的时间过期时，同步时钟后再试一次。
     async fn call(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
         match self.request(act, add).await {
@@ -210,22 +216,9 @@ impl RpcClient {
 
     /// 发出请求并校验响应；服务器给不出答复时记下它，下次换一台。
     async fn request(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
-        let (server, url) = {
-            let settings = self.settings.read();
-            let server = self.servers.lock().pick(&settings.rpc_servers);
-            let host = match server {
-                Some(ip) => SocketAddr::new(ip, settings.rpc_port).to_string(),
-                None => DEFAULT_RPC_HOST.to_owned(),
-            };
-            let query = self.credentials.rpc_query(act, add, settings.server_time());
-            (
-                server,
-                format!("http://{host}/{}{query}", settings.rpc_path),
-            )
-        };
-
+        let (server, url) = self.url(act, add);
         let result = match self.fetch(&url).await {
-            Some(body) => parse_response(&body, &self.credentials),
+            Some(body) => parse_response(&String::from_utf8_lossy(&body), &self.credentials),
             None => Err(RpcError::NoResponse),
         };
         if let (Err(RpcError::NoResponse | RpcError::Unavailable), Some(server)) = (&result, server)
@@ -235,8 +228,23 @@ impl RpcClient {
         result
     }
 
+    /// 选一台服务器，拼出带签名的请求地址。
+    fn url(&self, act: &str, add: &str) -> (Option<IpAddr>, String) {
+        let settings = self.settings.read();
+        let server = self.servers.lock().pick(&settings.rpc_servers);
+        let host = match server {
+            Some(ip) => SocketAddr::new(ip, settings.rpc_port).to_string(),
+            None => DEFAULT_RPC_HOST.to_owned(),
+        };
+        let query = self.credentials.rpc_query(act, add, settings.server_time());
+        (
+            server,
+            format!("http://{host}/{}{query}", settings.rpc_path),
+        )
+    }
+
     /// 取回响应体。与官方客户端一样，失败后原样重试，总共最多三次。
-    async fn fetch(&self, url: &str) -> Option<String> {
+    async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
         for attempt in 1..=FETCH_ATTEMPTS {
             match self.fetch_once(url).await {
                 Ok(body) => return Some(body),
@@ -248,7 +256,7 @@ impl RpcClient {
         None
     }
 
-    async fn fetch_once(&self, url: &str) -> Result<String, FetchError> {
+    async fn fetch_once(&self, url: &str) -> Result<Vec<u8>, FetchError> {
         let mut response = self.http.get(url).send().await?.error_for_status()?;
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
@@ -257,7 +265,7 @@ impl RpcClient {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok(body)
     }
 
     /// 应用服务器下发的设置行，没有被应用的逐条告警。

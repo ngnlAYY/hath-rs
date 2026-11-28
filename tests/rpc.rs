@@ -18,7 +18,9 @@ const KEY: &str = "abcdefghij0123456789";
 type Requests = Arc<Mutex<Vec<String>>>;
 
 /// 启动假服务器；respond 根据请求头给出状态码和响应体。
-async fn serve(respond: impl Fn(&str) -> (u16, String) + Send + 'static) -> (SocketAddr, Requests) {
+async fn serve<B: AsRef<[u8]> + Send>(
+    respond: impl Fn(&str) -> (u16, B) + Send + 'static,
+) -> (SocketAddr, Requests) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Requests::default();
@@ -36,12 +38,15 @@ async fn serve(respond: impl Fn(&str) -> (u16, String) + Send + 'static) -> (Soc
             let head = String::from_utf8(head).unwrap();
             let (status, body) = respond(&head);
             seen.lock().push(head);
-            let response = format!(
-                "HTTP/1.1 {status} Fake\r\nContent-Length: {}\r\n\r\n{body}",
+            let body = body.as_ref();
+            let mut response = format!(
+                "HTTP/1.1 {status} Fake\r\nContent-Length: {}\r\n\r\n",
                 body.len()
-            );
+            )
+            .into_bytes();
+            response.extend_from_slice(body);
             // 客户端拒收过大的响应时会中途断开，所以写不完不算错
-            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(&response).await;
         }
     });
     (address, requests)
@@ -233,4 +238,16 @@ async fn unreachable_server_is_reported() {
     let (rpc, _) = client(server);
 
     assert_eq!(rpc.server_stat().await, Err(RpcError::NoResponse));
+}
+
+#[tokio::test]
+async fn certificate_is_fetched_as_raw_bytes() {
+    // 证书是二进制的，不是合法 UTF-8 的字节也必须原样拿到
+    let p12 = vec![0x30, 0x82, 0xff, 0x00, 0xfe, b'\n', 0x80];
+    let body = p12.clone();
+    let (server, requests) = serve(move |_| (200, body.clone())).await;
+    let (rpc, _) = client(server);
+
+    assert_eq!(rpc.certificate().await, Ok(p12));
+    assert_eq!(param(&requests.lock()[0], "act"), "get_cert");
 }
