@@ -52,6 +52,23 @@ pub fn certificate_expiring(server: &Server) -> bool {
     server.certificate_expiry() < unix_now().saturating_add(CERTIFICATE_MARGIN)
 }
 
+/// 服务器拒绝了报到：这个失败码要是意味着客户端没法再运行，返回原因。
+fn fatal_rejection(code: &str) -> Option<&'static str> {
+    if code.starts_with("TERM_BAD_NETWORK") {
+        Some(
+            "Client is shutting down since the network is misconfigured; correct firewall/forwarding settings then restart the client.",
+        )
+    } else if code.starts_with("FAIL_NOT_LOGGED_IN") {
+        // 官方客户端遇到它只告警，接着照常报到。可是服务器那边的会话已经没有了，报到下去
+        // 也不会再有请求派过来；与 hath-rust 一样退出，由外面的重启策略重新登录
+        Some(
+            "The server no longer has a session for this client; start the client again to log in.",
+        )
+    } else {
+        None
+    }
+}
+
 /// 每隔 period 响一次，第一次在 period 之后。一轮拖得太久时下一轮顺延，不补做。
 fn every(period: Duration) -> Interval {
     let mut interval = interval_at(Instant::now() + period, period);
@@ -117,12 +134,10 @@ impl Upkeep<'_> {
             ticks.tick().await;
             match self.rpc.still_alive().await {
                 Ok(()) => debug!("Successfully performed a stillAlive test for the server."),
-                Err(RpcError::Rejected(code)) if code.starts_with("TERM_BAD_NETWORK") => {
-                    return "Client is shutting down since the network is misconfigured; correct firewall/forwarding settings then restart the client.".to_owned();
-                }
-                Err(RpcError::Rejected(code)) => {
-                    warn!("Failed stillAlive test: ({code}) - will retry later");
-                }
+                Err(RpcError::Rejected(code)) => match fatal_rejection(&code) {
+                    Some(reason) => return reason.to_owned(),
+                    None => warn!("Failed stillAlive test: ({code}) - will retry later"),
+                },
                 Err(error) => warn!(
                     "Failed to connect to the server for the stillAlive test ({error}). This is probably a temporary connection problem."
                 ),
@@ -225,5 +240,19 @@ impl Upkeep<'_> {
             ticks.tick().await;
             self.process_blacklist(BLACKLIST_WINDOW).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_some_rejections_stop_the_client() {
+        assert!(fatal_rejection("TERM_BAD_NETWORK").is_some());
+        assert!(fatal_rejection("FAIL_NOT_LOGGED_IN").is_some());
+        assert!(fatal_rejection("FAIL_NOT_LOGGED_IN:extra").is_some());
+        assert_eq!(fatal_rejection("FAIL_CONNECT_TEST"), None);
+        assert_eq!(fatal_rejection(""), None);
     }
 }
