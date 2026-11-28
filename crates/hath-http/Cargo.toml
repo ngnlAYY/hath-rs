@@ -9,16 +9,20 @@ description = "HTTPS server of the Hentai@Home client"
 
 [dependencies]
 fastrand.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 hath-cache.workspace = true
 hath-fetch.workspace = true
 hath-metrics.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true
 hath-throttle.workspace = true
+httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 p12.workspace = true
 parking_lot.workspace = true
+quinn.workspace = true
 rustls.workspace = true
 sha1.workspace = true
 tempfile.workspace = true

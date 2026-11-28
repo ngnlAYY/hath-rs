@@ -1,10 +1,11 @@
-//! 在服务器登记的端口上监听。
+//! 在服务器登记的端口上监听；要答 HTTP/3 的话，同号的 UDP 端口也开着。
 
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::{TcpListener, TcpSocket, UdpSocket};
+use tracing::{info, warn};
 
 use super::notice;
 
@@ -44,16 +45,47 @@ fn bind(address: SocketAddr, dscp: u8) -> io::Result<TcpListener> {
     // 与 TcpListener::bind 一样：重启时不必等上一个进程留下的连接散尽
     socket.set_reuseaddr(true)?;
     if dscp != 0 {
-        // 标记占 TOS（IPv6 里是 Traffic Class）那个字节的高六位
-        let tos = u32::from(dscp) << 2;
         if address.is_ipv6() {
-            socket.set_tclass_v6(tos)?;
+            socket.set_tclass_v6(tos(dscp))?;
         }
         // IPv6 的套接字也接 IPv4 的连接，所以这一样两种都要设
-        socket.set_tos_v4(tos)?;
+        socket.set_tos_v4(tos(dscp))?;
     }
     socket.bind(address)?;
     socket.listen(BACKLOG)
+}
+
+/// 标记占 TOS（IPv6 里是 Traffic Class）那个字节的高六位。
+fn tos(dscp: u8) -> u32 {
+    u32::from(dscp) << 2
+}
+
+/// 在 listener 听着的那个地址上再开一个 UDP 套接字，给 HTTP/3 用；dscp 的意思与 listen 的
+/// 一样。开不成只告警：没有 HTTP/3，TCP 那边照样服务。
+pub(super) async fn listen_http3(listener: &TcpListener, dscp: u8) -> Option<UdpSocket> {
+    let bound = async {
+        let address = listener.local_addr()?;
+        let socket = UdpSocket::bind(address).await?;
+        if dscp != 0 {
+            if address.is_ipv6() {
+                socket.set_tclass_v6(tos(dscp))?;
+            }
+            socket.set_tos_v4(tos(dscp))?;
+        }
+        io::Result::Ok((socket, address.port()))
+    };
+    match bound.await {
+        Ok((socket, port)) => {
+            info!(
+                "Experimental HTTP/3 support is on. Make sure that UDP port {port} is open as well."
+            );
+            Some(socket)
+        }
+        Err(error) => {
+            warn!("Could not open the UDP port for HTTP/3, which stays off: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -101,6 +133,19 @@ mod tests {
 
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
         TcpStream::connect((home, port)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http3_gets_the_udp_port_of_the_same_number_and_the_same_mark() {
+        let home = IpAddr::from([127, 0, 0, 4]);
+        let listener = listen(Some(home), free_port(), 10).unwrap();
+
+        let socket = listen_http3(&listener, 10).await.unwrap();
+
+        assert_eq!(socket.local_addr().unwrap(), listener.local_addr().unwrap());
+        assert_eq!(socket.tos_v4().unwrap(), 40);
+        // 这个号的 UDP 端口现在有人占着了
+        assert!(listen_http3(&listener, 10).await.is_none());
     }
 
     #[tokio::test]

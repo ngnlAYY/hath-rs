@@ -9,7 +9,6 @@ use std::time::Instant;
 use hath_metrics::Readings;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::request::{Command, Route, route};
-use hyper::body::Incoming;
 use hyper::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, LOCATION, SERVER,
@@ -156,11 +155,11 @@ impl Content {
 }
 
 /// 答复一个请求。
-pub(crate) async fn respond(
+pub(crate) async fn respond<B>(
     shared: &Arc<Shared>,
     peer: Peer,
     session: &Arc<Session>,
-    request: Request<Incoming>,
+    request: Request<B>,
 ) -> Response<Accounted> {
     let since = Instant::now();
     shared.metrics.request_started();

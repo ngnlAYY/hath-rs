@@ -113,8 +113,27 @@ impl Gate {
                 }
             }
         }
+        let mut ticket = self.hold();
+        ticket.crowded = crowded;
+        Ok(ticket)
+    }
+
+    /// 现在连握手都不必同 peer 做吗？只看不记账。QUIC 那边在握手之前拿它挡一挡；握手过后，
+    /// 每个请求还是要过 admit。
+    pub(crate) fn shuts_out(&self, peer: Peer, settings: &Settings, now: Instant) -> bool {
+        if peer.rpc_server {
+            return false;
+        }
+        if !self.open_to_all.load(Ordering::Relaxed) {
+            return true;
+        }
+        !peer.local && !settings.disable_flood_control && self.flood.lock().blocks(peer.ip, now)
+    }
+
+    /// 占一个连接数，不过闸。收尾中的 QUIC 连接用它：还在路上的数据送到之前，它得算作还开着。
+    pub(crate) fn hold(self: &Arc<Self>) -> Ticket {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        Ok(Ticket { gate: self.clone(), crowded })
+        Ticket { gate: self.clone(), crowded: false }
     }
 }
 
@@ -160,6 +179,12 @@ impl FloodControl {
             return false;
         }
         true
+    }
+
+    /// ip 眼下是不是被封着。
+    fn blocks(&self, ip: IpAddr, now: Instant) -> bool {
+        let blocked_until = self.entries.get(&ip).and_then(|entry| entry.blocked_until);
+        blocked_until.is_some_and(|until| now < until)
     }
 
     /// 忘掉一分钟没有再连接的地址；每分钟最多清一次。封禁恰好也在这时到期。
@@ -289,6 +314,44 @@ mod tests {
         );
         let over = start + Duration::from_secs(60);
         assert!(gate.admit(stranger("203.0.113.8"), &settings, over).is_ok());
+    }
+
+    #[test]
+    fn those_who_would_not_get_in_anyway_are_shut_out_before_the_handshake() {
+        let (gate, settings, start) = (Gate::new(), Settings::default(), Instant::now());
+        let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
+        let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
+        // 还在启动
+        assert!(!gate.shuts_out(server, &settings, start));
+        assert!(gate.shuts_out(neighbour, &settings, start));
+        assert!(gate.shuts_out(stranger("203.0.113.8"), &settings, start));
+
+        gate.open_to_all();
+        assert!(!gate.shuts_out(neighbour, &settings, start));
+        // 光是看一看不记账：看多少遍都不会把人关在门外
+        for _ in 0..20 {
+            assert!(!gate.shuts_out(stranger("203.0.113.8"), &settings, start));
+        }
+        for _ in 0..11 {
+            drop(gate.admit(stranger("203.0.113.8"), &settings, start));
+        }
+        assert!(gate.shuts_out(stranger("203.0.113.8"), &settings, start));
+        assert!(!gate.shuts_out(stranger("203.0.113.9"), &settings, start));
+        assert!(!gate.shuts_out(stranger("203.0.113.8"), &settings, start + FLOOD_BLOCK));
+
+        let mut lenient = Settings::default();
+        lenient.apply("disable_flood_control", "true").unwrap();
+        assert!(!gate.shuts_out(stranger("203.0.113.8"), &lenient, start));
+    }
+
+    #[test]
+    fn a_held_place_counts_as_a_connection_until_it_is_let_go() {
+        let gate = Gate::new();
+        // 还在启动也占得上：占位的不是新来的人
+        let held = gate.hold();
+        assert_eq!(gate.open_connections(), 1);
+        drop(held);
+        assert_eq!(gate.open_connections(), 0);
     }
 
     #[test]

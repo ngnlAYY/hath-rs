@@ -167,8 +167,8 @@ struct Client {
     metrics: Arc<Metrics>,
     /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
     mapping: Option<Mapping>,
-    /// 请路由器转发监听的端口的那份差事；没有要求转发时是 None。
-    forward: Option<Forward>,
+    /// 请路由器转发监听的端口的那些差事，一个端口一份；没有要求转发时是空的。
+    forwards: Vec<Forward>,
     /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
     /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
@@ -220,6 +220,17 @@ impl Client {
             Some(listener) => listener,
             None => listener::listen(options.host, port, options.dscp)?,
         };
+        let quic = match (options.enable_h3, &mapping) {
+            (false, _) => None,
+            (true, None) => listener::listen_http3(&listener, options.dscp).await,
+            (true, Some(_)) => {
+                warn!(
+                    "--enable-h3 does nothing with --nat-punch: the hole through the NAT lets in TCP only."
+                );
+                None
+            }
+        };
+        let http3 = quic.is_some();
         let start_downloader = Arc::new(Notify::new());
         let metrics = Arc::new(Metrics::new());
         let context = Context {
@@ -234,6 +245,7 @@ impl Client {
             sni_strict: options.sni_strict,
             metrics: metrics.clone(),
             metrics_endpoint: options.enable_metrics,
+            quic,
         };
         let server = Server::start(listener, &p12, context)
             .map_err(|error| format!("Could not start the internal HTTP server: {error}"))?;
@@ -252,8 +264,8 @@ impl Client {
             mapping.check()?;
         }
         // 有人在听了才请路由器放行；服务器的回连测试紧跟在后面
-        let (forward, forwarded) = if options.nat_forward {
-            Some(nat::forward(server.local_addr().port()).await)
+        let (forwards, forwarded) = if options.nat_forward {
+            Some(nat::forward(server.local_addr().port(), http3).await)
         } else {
             None
         }
@@ -268,7 +280,7 @@ impl Client {
             server,
             metrics,
             mapping,
-            forward,
+            forwards: forwards.unwrap_or_default(),
             start_downloader,
             registered: false,
         };
@@ -393,7 +405,7 @@ impl Client {
 
     /// 请路由器撤掉转发。
     async fn withdraw_forward(&mut self) {
-        if let Some(forward) = self.forward.take() {
+        for forward in self.forwards.drain(..) {
             forward.close().await;
         }
     }

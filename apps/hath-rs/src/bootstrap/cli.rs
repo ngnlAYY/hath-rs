@@ -47,6 +47,11 @@ Network:
                              visitors that would otherwise have been served
   --enable-metrics           Answer /metrics on the same port with the client's
                              counters in the OpenMetrics format, for Prometheus
+  --enable-h3                Experimental: answer over HTTP/3 as well, on the UDP
+                             port with the number of the port the client listens
+                             on. Visitors are told to come to that number, so it
+                             has to be open and reachable from outside under the
+                             same number. Does nothing with --nat-punch
   --proxy=URL                Fetch files from upstream through this proxy:
                              socks5://[USER:PASSWORD@]HOST:PORT or http://...
                              When it cannot be reached, and on the last try of
@@ -63,8 +68,8 @@ Network:
 NAT traversal:
   --nat-forward              Have the router forward the port the client listens
                              on to this machine, over NAT-PMP or UPnP, for as
-                             long as the client runs. With Docker this needs
-                             --network host
+                             long as the client runs; with --enable-h3 the UDP
+                             port as well. With Docker this needs --network host
   --nat-punch                For a full cone NAT (NAT1) on which no port can be
                              forwarded, such as a carrier's: keep a port open
                              through the NAT and listen on it. The NAT picks the
@@ -143,6 +148,8 @@ pub(super) struct Options {
     pub sni_strict: bool,
     /// 谁来要 /metrics 就把读数给谁。
     pub enable_metrics: bool,
+    /// 在同号的 UDP 端口上也用 HTTP/3 答复。
+    pub enable_h3: bool,
     /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
     pub rescan_cache: bool,
     /// 要核对缓存文件的内容时也不等，放到后台去做。
@@ -178,6 +185,7 @@ impl Default for Options {
             disable_server_header: false,
             sni_strict: false,
             enable_metrics: false,
+            enable_h3: false,
             rescan_cache: false,
             force_background_scan: false,
             nat_forward: false,
@@ -218,6 +226,7 @@ impl Options {
             "disable_server_header" => self.disable_server_header = value == "true",
             "sni_strict" => self.sni_strict = value == "true",
             "enable_metrics" => self.enable_metrics = value == "true",
+            "enable_h3" => self.enable_h3 = value == "true",
             "rescan_cache" => self.rescan_cache = value == "true",
             "force_background_scan" => self.force_background_scan = value == "true",
             "dscp" => {
@@ -478,6 +487,14 @@ mod tests {
         assert!(!enabled(&[]));
         assert!(enabled(&["--enable-metrics"]));
         assert!(!enabled(&["--enable_metrics=false"]));
+    }
+
+    #[test]
+    fn http3_is_answered_only_when_asked_for() {
+        let enabled = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.enable_h3;
+        assert!(!enabled(&[]));
+        assert!(enabled(&["--enable-h3"]));
+        assert!(!enabled(&["--enable_h3=false"]));
     }
 
     #[test]

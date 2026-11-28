@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs::{self, File};
+use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use h3::error::{Code, StreamError};
 use hath_cache::Cache;
 use hath_fetch::{Fetcher, Local};
 use hath_http::{Context, Server};
@@ -24,12 +26,15 @@ use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
 use hath_protocol::sign::{Credentials, sha1_hex};
 use hath_rpc::RpcClient;
+use hyper::body::{Buf, Bytes};
+use hyper::{Request, Response, StatusCode};
 use parking_lot::RwLock;
+use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, HandshakeKind, RootCertStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
@@ -107,6 +112,8 @@ struct Fixture {
     temp: TempDir,
     /// 服务器要求下载画廊时，服务在这上面通知。
     start_downloader: Arc<Notify>,
+    /// 服务答 HTTP/3 的地址；没让它答的话是 None。
+    http3: Option<SocketAddr>,
 }
 
 /// 启动服务时，个别测试要另作安排的地方。
@@ -119,11 +126,22 @@ struct Setup {
     metrics_endpoint: bool,
     /// 证书是不是只出示给要对了名字的访客。
     sni_strict: bool,
+    /// 也答不答 HTTP/3。
+    http3: bool,
+    /// 答 HTTP/3 的套接字上，TOS 那个字节设成多少；0 是不设。
+    http3_tos: u32,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { server_header: true, proxy: None, metrics_endpoint: false, sni_strict: false }
+        Self {
+            server_header: true,
+            proxy: None,
+            metrics_endpoint: false,
+            sni_strict: false,
+            http3: false,
+            http3_tos: 0,
+        }
     }
 }
 
@@ -149,6 +167,15 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
     let temp = tempfile::tempdir().unwrap();
     let start_downloader = Arc::new(Notify::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // 端口号特意不与 TCP 那边相同：访客该去哪个端口，得看服务是怎么告诉它的
+    let quic = match setup.http3 {
+        true => Some(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        false => None,
+    };
+    if let Some(socket) = quic.as_ref().filter(|_| setup.http3_tos != 0) {
+        socket.set_tos_v4(setup.http3_tos).unwrap();
+    }
+    let http3 = quic.as_ref().map(|socket| socket.local_addr().unwrap());
     let context = Context {
         credentials,
         settings,
@@ -161,9 +188,10 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
         sni_strict: setup.sni_strict,
         metrics: Arc::new(Metrics::new()),
         metrics_endpoint: setup.metrics_endpoint,
+        quic,
     };
     let server = Server::start(listener, &p12, context).unwrap();
-    Fixture { server, certificate, temp, start_downloader }
+    Fixture { server, certificate, temp, start_downloader, http3 }
 }
 
 /// 启动服务并对所有人开放。
@@ -898,4 +926,292 @@ async fn dropping_the_server_stops_it_listening() {
     tokio::task::yield_now().await;
 
     assert!(TcpStream::connect(address).await.is_err());
+}
+
+/// 启动也答 HTTP/3 的服务，但还停在启动阶段。
+async fn bind_http3(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    let setup = Setup { http3: true, ..Setup::default() };
+    bind_with(cache_dir, files, rpc, setup).await
+}
+
+/// 启动也答 HTTP/3 的服务，并对所有人开放。
+async fn start_http3(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    let fixture = bind_http3(cache_dir, files, rpc).await;
+    fixture.server.allow_normal_connections();
+    fixture
+}
+
+/// 一个经 QUIC 来访、只信任 trusted 这一张证书的访客。它记得住自己的会话，回头再来时不等握手
+/// 做完就可以发请求。
+fn quic_visitor(trusted: &CertificateDer<'static>) -> quinn::Endpoint {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted.clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config.enable_early_data = true;
+    let config = QuicClientConfig::try_from(config).unwrap();
+    let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(config)));
+    endpoint
+}
+
+/// 一个已经发出去的 HTTP/3 请求：响应从这上面读。
+type Asked = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+/// 一条 HTTP/3 连接，从访客这一头看。丢弃它就是访客关了连接。
+struct Http3 {
+    requests: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+}
+
+impl Http3 {
+    /// visitor 连到 fixture 的服务上。
+    async fn open(
+        visitor: &quinn::Endpoint,
+        fixture: &Fixture,
+    ) -> Result<Self, quinn::ConnectionError> {
+        let connecting = visitor.connect(fixture.http3.unwrap(), "hath.network").unwrap();
+        Ok(Self::over(connecting.await?).await)
+    }
+
+    /// 在 connection 上说 HTTP/3。
+    async fn over(connection: quinn::Connection) -> Self {
+        let (mut driver, requests) =
+            h3::client::new(h3_quinn::Connection::new(connection)).await.unwrap();
+        // 服务那边发来的设置和道别，要有人一直读着
+        tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
+        Self { requests }
+    }
+
+    /// 要 target，等到响应的头回来；正文还留在返回的流上。
+    async fn ask(&mut self, target: &str) -> Result<(Response<()>, Asked), StreamError> {
+        let request = Request::get(format!("https://hath.network{target}")).body(()).unwrap();
+        let mut stream = self.requests.send_request(request).await?;
+        stream.finish().await?;
+        let head = stream.recv_response().await?;
+        Ok((head, stream))
+    }
+
+    /// 要 target，把响应读完。
+    async fn get(&mut self, target: &str) -> Result<Response<Vec<u8>>, StreamError> {
+        let (head, mut stream) = self.ask(target).await?;
+        let body = rest(&mut stream).await?;
+        Ok(head.map(|()| body))
+    }
+}
+
+/// 把 stream 上还没读的正文读完。
+async fn rest(stream: &mut Asked) -> Result<Vec<u8>, StreamError> {
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await? {
+        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    Ok(body)
+}
+
+/// 等到 settled 成立；等了五秒还不成立就算失败，what 说的是在等什么。
+async fn eventually(what: &str, settled: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if settled() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} never happened");
+}
+
+#[tokio::test]
+async fn a_cached_file_is_sent_over_http3_as_well() {
+    let dir = tempfile::tempdir().unwrap();
+    // 比一块数据大，所以要分几块送
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let fixture = start_http3(dir.path(), &[file], rpc_elsewhere().await).await;
+    let mut http3 = Http3::open(&quic_visitor(&fixture.certificate), &fixture).await.unwrap();
+
+    // 一条连接上可以接着要
+    for _ in 0..2 {
+        let reply = http3.get(&file_url(&file)).await.unwrap();
+
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(reply.body(), content.as_bytes());
+        for (name, value) in [
+            ("server", "Genetic Lifeform and Distributed Open Server 1.6.6"),
+            ("content-type", "image/jpeg"),
+            ("cache-control", "public, max-age=31536000, immutable"),
+            ("content-length", "200000"),
+        ] {
+            let sent = reply.headers().get(name).map(|sent| sent.to_str().unwrap());
+            assert_eq!(sent, Some(value), "{name} in {:?}", reply.headers());
+        }
+        assert!(reply.headers().contains_key("date"));
+        // 这个头只在 HTTP/1.1 里有意义，HTTP/3 的响应里不许有
+        assert!(!reply.headers().contains_key("connection"));
+    }
+}
+
+#[tokio::test]
+async fn a_file_is_sent_over_http3_from_a_socket_that_carries_a_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    // 要分许多个包送
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    // 标记是 10
+    let setup = Setup { http3: true, http3_tos: 10 << 2, ..Setup::default() };
+    let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+    fixture.server.allow_normal_connections();
+    let mut http3 = Http3::open(&quic_visitor(&fixture.certificate), &fixture).await.unwrap();
+
+    let reply = http3.get(&file_url(&file)).await.unwrap();
+
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.body(), content.as_bytes());
+}
+
+#[tokio::test]
+async fn visitors_over_tcp_are_told_where_http3_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let advertises = |reply: &Reply| reply.headers.iter().any(|line| line.starts_with("Alt-Svc:"));
+
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let reply = get(&fixture, "/robots.txt").await;
+    assert!(!advertises(&reply), "{:?}", reply.headers);
+
+    let fixture = start_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let reply = get(&fixture, "/robots.txt").await;
+    let port = fixture.http3.unwrap().port();
+    assert!(reply.has(&format!("Alt-Svc: h3=\":{port}\"; persist=1")), "{:?}", reply.headers);
+}
+
+#[tokio::test]
+async fn only_rpc_servers_are_let_in_over_http3_during_startup() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let fixture = bind_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let visitor = quic_visitor(&fixture.certificate);
+    assert!(Http3::open(&visitor, &fixture).await.is_err());
+    fixture.server.allow_normal_connections();
+    let mut http3 = Http3::open(&visitor, &fixture).await.unwrap();
+    assert_eq!(http3.get("/robots.txt").await.unwrap().status(), StatusCode::OK);
+
+    let fixture = bind_http3(dir.path(), &[], rpc_here().await).await;
+    let mut http3 = Http3::open(&quic_visitor(&fixture.certificate), &fixture).await.unwrap();
+    assert_eq!(http3.get("/robots.txt").await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_http3_connection_is_seen_out_when_the_server_stops_listening() {
+    // 大到访客不读就送不完
+    const SIZE: u32 = 8_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let open = || fixture.server.open_connections();
+    let visitor = quic_visitor(&fixture.certificate);
+    let mut http3 = Http3::open(&visitor, &fixture).await.unwrap();
+    let (head, mut stream) = http3.ask(&speed_test_url(SIZE)).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    // 正在答的每个请求算一条连接
+    assert_eq!(open(), 1);
+
+    fixture.server.stop_listening();
+
+    // 这条连接本身从此也算一条：程序要等它收完尾才退出
+    eventually("the connection being counted", || open() == 2).await;
+    // 已经在答的照样答完
+    assert_eq!(rest(&mut stream).await.unwrap().len(), usize::try_from(SIZE).unwrap());
+    // 这条连接上不再接新的请求；至多还有一个，是道别传到之前就发出来的
+    let late = [http3.get("/robots.txt").await, http3.get("/robots.txt").await];
+    assert!(late.iter().any(Result::is_err), "{late:?}");
+    // 新的连接也不接
+    assert!(Http3::open(&visitor, &fixture).await.is_err());
+    // 都答完了，连接还开着：数据也许还在路上
+    eventually("the requests being done with", || open() == 1).await;
+    drop((stream, http3));
+    eventually("the connection being let go", || open() == 0).await;
+}
+
+#[tokio::test]
+async fn a_visitor_that_says_goodbye_over_http3_still_gets_what_it_asked_for() {
+    // 大到访客不读就送不完
+    const SIZE: u32 = 8_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let visitor = quic_visitor(&fixture.certificate);
+    let connecting = visitor.connect(fixture.http3.unwrap(), "hath.network").unwrap();
+    let quic = h3_quinn::Connection::new(connecting.await.unwrap());
+    let (mut driver, requests) = h3::client::new(quic).await.unwrap();
+    let mut http3 = Http3 { requests };
+    let (head, mut stream) = http3.ask(&speed_test_url(SIZE)).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+
+    // 访客说它不会再发请求了
+    driver.shutdown(0).await.unwrap();
+    tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
+
+    assert_eq!(rest(&mut stream).await.unwrap().len(), usize::try_from(SIZE).unwrap());
+}
+
+#[tokio::test]
+async fn a_request_body_is_declined_over_http3_without_it_counting_as_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let mut http3 = Http3::open(&quic_visitor(&fixture.certificate), &fixture).await.unwrap();
+    // 请求头后面还跟着东西，而且没有发完
+    let request = Request::get("https://hath.network/robots.txt").body(()).unwrap();
+    let mut stream = http3.requests.send_request(request).await.unwrap();
+    stream.send_data(Bytes::from_static(b"more")).await.unwrap();
+
+    // 响应不等它
+    let head = stream.recv_response().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert!(!rest(&mut stream).await.unwrap().is_empty());
+
+    // 再往下发，就得知服务叫它别发了
+    let declined = async {
+        loop {
+            if let Err(error) = stream.send_data(Bytes::from_static(b"more")).await {
+                break error;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let declined = tokio::time::timeout(Duration::from_secs(5), declined).await.unwrap();
+    // 这不算出错：响应是完整的，访客不该当它是被掐断的
+    assert!(
+        matches!(declined, StreamError::RemoteTerminate { code: Code::H3_NO_ERROR, .. }),
+        "{declined:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_returning_visitor_is_answered_over_http3_before_the_handshake_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start_http3(dir.path(), &[], rpc_elsewhere().await).await;
+    let address = fixture.http3.unwrap();
+    let visitor = quic_visitor(&fixture.certificate);
+
+    // 头一回来，没有会话可接，只能等握手做完
+    let Err(connecting) = visitor.connect(address, "hath.network").unwrap().into_0rtt() else {
+        panic!("a first visit cannot skip the handshake");
+    };
+    let mut http3 = Http3::over(connecting.await.unwrap()).await;
+    assert_eq!(http3.get("/robots.txt").await.unwrap().status(), StatusCode::OK);
+    drop(http3);
+    // 这种会话存在服务这边。中间来过这么多人，服务也还得记着头一位
+    for _ in 0..300 {
+        let other = quic_visitor(&fixture.certificate);
+        other.connect(address, "hath.network").unwrap().await.unwrap();
+    }
+
+    let Ok((connection, accepted)) = visitor.connect(address, "hath.network").unwrap().into_0rtt()
+    else {
+        panic!("the server gave the visitor nothing to come back with");
+    };
+    let mut http3 = Http3::over(connection).await;
+    assert_eq!(http3.get("/robots.txt").await.unwrap().status(), StatusCode::OK);
+    assert!(accepted.await, "the server made the visitor wait for the handshake");
 }

@@ -14,7 +14,9 @@ use rustls::crypto::ring::cipher_suite::{
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
 };
-use rustls::server::{Acceptor, NoServerSessionStorage, ResolvesServerCert};
+use rustls::server::{
+    Acceptor, NoServerSessionStorage, ResolvesServerCert, ServerSessionMemoryCache,
+};
 use rustls::{CipherSuite, ServerConfig, SupportedCipherSuite};
 use tokio::net::TcpStream;
 use tokio_rustls::LazyConfigAcceptor;
@@ -66,6 +68,32 @@ pub(super) fn hardware_aes() -> bool {
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
 pub(super) fn hardware_aes() -> bool {
     false
+}
+
+/// QUIC 握手时，服务这边替回头客存着这么多个会话，与 hath-rust 一样。
+const QUIC_SESSIONS: usize = 65536;
+
+/// QUIC 上握手用的配置。QUIC 只用 TLS 1.3。密码套件的先后只看这台机器的硬件：quinn 要在看到
+/// 对端报出哪些套件之前就把配置定下来，没法再照对端的喜好换一份。
+pub(super) fn quic(
+    identity: Arc<dyn ResolvesServerCert>,
+    hardware_aes: bool,
+) -> io::Result<ServerConfig> {
+    let cipher_suites = if hardware_aes { aes_first() } else { chacha_first() };
+    let provider = CryptoProvider { cipher_suites, ..rustls::crypto::ring::default_provider() };
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_cert_resolver(identity);
+    config.ignore_client_order = true;
+    // 回头客可以在头一个包里就把请求带来（0-RTT）。这样恢复的会话得存在服务这边，光靠票据不行
+    config.session_storage = ServerSessionMemoryCache::new(QUIC_SESSIONS);
+    config.send_tls13_tickets = 1;
+    config.max_early_data_size = u32::MAX;
+    config.send_half_rtt_data = true;
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    Ok(config)
 }
 
 /// 握手用的两份配置，只差在密码套件的先后上。

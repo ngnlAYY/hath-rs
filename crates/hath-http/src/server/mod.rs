@@ -1,12 +1,15 @@
 //! 接受连接，在每条连接上经 TLS 答复一个 HTTP/1.1 请求。对应官方客户端的 HTTPServer 和 HTTPSession。
+//! 开了 HTTP/3 的话，同样的请求也经 QUIC 答复。
 
 mod body;
 mod conditional;
 mod proxy_test;
+mod quic;
 mod relay;
 mod response;
 mod source;
 mod tls;
+mod udp;
 
 use std::convert::Infallible;
 use std::io;
@@ -24,14 +27,15 @@ use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_rpc::RpcClient;
 use hath_throttle::Throttle;
-use hyper::header::HeaderValue;
+use hyper::header::{ALT_SVC, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::RwLock;
+use quinn::Endpoint;
 use rustls::crypto::CryptoProvider;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -87,6 +91,9 @@ pub struct Context {
     pub metrics: Arc<Metrics>,
     /// 谁来要 /metrics 就把这些读数给谁。
     pub metrics_endpoint: bool,
+    /// 在这个 UDP 套接字上也用 HTTP/3 答复；None 是不开 HTTP/3。套接字上设了 DSCP 标记的话，
+    /// 发出去的包都带着它。
+    pub quic: Option<UdpSocket>,
 }
 
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
@@ -94,6 +101,8 @@ pub struct Server {
     local_addr: SocketAddr,
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
+    /// 开了 HTTP/3 时接 QUIC 连接的那一头。
+    quic: Option<Endpoint>,
 }
 
 impl Server {
@@ -114,12 +123,24 @@ impl Server {
             sni_strict,
             metrics,
             metrics_endpoint,
+            quic,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let identity = Arc::new(Identity::new(certificate, sni_strict));
-        let tls = Tls::new(identity.clone(), tls::hardware_aes())?;
+        let hardware_aes = tls::hardware_aes();
+        let tls = Tls::new(identity.clone(), hardware_aes)?;
+        let quic = match quic {
+            Some(socket) => {
+                Some(quic::endpoint(socket, tls::quic(identity.clone(), hardware_aes)?)?)
+            }
+            None => None,
+        };
+        let alt_svc = match &quic {
+            Some(endpoint) => Some(quic::advertisement(endpoint.local_addr()?.port())?),
+            None => None,
+        };
         let server_name = if server_header {
             let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
             Some(HeaderValue::try_from(name).map_err(io::Error::other)?)
@@ -150,11 +171,16 @@ impl Server {
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
             verification: Cooldown::new(VERIFICATION_INTERVAL),
             server_name,
+            alt_svc,
+            stopping: watch::Sender::new(false),
             metrics,
             metrics_endpoint,
         });
         let accepting = tokio::spawn(accept(shared.clone(), listener));
-        Ok(Self { local_addr, shared, accepting })
+        if let Some(endpoint) = &quic {
+            tokio::spawn(quic::accept(shared.clone(), endpoint.clone()));
+        }
+        Ok(Self { local_addr, shared, accepting, quic })
     }
 
     /// 实际监听的地址。
@@ -177,9 +203,10 @@ impl Server {
         self.shared.refresh_certificate().await;
     }
 
-    /// 不再接受新连接；已经在处理的请求不受影响。
+    /// 不再接受新连接；已经在处理的请求不受影响。HTTP/3 的连接上不再接新的请求。
     pub fn stop_listening(&self) {
         self.accepting.abort();
+        self.shared.stopping.send_replace(true);
     }
 
     /// 正在处理的连接数。
@@ -190,7 +217,10 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.accepting.abort();
+        self.stop_listening();
+        if let Some(endpoint) = &self.quic {
+            endpoint.close(0u8.into(), b"shutting down");
+        }
     }
 }
 
@@ -215,6 +245,10 @@ struct Shared {
     verification: Cooldown,
     /// Server 头的内容；不发这个头时是 None。
     server_name: Option<HeaderValue>,
+    /// Alt-Svc 头的内容：HTTP/3 在哪个 UDP 端口上；没开 HTTP/3 时是 None。
+    alt_svc: Option<HeaderValue>,
+    /// 服务要停了，不再接新的连接和请求。
+    stopping: watch::Sender<bool>,
     metrics: Arc<Metrics>,
     /// /metrics 这个地址有没有人答。
     metrics_endpoint: bool,
@@ -236,6 +270,18 @@ impl Shared {
                 info!("Installed the newly issued certificate.");
             }
             Err(error) => warn!("The newly issued certificate is unusable: {error}"),
+        }
+    }
+
+    /// ticket 是连接数吃紧的时候放进来的话，告诉服务器一声。
+    fn warn_server_if_crowded(&self, ticket: &Ticket) {
+        if ticket.crowded && self.overload_notice.ready() {
+            let rpc = self.rpc.clone();
+            tokio::spawn(async move {
+                if let Err(error) = rpc.notify_overload().await {
+                    warn!("Could not notify the server of the overload: {error}");
+                }
+            });
         }
     }
 }
@@ -296,14 +342,7 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
                 continue;
             }
         };
-        if ticket.crowded && shared.overload_notice.ready() {
-            let rpc = shared.rpc.clone();
-            tokio::spawn(async move {
-                if let Err(error) = rpc.notify_overload().await {
-                    warn!("Could not notify the server of the overload: {error}");
-                }
-            });
-        }
+        shared.warn_server_if_crowded(&ticket);
         tokio::spawn(serve(shared.clone(), stream, peer, ticket));
     }
 }
@@ -324,7 +363,13 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
     let session = Arc::new(Session::default());
     let service = service_fn(|request| {
         let (shared, session) = (shared.clone(), session.clone());
-        async move { Ok::<_, Infallible>(response::respond(&shared, peer, &session, request).await) }
+        async move {
+            let mut response = response::respond(&shared, peer, &session, request).await;
+            if let Some(alt_svc) = &shared.alt_svc {
+                response.headers_mut().insert(ALT_SVC, alt_svc.clone());
+            }
+            Ok::<_, Infallible>(response)
+        }
     });
     let connection = http1::Builder::new()
         .keep_alive(false)
