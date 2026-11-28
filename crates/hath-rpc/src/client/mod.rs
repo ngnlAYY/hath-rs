@@ -28,6 +28,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// 等多久都算在总时限里：服务器迟迟不出声是常事。
 const LIMITS: Limits = Limits { stall: REQUEST_TIMEOUT, total: REQUEST_TIMEOUT };
 
+/// 要下一个画廊的元数据时只等这么久，与官方客户端一致。
+const QUEUE_LIMITS: Limits =
+    Limits { stall: Duration::from_secs(30), total: Duration::from_secs(30) };
+
 /// RPC 服务器的选择：一直用同一台，直到它失败。
 #[derive(Default)]
 struct ServerPick {
@@ -127,7 +131,7 @@ impl RpcClient {
     /// 取回服务器为本客户端签发的证书：PKCS#12，口令是客户端密钥。
     pub async fn certificate(&self) -> Result<Vec<u8>, RpcError> {
         let (_, url) = self.url("get_cert", "");
-        let (body, _) = self.fetch(&url).await.ok_or(RpcError::NoResponse)?;
+        let (body, _) = self.fetch(&url, LIMITS).await.ok_or(RpcError::NoResponse)?;
         Ok(body)
     }
 
@@ -213,7 +217,7 @@ impl RpcClient {
     pub async fn fetch_queue(&self, finished: Option<(u32, &str)>) -> Option<String> {
         let add = finished.map_or_else(String::new, |(gid, minxres)| format!("{gid};{minxres}"));
         let (_, url) = self.url_at("16/dl?", "fetchqueue", &add);
-        let (body, _) = self.fetch(&url).await?;
+        let (body, _) = self.fetch(&url, QUEUE_LIMITS).await?;
         Some(String::from_utf8_lossy(&body).into_owned())
     }
 
@@ -241,7 +245,7 @@ impl RpcClient {
     /// 下次换一台。
     async fn request(&self, act: &str, add: &str) -> Result<(Vec<String>, Duration), RpcError> {
         let (server, url) = self.url(act, add);
-        let result = match self.fetch(&url).await {
+        let result = match self.fetch(&url, LIMITS).await {
             Some((body, took)) => {
                 parse_response(&String::from_utf8_lossy(&body), &self.credentials)
                     .map(|lines| (lines, took))
@@ -275,10 +279,10 @@ impl RpcClient {
 
     /// 取回响应体，连同成功的那一次请求用了多久。与官方客户端一样，失败后原样重试，
     /// 总共最多三次。
-    async fn fetch(&self, url: &str) -> Option<(Vec<u8>, Duration)> {
+    async fn fetch(&self, url: &str, limits: Limits) -> Option<(Vec<u8>, Duration)> {
         for attempt in 1..=FETCH_ATTEMPTS {
             let started = Instant::now();
-            match self.fetch_once(url).await {
+            match self.fetch_once(url, limits).await {
                 Ok(body) => return Some((body, started.elapsed())),
                 Err(error) => {
                     warn!("RPC request failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}")
@@ -288,8 +292,8 @@ impl RpcClient {
         None
     }
 
-    async fn fetch_once(&self, url: &str) -> Result<Vec<u8>, Failure> {
-        let mut incoming = self.fetcher.get(url, &[], LIMITS, false).await?;
+    async fn fetch_once(&self, url: &str, limits: Limits) -> Result<Vec<u8>, Failure> {
+        let mut incoming = self.fetcher.get(url, &[], limits, false).await?;
         let mut body = Vec::new();
         while let Some(chunk) = incoming.chunk().await? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {

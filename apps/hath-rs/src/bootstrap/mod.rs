@@ -55,6 +55,30 @@ const FAREWELLS: [&str; 5] = [
     "Good-night",
 ];
 
+/// 官方客户端百回里有一回不道别，画这个。
+const SKULL: &str = r"
+                             .,---.
+                           ,/XM#MMMX;,
+                         -%##########M%,
+                        -@######%  $###@=
+         .,--,         -H#######$   $###M:
+      ,;$M###MMX;     .;##########$;HM###X=
+    ,/@##########H=      ;################+
+   -+#############M/,      %##############+
+   %M###############=      /##############:
+   H################      .M#############;.
+   @###############M      ,@###########M:.
+   X################,      -$=X#######@:
+   /@##################%-     +######$-
+   .;##################X     .X#####+,
+    .;H################/     -X####+.
+      ,;X##############,       .MM/
+         ,:+$H@M#######M#$-    .$$=
+              .,-=;+$@###X:    ;/=.
+                     .,/X$;   .::,
+                         .,    ..
+";
+
 /// 把客户端从头跑到尾；返回的是进程的退出码。
 pub async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
     let Err(failure) = run_client(args, logs).await else {
@@ -288,7 +312,11 @@ impl Client {
             () = self.shut_down() => {}
             () = exit_requested() => warn!("Interrupted again; exiting without waiting."),
         }
-        info!("{}", FAREWELLS[fastrand::usize(..FAREWELLS.len())]);
+        if fastrand::u8(..100) == 0 {
+            info!("{SKULL}");
+        } else {
+            info!("{}", FAREWELLS[fastrand::usize(..FAREWELLS.len())]);
+        }
         match fatal {
             Some(reason) => Err(format!("Exited because of a critical error: {reason}").into()),
             None => Ok(()),
