@@ -1,5 +1,8 @@
 //! TLS 握手用的配置。密码套件由这一头来挑：这台机器算 AES 有硬件帮忙就先 AES，没有就先
 //! ChaCha20；对端最想用 ChaCha20 的话依它，多半是它那一头算 AES 没有硬件帮忙。
+//!
+//! 对端收得了压缩过的证书就压了再发，握手能少发些字节。这是 rustls 自己做的，条件是编进了
+//! brotli 和 zlib。
 
 use std::io;
 use std::sync::Arc;
@@ -200,6 +203,14 @@ mod tests {
         // 对端不会 ChaCha20 的话，还是有得用
         let offered = [TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256];
         assert_eq!(agreed(&tls, &offered), CipherSuite::TLS13_AES_128_GCM_SHA256);
+    }
+
+    #[test]
+    fn the_certificate_goes_out_compressed_to_those_who_can_take_it() {
+        // 压缩是 rustls 自己做的，条件是编进了算法：两种都要在
+        let tls = tls(true);
+        assert_eq!(tls.usual.cert_compressors.len(), 2);
+        assert_eq!(tls.chacha_first.cert_compressors.len(), 2);
     }
 
     #[test]
