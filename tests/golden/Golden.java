@@ -4,6 +4,7 @@ import hath.base.HTTPSession;
 import hath.base.HVFile;
 import hath.base.ProxyFileDownloader;
 import hath.base.ServerHandler;
+import hath.base.ServerResponse;
 import hath.base.Settings;
 import hath.base.Tools;
 
@@ -60,7 +61,7 @@ public class Golden {
 			if(line.length() > 0) {
 				line.append('\t');
 			}
-			line.append(String.valueOf(field).replace("\n", "\\n"));
+			line.append(String.valueOf(field).replace("\n", "\\n").replace("\r", "\\r"));
 		}
 		out.println(line);
 	}
@@ -98,6 +99,7 @@ public class Golden {
 		servercmds();
 		speedtests();
 		hathRequest();
+		responses();
 		out.close();
 		System.exit(0);
 	}
@@ -275,5 +277,95 @@ public class Golden {
 			throw new IllegalStateException("no Hath-Request header was received");
 		}
 		emit("hath_request", FILE, seen[0]);
+	}
+
+	// 服务器对响应的签名。tail 是被签名的数据行，每行各带一个前导换行
+	static String responseHash(int time, String tail) {
+		return Tools.getSHA1String(time + "-" + KEY + tail);
+	}
+
+	static String okResponse(int time, String tail) {
+		return "OK-" + time + "-" + responseHash(time, tail) + tail;
+	}
+
+	// 让官方的 ServerResponse 经过一次真实的 HTTP 往返，解析构造出来的响应体。
+	// 不包含空响应体：官方把它当作失败码为空串的 FAIL，hath-rs 则视为没有响应（见 src/rpc.rs 的测试）
+	static void responses() throws Exception {
+		final byte[][] body = new byte[1][];
+		HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+		server.createContext("/", exchange -> {
+			exchange.sendResponseHeaders(200, body[0].length);
+			exchange.getResponseBody().write(body[0]);
+			exchange.close();
+		});
+		server.start();
+		URL url = new URL("http://127.0.0.1:" + server.getAddress().getPort() + "/");
+
+		String stat = "\nserver_time=" + NOW + "\nmin_client_build=176\ncur_client_build=181";
+		String[] cases = {
+			okResponse(NOW, ""),
+			okResponse(NOW, "") + "\n",
+			okResponse(NOW, stat),
+			okResponse(NOW, stat) + "\n",
+			okResponse(NOW, stat) + "\n\n\n",
+			// 服务器若把末尾的换行也签进去：官方先丢掉末尾的空行，所以对不上
+			"OK-" + NOW + "-" + responseHash(NOW, "\nfoo\n") + "\nfoo\n",
+			okResponse(NOW, "\nfoo\n\nbar"),
+			okResponse(NOW, "\n\nbar"),
+			okResponse(NOW, "\nfoo\r\nbar\r") + "\n",
+			okResponse(NOW, "\nfoo").replace("\nfoo", "\r\nfoo"),
+			okResponse(NOW, "\nfoo=1").replace("foo=1", "foo=2"),
+			"OK-" + NOW + "-" + responseHash(NOW + 1, stat) + stat,
+			"OK-" + NOW + "-" + responseHash(NOW, stat).toUpperCase() + stat,
+			"OK-" + NOW + "-0000000000000000000000000000000000000000",
+			"OK-007-" + responseHash(7, "\nfoo") + "\nfoo",
+			"OK-+7-" + responseHash(7, "\nfoo") + "\nfoo",
+			"OK-7-" + responseHash(7, "") + "-extra",
+			"OK-7-" + responseHash(7, "") + "-",
+			"OK-7-" + responseHash(7, "") + " ",
+			"OK-abc-" + responseHash(7, ""),
+			"OK--7-" + responseHash(7, ""),
+			"OK-99999999999-" + responseHash(7, ""),
+			"OK-7",
+			"OK-7-",
+			"OK-",
+			"OK",
+			"ok-7-" + responseHash(7, ""),
+			"TEMPORARILY_UNAVAILABLE",
+			"TEMPORARILY_UNAVAILABLE come back later\nfoo",
+			" TEMPORARILY_UNAVAILABLE",
+			"KEY_EXPIRED",
+			"KEY_EXPIRED\n",
+			"FAIL_CONNECT_TEST",
+			"FAIL_STARTUP_LOOP\ndetail",
+			"\n",
+			"\n\n",
+			"\n" + okResponse(NOW, ""),
+		};
+		for(String c : cases) {
+			body[0] = c.getBytes("ISO-8859-1");
+			String status;
+			String detail;
+			int count = 0;
+			try {
+				ServerResponse response = ServerResponse.getServerResponse(url, null);
+				if(response.getResponseStatus() == ServerResponse.RESPONSE_STATUS_OK) {
+					status = "ok";
+					detail = String.join("\n", response.getResponseText());
+					count = response.getResponseText().length;
+				}
+				else {
+					status = response.getResponseStatus() == ServerResponse.RESPONSE_STATUS_NULL ? "null" : "fail";
+					detail = response.getFailCode();
+				}
+			}
+			catch(RuntimeException e) {
+				// 官方代码不检查 OK 行的格式，格式不对时直接抛出异常
+				status = "exception";
+				detail = e.getClass().getSimpleName();
+			}
+			emit("response", c, status, detail, count);
+		}
+		server.stop(0);
 	}
 }

@@ -3,7 +3,10 @@
 //! 协议行为以官方 Java 客户端 1.6.6 (Build 181) 为准；本项目由其源码衍生
 //! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
 
+pub mod cli;
 pub mod hvfile;
+pub mod login;
+pub mod rpc;
 pub mod settings;
 pub mod sign;
 

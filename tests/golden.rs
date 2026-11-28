@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use hath_rs::hvfile::HvFile;
+use hath_rs::rpc::{RpcError, parse_response};
 use hath_rs::settings::{ApplyError, Settings};
 use hath_rs::sign::Credentials;
 
@@ -22,6 +23,11 @@ fn vectors(kind: &str) -> Vec<Vec<&'static str>> {
     rows
 }
 
+/// 还原生成器转义过的换行和回车。
+fn unescape(field: &str) -> String {
+    field.replace("\\n", "\n").replace("\\r", "\r")
+}
+
 fn credentials() -> Credentials {
     Credentials::parse(vectors("credentials")[0][0]).expect("向量里的凭据应当有效")
 }
@@ -33,7 +39,7 @@ fn verdict(accepted: bool) -> &'static str {
 #[test]
 fn hvfile_matches_java() {
     for row in vectors("hvfile") {
-        let input = row[0].replace("\\n", "\n");
+        let input = unescape(row[0]);
         let actual = match HvFile::parse(&input) {
             None => "null".to_owned(),
             Some(file) => format!(
@@ -99,6 +105,25 @@ fn hath_request_matches_java() {
     let credentials = credentials();
     for row in vectors("hath_request") {
         assert_eq!(credentials.hath_request(row[0]), row[1]);
+    }
+}
+
+#[test]
+fn rpc_response_matches_java() {
+    let credentials = credentials();
+    for row in vectors("response") {
+        let body = unescape(row[0]);
+        let expected = match (row[1], row[2]) {
+            ("ok", _) if row[3] == "0" => Ok(Vec::new()),
+            ("ok", lines) => Ok(unescape(lines).split('\n').map(str::to_owned).collect()),
+            ("null", "TEMPORARILY_UNAVAILABLE") => Err(RpcError::Unavailable),
+            ("null", _) => Err(RpcError::NoResponse),
+            // 官方客户端遇到格式不对的 OK 行会直接抛出异常；这里与签名不符同等对待
+            ("exception", _) | ("fail", "RESPONSE_HASH_FAILED") => Err(RpcError::BadSignature),
+            ("fail", code) => Err(RpcError::Rejected(code.to_owned())),
+            other => panic!("unexpected vector {other:?}"),
+        };
+        assert_eq!(parse_response(&body, &credentials), expected, "{body:?}");
     }
 }
 

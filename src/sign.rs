@@ -97,6 +97,21 @@ impl Credentials {
     pub fn hath_request(&self, fileid: &str) -> String {
         format!("{}-{}", self.id, sha1_hex(&format!("{}{fileid}", self.key)))
     }
+
+    /// 服务器对 RPC 响应的签名：{time}-{key} 之后接上每一个数据行，各带一个前导换行。
+    pub fn response_signature(&self, time: i32, lines: &[&str]) -> String {
+        let mut signed = format!("{time}-{}", self.key);
+        for line in lines {
+            signed.push('\n');
+            signed.push_str(line);
+        }
+        sha1_hex(&signed)
+    }
+
+    /// client_login 文件的内容：{id}-{key}。
+    pub fn client_login(&self) -> String {
+        format!("{}-{}", self.id, self.key)
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +127,7 @@ mod tests {
     fn parses_client_login() {
         let credentials = Credentials::parse("12345-abcdefghij0123456789\n").unwrap();
         assert_eq!(credentials.id(), 12345);
+        assert_eq!(credentials.client_login(), "12345-abcdefghij0123456789");
 
         for invalid in [
             "12345",

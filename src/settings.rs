@@ -1,6 +1,7 @@
 //! 运行期设置：服务器下发的 key=value，对应官方客户端 Settings 里的同名项。
 
 use std::collections::HashSet;
+use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,6 +17,16 @@ pub enum ApplyError {
     Invalid,
     /// 值有效，但要重启客户端才会生效。
     RestartRequired,
+}
+
+impl fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "unknown setting",
+            Self::Invalid => "invalid value",
+            Self::RestartRequired => "takes effect after a restart",
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +82,7 @@ impl Default for Settings {
 impl Settings {
     /// 应用一条设置。键不区分大小写，连字符与下划线等价。
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
-        match key.to_ascii_lowercase().replace('-', "_").as_str() {
+        match setting_key(key).as_str() {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
             "server_time" => self.server_time_delta = parse::<i64>(value)? - unix_now(),
@@ -147,6 +158,11 @@ impl Settings {
     pub fn is_static_range(&self, file: &HvFile) -> bool {
         self.static_ranges.contains(&file.static_range())
     }
+}
+
+/// 设置名的规范形式：小写，连字符换成下划线。
+pub(crate) fn setting_key(key: &str) -> String {
+    key.to_ascii_lowercase().replace('-', "_")
 }
 
 /// 本机的 Unix 时间（秒）。

@@ -94,3 +94,40 @@ speedtest	1000001	1700000000	f5dd9124b829c74605c27321b5297d6119a433d4	1700000000
 speedtest	1000000	1700000001	f5dd9124b829c74605c27321b5297d6119a433d4	1700000000	reject	403
 speedtest	1000000	1700000000	F5DD9124B829C74605C27321B5297D6119A433D4	1700000000	reject	403
 hath_request	0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	12345-1b66f470559b6a5ef6e7ec0ad7b3cd132da13d1c
+response	OK-1700000000-6cfe4ba55c7aa4533724608dc7e712909b2a802d	ok		0
+response	OK-1700000000-6cfe4ba55c7aa4533724608dc7e712909b2a802d\n	ok		0
+response	OK-1700000000-95da7322bb6b435624b272184c5fdfec01baf8a4\nserver_time=1700000000\nmin_client_build=176\ncur_client_build=181	ok	server_time=1700000000\nmin_client_build=176\ncur_client_build=181	3
+response	OK-1700000000-95da7322bb6b435624b272184c5fdfec01baf8a4\nserver_time=1700000000\nmin_client_build=176\ncur_client_build=181\n	ok	server_time=1700000000\nmin_client_build=176\ncur_client_build=181	3
+response	OK-1700000000-95da7322bb6b435624b272184c5fdfec01baf8a4\nserver_time=1700000000\nmin_client_build=176\ncur_client_build=181\n\n\n	ok	server_time=1700000000\nmin_client_build=176\ncur_client_build=181	3
+response	OK-1700000000-4039ed59833f4c40825dd899be095c46c1f7dcce\nfoo\n	fail	RESPONSE_HASH_FAILED	0
+response	OK-1700000000-c08dba41d28f05bcdd0d6d16df14d7607383892f\nfoo\n\nbar	ok	foo\n\nbar	3
+response	OK-1700000000-556d44cae1be5c7e2223b74e935add9b8a11e389\n\nbar	ok	\nbar	2
+response	OK-1700000000-29c34b2ae11dff7b340068a8ede21d271205e550\nfoo\r\nbar\r\n	ok	foo\r\nbar\r	2
+response	OK-1700000000-f6599ccae3e7d9113f7b8193b2460d4829d40690\r\nfoo	fail	RESPONSE_HASH_FAILED	0
+response	OK-1700000000-a9c02402e475cd21749f0293117171081b348359\nfoo=2	fail	RESPONSE_HASH_FAILED	0
+response	OK-1700000000-83b90bb216c432a74a67f7ad469b79b0bf29797d\nserver_time=1700000000\nmin_client_build=176\ncur_client_build=181	fail	RESPONSE_HASH_FAILED	0
+response	OK-1700000000-95DA7322BB6B435624B272184C5FDFEC01BAF8A4\nserver_time=1700000000\nmin_client_build=176\ncur_client_build=181	fail	RESPONSE_HASH_FAILED	0
+response	OK-1700000000-0000000000000000000000000000000000000000	fail	RESPONSE_HASH_FAILED	0
+response	OK-007-89931208938169f1ed9e3609faabc233f819b6c0\nfoo	ok	foo	1
+response	OK-+7-89931208938169f1ed9e3609faabc233f819b6c0\nfoo	ok	foo	1
+response	OK-7-700625d5675aee1bf4ee41663aaf831a7b330fdd-extra	ok		0
+response	OK-7-700625d5675aee1bf4ee41663aaf831a7b330fdd-	ok		0
+response	OK-7-700625d5675aee1bf4ee41663aaf831a7b330fdd 	fail	RESPONSE_HASH_FAILED	0
+response	OK-abc-700625d5675aee1bf4ee41663aaf831a7b330fdd	exception	NumberFormatException	0
+response	OK--7-700625d5675aee1bf4ee41663aaf831a7b330fdd	exception	NumberFormatException	0
+response	OK-99999999999-700625d5675aee1bf4ee41663aaf831a7b330fdd	exception	NumberFormatException	0
+response	OK-7	exception	ArrayIndexOutOfBoundsException	0
+response	OK-7-	exception	ArrayIndexOutOfBoundsException	0
+response	OK-	exception	ArrayIndexOutOfBoundsException	0
+response	OK	fail	OK	0
+response	ok-7-700625d5675aee1bf4ee41663aaf831a7b330fdd	fail	ok-7-700625d5675aee1bf4ee41663aaf831a7b330fdd	0
+response	TEMPORARILY_UNAVAILABLE	null	TEMPORARILY_UNAVAILABLE	0
+response	TEMPORARILY_UNAVAILABLE come back later\nfoo	null	TEMPORARILY_UNAVAILABLE	0
+response	 TEMPORARILY_UNAVAILABLE	fail	 TEMPORARILY_UNAVAILABLE	0
+response	KEY_EXPIRED	fail	KEY_EXPIRED	0
+response	KEY_EXPIRED\n	fail	KEY_EXPIRED	0
+response	FAIL_CONNECT_TEST	fail	FAIL_CONNECT_TEST	0
+response	FAIL_STARTUP_LOOP\ndetail	fail	FAIL_STARTUP_LOOP	0
+response	\n	null	NO_RESPONSE	0
+response	\n\n	null	NO_RESPONSE	0
+response	\nOK-1700000000-6cfe4ba55c7aa4533724608dc7e712909b2a802d	fail		0
