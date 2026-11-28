@@ -32,6 +32,7 @@ run = [{ task = "fmt" }, { task = "lint" }, { task = "test" }]
 
 [tasks.build]
 description = "发布构建，产物是 target/release/hath-rs"
+# Dockerfile 的构建阶段执行的就是这个任务，构建命令只写在这里。
 run = "cargo build --locked --release --bin hath-rs"
 
 [tasks.golden]

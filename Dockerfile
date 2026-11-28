@@ -1,19 +1,28 @@
 # syntax=docker/dockerfile:1
 
-# 构建。工具链的版本只写在 rust-toolchain.toml 里：基础镜像自带的版本与它不同时，
-# rustup 按这个文件把固定的那一版装上。
-FROM rust:1.100-slim-bookworm AS builder
+# 构建和运行用同一个基础镜像：程序动态链接 glibc，构建时的 glibc 不能比运行时的新。
+FROM debian:bookworm-slim AS base
+
+# 构建。工具链的版本和构建命令都不写在这里：mise 按仓库里的 mise.toml、mise.lock 和
+# rust-toolchain.toml 装好工具链，再执行 build 任务。mise 取最新版，下限由 mise.toml 的
+# min_version 把关。
+FROM base AS builder
+# ca-certificates 和 curl：mise 经 rustup 的安装脚本下载工具链时要用；
+# gcc 和 libc6-dev：链接，以及编译依赖里的 C 代码。
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates curl gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=jdxcode/mise:latest /usr/local/bin/mise /usr/local/bin/mise
 WORKDIR /src
-COPY rust-toolchain.toml ./
-RUN rustup toolchain install --no-self-update
+COPY mise.toml mise.lock rust-toolchain.toml ./
+RUN mise trust && mise install --locked
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin hath-rs \
-    && cp target/release/hath-rs /usr/local/bin/hath-rs
+    mise run build && cp target/release/hath-rs /usr/local/bin/hath-rs
 
 # 运行。出站 TLS 用的根证书编译在程序里，镜像里不必装 ca-certificates。
-FROM debian:bookworm-slim
+FROM base
 RUN useradd --uid 1000 --user-group --no-create-home hath \
     && install --directory --owner=hath --group=hath /hath
 COPY --from=builder /usr/local/bin/hath-rs /usr/local/bin/hath-rs

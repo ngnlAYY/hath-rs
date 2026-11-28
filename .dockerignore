@@ -1,2 +1,4 @@
 .git
 target
+# 本机的 mise 覆盖配置不进镜像的构建。
+mise.local.toml
