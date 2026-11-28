@@ -17,7 +17,7 @@ use rustls::sign::CertifiedKey;
 pub(crate) enum CertError {
     /// 不是 PKCS#12，或者用客户端密钥解不开。
     Unreadable,
-    /// 里面没有私钥。
+    /// 里面没有用客户端密钥解得开的私钥。
     NoKey,
     /// 证书和私钥对不上，或者用了不支持的算法。
     Unusable(rustls::Error),
@@ -29,7 +29,9 @@ impl fmt::Display for CertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreadable => f.write_str("not a PKCS#12 file that the client key can decrypt"),
-            Self::NoKey => f.write_str("the file contains no private key"),
+            Self::NoKey => {
+                f.write_str("the file contains no private key that the client key can decrypt")
+            }
             Self::Unusable(error) => write!(f, "{error}"),
             Self::Undated => f.write_str("the expiry date of the certificate could not be read"),
         }
@@ -54,9 +56,8 @@ pub(crate) fn parse(
 ) -> Result<Issued, CertError> {
     let password = credentials.key();
     let pfx = p12::PFX::parse(p12).map_err(|_| CertError::Unreadable)?;
-    if !pfx.verify_mac(password) {
-        return Err(CertError::Unreadable);
-    }
+    // 不调用 verify_mac：p12 0.6.3 不看文件声明的摘要算法，一律按 HMAC-SHA1 验，MAC 用了别的
+    // 算法的文件会被它当成口令不对。口令真的不对时，下面的解密本来就过不去。
     let key =
         pfx.key_bags(password).map_err(|_| CertError::Unreadable)?.pop().ok_or(CertError::NoKey)?;
     let chain: Vec<CertificateDer<'static>> = pfx
@@ -135,6 +136,18 @@ mod tests {
         let other = credentials("ABCDEFGHIJ0123456789");
         let result = parse(&p12(&cert, &key), &other, &default_provider());
         assert!(matches!(result, Err(CertError::Unreadable)));
+    }
+
+    #[test]
+    fn a_mac_that_does_not_verify_as_sha1_is_no_obstacle() {
+        let (cert, key) = self_signed();
+        let mut pfx = p12::PFX::new(&cert, &key, None, KEY, "hath.network").unwrap();
+        // SHA-256 的 MAC 有 32 个字节，按 SHA-1 去验一定对不上
+        pfx.mac_data.as_mut().unwrap().mac.digest = vec![0; 32];
+        assert!(!pfx.verify_mac(KEY));
+
+        let parsed = parse(&pfx.to_der(), &credentials(KEY), &default_provider()).unwrap();
+        assert_eq!(parsed.key.cert, [CertificateDer::from(cert)]);
     }
 
     #[test]
