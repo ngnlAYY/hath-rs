@@ -242,7 +242,8 @@ async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
             Reply::text(HTML, "")
         }
         Command::StartDownloader => {
-            warn!("The server asked for the gallery downloader, which is not implemented yet.");
+            // 下载器已经在跑的话，这一声会让它跑完之后再看一眼队列
+            shared.start_downloader.notify_one();
             Reply::text(HTML, "")
         }
         Command::ProxyTest(test) => {

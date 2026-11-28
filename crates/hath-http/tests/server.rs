@@ -24,6 +24,7 @@ use rustls::{ClientConfig, RootCertStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_rustls::TlsConnector;
 
 const ID: u32 = 12345;
@@ -100,6 +101,8 @@ struct Fixture {
     certificate: CertificateDer<'static>,
     /// 从上游下载的文件暂时放在这里。
     temp: TempDir,
+    /// 服务器要求下载画廊时，服务在这上面通知。
+    start_downloader: Arc<Notify>,
 }
 
 /// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
@@ -123,6 +126,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
 
     let (certificate, p12) = issue();
     let temp = tempfile::tempdir().unwrap();
+    let start_downloader = Arc::new(Notify::new());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let context = Context {
         credentials,
@@ -131,12 +135,14 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
         rpc,
         fetcher: Arc::new(Fetcher::new(None).unwrap()),
         temp_dir: temp.path().to_owned(),
+        start_downloader: start_downloader.clone(),
     };
     let server = Server::start(listener, &p12, context).unwrap();
     Fixture {
         server,
         certificate,
         temp,
+        start_downloader,
     }
 }
 
@@ -512,6 +518,21 @@ async fn refresh_certs_installs_the_newly_issued_certificate() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn start_downloader_wakes_whoever_runs_the_downloader() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_here().await).await;
+
+    let reply = get(&fixture, &command_url("start_downloader", "")).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.body.is_empty());
+    // 通知已经记下了，所以这里不会等
+    tokio::time::timeout(Duration::from_secs(1), fixture.start_downloader.notified())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

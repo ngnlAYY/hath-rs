@@ -12,6 +12,7 @@ license = "GPL-3.0-or-later"
 # 工作区内部 crate
 hath-cache = { path = "crates/hath-cache" }
 hath-fetch = { path = "crates/hath-fetch" }
+hath-gallery = { path = "crates/hath-gallery" }
 hath-http = { path = "crates/hath-http" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }

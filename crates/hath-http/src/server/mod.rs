@@ -68,6 +68,8 @@ pub struct Context {
     pub fetcher: Arc<Fetcher>,
     /// 从上游下载的文件收进缓存之前放在这里。
     pub temp_dir: PathBuf,
+    /// 服务器要求开始下载画廊时，在这上面通知一声。
+    pub start_downloader: Arc<Notify>,
 }
 
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
@@ -90,6 +92,7 @@ impl Server {
             rpc,
             fetcher,
             temp_dir,
+            start_downloader,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
@@ -122,6 +125,7 @@ impl Server {
             rpc,
             fetcher,
             temp_dir,
+            start_downloader,
             provider,
             identity,
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -184,6 +188,7 @@ struct Shared {
     rpc: Arc<RpcClient>,
     fetcher: Arc<Fetcher>,
     temp_dir: PathBuf,
+    start_downloader: Arc<Notify>,
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,
     tls: TlsAcceptor,

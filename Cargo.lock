@@ -415,6 +415,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hath-gallery"
+version = "0.1.0"
+dependencies = [
+ "fs4",
+ "hath-fetch",
+ "hath-protocol",
+ "hath-rpc",
+ "hex",
+ "parking_lot",
+ "sha1 0.11.0",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hath-http"
 version = "0.1.0"
 dependencies = [
@@ -465,6 +481,7 @@ dependencies = [
  "fs4",
  "hath-cache",
  "hath-fetch",
+ "hath-gallery",
  "hath-http",
  "hath-protocol",
  "hath-rpc",

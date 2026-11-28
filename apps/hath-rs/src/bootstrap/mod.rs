@@ -5,6 +5,7 @@ pub mod cli;
 mod login;
 mod storage;
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use hath_cache::Cache;
 use hath_fetch::Fetcher;
+use hath_gallery::Downloader;
 use hath_http::{Context, Server};
 use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::Settings;
@@ -20,6 +22,7 @@ use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
 use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use self::cli::Options;
@@ -233,7 +236,10 @@ struct Client {
     settings: Arc<RwLock<Settings>>,
     rpc: Arc<RpcClient>,
     cache: Arc<Cache>,
+    fetcher: Arc<Fetcher>,
     server: Server,
+    /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
+    start_downloader: Arc<Notify>,
     /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
     registered: bool,
 }
@@ -263,13 +269,15 @@ impl Client {
             .map_err(|error| format!("Could not retrieve the certificate: {error}"))?;
         let port = settings.read().port;
         let listener = listen(port).await?;
+        let start_downloader = Arc::new(Notify::new());
         let context = Context {
             credentials: credentials.clone(),
             settings: settings.clone(),
             cache: cache.clone(),
             rpc: rpc.clone(),
-            fetcher,
+            fetcher: fetcher.clone(),
             temp_dir: options.temp_dir.clone(),
+            start_downloader: start_downloader.clone(),
         };
         let server = Server::start(listener, &p12, context)
             .map_err(|error| format!("Could not start the internal HTTP server: {error}"))?;
@@ -285,7 +293,9 @@ impl Client {
             settings,
             rpc,
             cache,
+            fetcher,
             server,
+            start_downloader,
             registered,
         })
     }
@@ -343,7 +353,25 @@ impl Client {
         };
         upkeep.process_blacklist(STARTUP_BLACKLIST_WINDOW).await;
         info!("Startup completed successfully. Starting normal operation");
-        upkeep.run().await
+        tokio::select! {
+            reason = upkeep.run() => reason,
+            never = self.download_galleries() => match never {},
+        }
+    }
+
+    /// 服务器每叫一次，就把排着队的画廊下载完。
+    async fn download_galleries(&self) -> Infallible {
+        let downloader = Downloader {
+            credentials: self.credentials.clone(),
+            settings: self.settings.clone(),
+            rpc: self.rpc.clone(),
+            fetcher: self.fetcher.clone(),
+            download_dir: self.options.download_dir.clone(),
+        };
+        loop {
+            self.start_downloader.notified().await;
+            downloader.run().await;
+        }
     }
 
     /// 告诉服务器要下线了，再给已经在路上的请求一点时间。
