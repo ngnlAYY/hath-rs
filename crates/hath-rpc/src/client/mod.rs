@@ -143,6 +143,18 @@ impl RpcClient {
         self.fetch(&url).await.ok_or(RpcError::NoResponse)
     }
 
+    /// 重新取一遍服务器下发的设置并应用。
+    pub async fn refresh_settings(&self) -> Result<(), RpcError> {
+        let lines = self.call("client_settings", "").await?;
+        self.apply_settings(&lines);
+        Ok(())
+    }
+
+    /// 告诉服务器入站连接数快到上限了，让它暂时少派一些请求过来。
+    pub async fn notify_overload(&self) -> Result<(), RpcError> {
+        self.call("overload", "").await.map(drop)
+    }
+
     /// 发起一次 RPC。服务器说签名用的时间过期时，同步时钟后再试一次。
     async fn call(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
         match self.request(act, add).await {

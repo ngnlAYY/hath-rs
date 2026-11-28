@@ -1,3 +1,8 @@
-//! 对外提供文件的 HTTPS 服务；目前只有它要用的证书。
+//! 对外提供文件的 HTTPS 服务，对应官方客户端的 HTTPServer、HTTPSession 和各个 HTTPResponseProcessor。
 
-pub mod cert;
+mod admission;
+mod cert;
+mod server;
+mod throttle;
+
+pub use server::Server;

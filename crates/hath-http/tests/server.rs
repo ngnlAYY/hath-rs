@@ -1,0 +1,445 @@
+//! Server 面对真实的 TLS 连接时的行为。
+//!
+//! 测试里的客户端都从 127.0.0.1 连过来，所以它是不是 RPC 服务器，取决于设置里的
+//! rpc_server_ip 写的是不是这个地址。RPC 服务器总是设成本机上的某个地址，这样 RpcClient
+//! 无论如何都不会去连真实的服务器。
+
+use std::fs::{self, File};
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use hath_cache::Cache;
+use hath_http::Server;
+use hath_protocol::hvfile::HvFile;
+use hath_protocol::settings::{Settings, unix_now};
+use hath_protocol::sign::{Credentials, sha1_hex};
+use hath_rpc::RpcClient;
+use parking_lot::RwLock;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+
+const ID: u32 = 12345;
+const KEY: &str = "abcdefghij0123456789";
+
+/// 一张自签名证书，以及服务器会下发的那种 PKCS#12（口令是客户端密钥）。
+fn issue() -> (CertificateDer<'static>, Vec<u8>) {
+    let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
+    let certificate = issued.cert.der().clone();
+    let key = issued.signing_key.serialize_der();
+    let p12 = p12::PFX::new(&certificate, &key, None, KEY, "hath.network")
+        .unwrap()
+        .to_der();
+    (certificate, p12)
+}
+
+/// 本机上一个没有人监听的端口。
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// RPC 服务器在别处：测试里的客户端只是本地网络里的一个普通对端。
+async fn rpc_elsewhere() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 2], closed_port().await))
+}
+
+/// RPC 服务器在 127.0.0.1（但没有在听）：测试里的客户端被当作 RPC 服务器。
+async fn rpc_here() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], closed_port().await))
+}
+
+/// 一台假的 RPC 服务器：不管问什么都答复 body。
+async fn rpc_answering(body: Vec<u8>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "request ended before its headers did");
+                head.extend_from_slice(&buffer[..read]);
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+    });
+    address
+}
+
+/// 在缓存目录里按规范的位置放一个内容为 content 的文件。
+fn store(cache_dir: &Path, content: &str) -> HvFile {
+    let fileid = format!("{}-{}-jpg", sha1_hex(content), content.len());
+    let file = HvFile::parse(&fileid).unwrap();
+    let path = file.local_path(cache_dir);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+    file
+}
+
+struct Fixture {
+    server: Server,
+    /// 服务握手时出示的证书。
+    certificate: CertificateDer<'static>,
+}
+
+/// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
+async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    let ranges: Vec<String> = files
+        .iter()
+        .map(|file| format!("{:04x}", file.static_range()))
+        .collect();
+    let mut settings = Settings::default();
+    settings.apply("static_ranges", &ranges.join(";")).unwrap();
+    settings
+        .apply("rpc_server_ip", &rpc.ip().to_string())
+        .unwrap();
+    settings
+        .apply("rpc_server_port", &rpc.port().to_string())
+        .unwrap();
+    let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
+    let settings = Arc::new(RwLock::new(settings));
+    let credentials = Credentials::new(ID, KEY).unwrap();
+    let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone()).unwrap());
+
+    let (certificate, p12) = issue();
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let server = Server::bind(address, &p12, credentials, settings, cache, rpc)
+        .await
+        .unwrap();
+    Fixture {
+        server,
+        certificate,
+    }
+}
+
+/// 启动服务并对所有人开放。
+async fn start(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    let fixture = bind(cache_dir, files, rpc).await;
+    fixture.server.allow_normal_connections();
+    fixture
+}
+
+struct Reply {
+    status: String,
+    headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap()
+    }
+
+    fn has(&self, header: &str) -> bool {
+        self.headers.iter().any(|line| line == header)
+    }
+}
+
+/// 只信任 trusted 这一张证书，向 server 发一个请求，把响应读到连接关闭为止。
+async fn exchange(
+    server: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    request: &str,
+) -> io::Result<Reply> {
+    let mut roots = RootCertStore::empty();
+    roots.add(trusted.clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("hath.network").unwrap();
+
+    let stream = TcpStream::connect(server).await?;
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await?;
+    tls.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await?;
+
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("the response has no header block");
+    let head = std::str::from_utf8(&response[..split]).unwrap();
+    let mut lines = head.split("\r\n").map(str::to_owned);
+    Ok(Reply {
+        status: lines.next().unwrap(),
+        headers: lines.collect(),
+        body: response[split + 4..].to_vec(),
+    })
+}
+
+async fn send(fixture: &Fixture, method: &str, target: &str) -> Reply {
+    let request = format!("{method} {target} HTTP/1.1\r\nHost: hath.network\r\n\r\n");
+    exchange(fixture.server.local_addr(), &fixture.certificate, &request)
+        .await
+        .unwrap()
+}
+
+async fn get(fixture: &Fixture, target: &str) -> Reply {
+    send(fixture, "GET", target).await
+}
+
+/// 服务器签发的、指向 file 的地址。
+fn file_url(file: &HvFile) -> String {
+    let time = unix_now();
+    let signature = sha1_hex(&format!("{time}-{file}-{KEY}-hotlinkthis"));
+    format!(
+        "/h/{file}/keystamp={time}-{};fileindex=1;xres=org/x.jpg",
+        &signature[..10]
+    )
+}
+
+fn command_url(command: &str) -> String {
+    let time = unix_now();
+    let key = sha1_hex(&format!(
+        "hentai@home-servercmd-{command}--{ID}-{time}-{KEY}"
+    ));
+    format!("/servercmd/{command}//{time}/{key}")
+}
+
+fn speed_test_url(size: u32) -> String {
+    let time = unix_now();
+    let key = sha1_hex(&format!("hentai@home-speedtest-{size}-{time}-{ID}-{KEY}"));
+    format!("/t/{size}/{time}/{key}")
+}
+
+#[tokio::test]
+async fn a_cached_file_is_sent_with_the_official_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    // 比一块数据大，所以要分几块送
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.text(), content);
+    for header in [
+        "Server: Genetic Lifeform and Distributed Open Server 1.6.6",
+        "Connection: close",
+        "Content-Type: image/jpeg",
+        "Cache-Control: public, max-age=31536000",
+        "Content-Length: 200000",
+    ] {
+        assert!(
+            reply.has(header),
+            "{header} is missing from {:?}",
+            reply.headers
+        );
+    }
+    assert!(reply.headers.iter().any(|line| line.starts_with("Date: ")));
+}
+
+#[tokio::test]
+async fn head_gets_the_headers_without_the_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+
+    let reply = send(&fixture, "HEAD", &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.has("Content-Type: image/jpeg"));
+    assert!(reply.has("Content-Length: 10"));
+    assert!(reply.body.is_empty());
+}
+
+#[tokio::test]
+async fn a_bad_keystamp_is_forbidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+
+    let url = file_url(&file).replace("keystamp=", "keystamp=1");
+    let reply = get(&fixture, &url).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
+    assert_eq!(reply.text(), "An error has occurred. (403)");
+    assert!(reply.has("Content-Type: text/html; charset=ISO-8859-1"));
+    assert!(
+        !reply
+            .headers
+            .iter()
+            .any(|line| line.starts_with("Cache-Control"))
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_cached_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    fs::remove_file(file.local_path(dir.path())).unwrap();
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 404 Not Found");
+    assert_eq!(reply.text(), "An error has occurred. (404)");
+}
+
+#[tokio::test]
+async fn a_corrupt_file_is_deleted_after_it_was_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let path = file.local_path(dir.path());
+    fs::write(&path, "0123456780").unwrap();
+    // 只有每周头一次访问才校验，而一周之内动过的文件在清点时就算作访问过了
+    let last_week = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    File::open(&path).unwrap().set_modified(last_week).unwrap();
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+
+    let reply = get(&fixture, &file_url(&file)).await;
+    assert_eq!(reply.text(), "0123456780");
+
+    // 删除发生在正文送完之后，所以可能比响应晚一点
+    for _ in 0..500 {
+        if !path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the corrupt file is still in the cache");
+}
+
+#[tokio::test]
+async fn a_speed_test_sends_as_much_as_was_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+
+    let reply = get(&fixture, &speed_test_url(150_000)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.has("Content-Length: 150000"));
+    assert_eq!(reply.body.len(), 150_000);
+}
+
+#[tokio::test]
+async fn robots_and_favicon_are_answered_like_the_official_client() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+
+    let robots = get(&fixture, "/robots.txt").await;
+    assert_eq!(robots.status, "HTTP/1.1 200 OK");
+    assert_eq!(robots.text(), "User-agent: *\nDisallow: /");
+    assert!(robots.has("Content-Type: text/plain; charset=ISO-8859-1"));
+
+    let favicon = get(&fixture, "/favicon.ico").await;
+    assert_eq!(favicon.status, "HTTP/1.1 301 Moved Permanently");
+    assert!(favicon.has("Location: https://e-hentai.org/favicon.ico"));
+    assert!(favicon.body.is_empty());
+}
+
+#[tokio::test]
+async fn other_methods_are_not_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+
+    let reply = send(&fixture, "POST", "/robots.txt").await;
+
+    assert_eq!(reply.status, "HTTP/1.1 405 Method Not Allowed");
+    assert!(reply.has("Allow: GET,HEAD"));
+    assert_eq!(reply.text(), "An error has occurred. (405)");
+}
+
+#[tokio::test]
+async fn server_commands_are_for_rpc_servers_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = command_url("still_alive");
+
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    assert_eq!(get(&fixture, &url).await.status, "HTTP/1.1 403 Forbidden");
+
+    let fixture = start(dir.path(), &[], rpc_here().await).await;
+    let reply = get(&fixture, &url).await;
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.text(), "I feel FANTASTIC and I'm still alive");
+}
+
+#[tokio::test]
+async fn only_rpc_servers_are_let_in_during_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = "GET /robots.txt HTTP/1.1\r\nHost: hath.network\r\n\r\n";
+
+    let fixture = bind(dir.path(), &[], rpc_elsewhere().await).await;
+    let address = fixture.server.local_addr();
+    assert!(
+        exchange(address, &fixture.certificate, request)
+            .await
+            .is_err()
+    );
+    fixture.server.allow_normal_connections();
+    assert!(
+        exchange(address, &fixture.certificate, request)
+            .await
+            .is_ok()
+    );
+
+    let fixture = bind(dir.path(), &[], rpc_here().await).await;
+    let address = fixture.server.local_addr();
+    assert!(
+        exchange(address, &fixture.certificate, request)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn refresh_settings_is_acknowledged_even_when_the_rpc_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_here().await).await;
+
+    let reply = get(&fixture, &command_url("refresh_settings")).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.has("Content-Length: 0"));
+    assert!(reply.body.is_empty());
+}
+
+#[tokio::test]
+async fn refresh_certs_installs_the_newly_issued_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (renewed, renewed_p12) = issue();
+    let fixture = start(dir.path(), &[], rpc_answering(renewed_p12).await).await;
+    let address = fixture.server.local_addr();
+    let robots = "GET /robots.txt HTTP/1.1\r\nHost: hath.network\r\n\r\n";
+    assert!(exchange(address, &renewed, robots).await.is_err());
+
+    let reply = get(&fixture, &command_url("refresh_certs")).await;
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.body.is_empty());
+
+    assert!(exchange(address, &renewed, robots).await.is_ok());
+    assert!(
+        exchange(address, &fixture.certificate, robots)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn dropping_the_server_stops_it_listening() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let address = fixture.server.local_addr();
+    let Fixture { server, .. } = fixture;
+    drop(server);
+    // 接受连接的任务要等到下一次调度才真的结束
+    tokio::task::yield_now().await;
+
+    assert!(TcpStream::connect(address).await.is_err());
+}

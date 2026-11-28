@@ -1,0 +1,160 @@
+//! 流式正文的来源：缓存里的文件，以及测速用的随机数据。
+
+use std::sync::Arc;
+
+use hath_cache::Cache;
+use hath_protocol::hvfile::HvFile;
+use hyper::body::Bytes;
+use sha1::{Digest, Sha1};
+use tokio::io::AsyncReadExt;
+use tracing::warn;
+
+use super::blocking;
+use super::body::Sink;
+use crate::throttle::MAX_CHUNK;
+
+/// 接下来这一块的字节数。
+fn next_length(remaining: u64, chunk_size: usize) -> usize {
+    usize::try_from(remaining).map_or(chunk_size, |remaining| remaining.min(chunk_size))
+}
+
+/// 把缓存里的一个文件送出去。verify 时边送边算 SHA-1：整个文件都送出去之后发现内容
+/// 不对，就把它从缓存里删掉，下次有人要时重新向上游取。
+pub(crate) async fn send_file(
+    sink: Sink,
+    handle: std::fs::File,
+    file: HvFile,
+    verify: bool,
+    cache: Arc<Cache>,
+) {
+    let mut handle = tokio::fs::File::from_std(handle);
+    let mut digest = verify.then(Sha1::new);
+    let mut remaining = u64::from(file.size());
+    while remaining > 0 {
+        let mut chunk = vec![0; next_length(remaining, sink.chunk_size())];
+        if let Err(error) = handle.read_exact(&mut chunk).await {
+            warn!("Could not read {file} from the cache: {error}");
+            return;
+        }
+        if let Some(digest) = &mut digest {
+            digest.update(&chunk);
+        }
+        remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
+        if !sink.send(chunk.into()).await {
+            return;
+        }
+    }
+    if digest.is_some_and(|digest| digest.finalize()[..] != file.hash()[..]) {
+        warn!(
+            "{file} turned out to be corrupt while it was being sent; deleting it from the cache."
+        );
+        if let Err(error) = blocking(move || cache.delete(&file)).await {
+            warn!("Could not delete the corrupt file {file}: {error}");
+        }
+    }
+}
+
+/// 送出 length 个字节的随机数据。
+pub(crate) async fn send_random(sink: Sink, length: u64) {
+    let mut noise = vec![0; MAX_CHUNK];
+    fastrand::fill(&mut noise);
+    let noise = Bytes::from(noise);
+    let mut remaining = length;
+    while remaining > 0 {
+        let chunk = noise.slice(..next_length(remaining, sink.chunk_size()));
+        remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
+        if !sink.send(chunk).await {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use hath_protocol::settings::Settings;
+    use hath_protocol::sign::sha1_hex;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::server::{Session, body};
+
+    /// 一个缓存，里面只有一个文件：它的名字说内容是 claimed，实际内容是 actual。
+    fn cache_with(claimed: &str, actual: &str) -> (TempDir, Arc<Cache>, HvFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let fileid = format!("{}-{}-jpg", sha1_hex(claimed), claimed.len());
+        let file = HvFile::parse(&fileid).unwrap();
+        let path = file.local_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, actual).unwrap();
+
+        let mut settings = Settings::default();
+        let range = format!("{:04x}", file.static_range());
+        settings.apply("static_ranges", &range).unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), &settings).unwrap());
+        (dir, cache, file)
+    }
+
+    /// 把文件送给一个只肯收 limit 块数据的对端，返回它收到的内容。
+    async fn deliver(cache: &Arc<Cache>, file: HvFile, verify: bool, limit: usize) -> Vec<u8> {
+        let (handle, _) = cache.open_file(&file).unwrap().unwrap();
+        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let sending = tokio::spawn(send_file(sink, handle, file, verify, cache.clone()));
+        let mut received = Vec::new();
+        for _ in 0..limit {
+            let Some(chunk) = receiver.recv().await else {
+                break;
+            };
+            received.extend_from_slice(&chunk);
+        }
+        drop(receiver);
+        sending.await.unwrap();
+        received
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_file_is_deleted_once_it_has_been_sent() {
+        let (dir, cache, file) = cache_with("0123456789", "0123456780");
+        assert_eq!(deliver(&cache, file, true, usize::MAX).await, b"0123456780");
+        assert!(!file.local_path(dir.path()).exists());
+        assert_eq!(cache.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_intact_file_stays() {
+        let (dir, cache, file) = cache_with("0123456789", "0123456789");
+        assert_eq!(deliver(&cache, file, true, usize::MAX).await, b"0123456789");
+        assert!(file.local_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn corruption_goes_unnoticed_without_verification() {
+        let (dir, cache, file) = cache_with("0123456789", "0123456780");
+        assert_eq!(
+            deliver(&cache, file, false, usize::MAX).await,
+            b"0123456780"
+        );
+        assert!(file.local_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_was_not_sent_in_full_is_not_judged() {
+        let (claimed, actual) = ("a".repeat(3 * MAX_CHUNK), "b".repeat(3 * MAX_CHUNK));
+        let (dir, cache, file) = cache_with(&claimed, &actual);
+        assert_eq!(deliver(&cache, file, true, 1).await.len(), MAX_CHUNK);
+        assert!(file.local_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn random_data_has_the_requested_length() {
+        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let length = 2 * MAX_CHUNK + 5;
+        tokio::spawn(send_random(sink, u64::try_from(length).unwrap()));
+        let mut lengths = Vec::new();
+        while let Some(chunk) = receiver.recv().await {
+            lengths.push(chunk.len());
+        }
+        assert_eq!(lengths, [MAX_CHUNK, MAX_CHUNK, 5]);
+    }
+}

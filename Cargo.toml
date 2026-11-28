@@ -10,17 +10,21 @@ license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 # 工作区内部 crate
+hath-cache = { path = "crates/hath-cache" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
 
 fastrand = "2.5.0"
 hex = "0.4.3"
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 p12 = "0.6.3"
 parking_lot = "0.12.5"
 reqwest = { version = "0.13.5", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha1 = "0.11.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 

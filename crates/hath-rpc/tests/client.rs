@@ -242,6 +242,25 @@ async fn unreachable_server_is_reported() {
 }
 
 #[tokio::test]
+async fn refresh_settings_applies_the_reply() {
+    let (server, requests) = serve(|_| (200, ok(&["throttle_bytes=250000"]))).await;
+    let (rpc, settings) = client(server);
+
+    assert_eq!(rpc.refresh_settings().await, Ok(()));
+    assert_eq!(settings.read().throttle_bytes, 250_000);
+    assert_eq!(param(&requests.lock()[0], "act"), "client_settings");
+}
+
+#[tokio::test]
+async fn overload_is_reported_to_the_server() {
+    let (server, requests) = serve(|_| (200, ok(&[]))).await;
+    let (rpc, _) = client(server);
+
+    assert_eq!(rpc.notify_overload().await, Ok(()));
+    assert_eq!(param(&requests.lock()[0], "act"), "overload");
+}
+
+#[tokio::test]
 async fn certificate_is_fetched_as_raw_bytes() {
     // 证书是二进制的，不是合法 UTF-8 的字节也必须原样拿到
     let p12 = vec![0x30, 0x82, 0xff, 0x00, 0xfe, b'\n', 0x80];

@@ -2,14 +2,17 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use hath_protocol::sign::Credentials;
+use parking_lot::RwLock;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
 #[derive(Debug)]
-pub enum CertError {
+pub(crate) enum CertError {
     /// 不是 PKCS#12，或者用客户端密钥解不开。
     Unreadable,
     /// 里面没有私钥。
@@ -31,7 +34,7 @@ impl fmt::Display for CertError {
 impl Error for CertError {}
 
 /// 解开服务器下发的 PKCS#12（口令是客户端密钥），得到证书链和私钥。
-pub fn parse(
+pub(crate) fn parse(
     p12: &[u8],
     credentials: &Credentials,
     provider: &CryptoProvider,
@@ -54,6 +57,26 @@ pub fn parse(
         .collect();
     CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
         .map_err(CertError::Unusable)
+}
+
+/// 握手时出示的证书；运行中可以换成新签发的，已经建立的连接不受影响。
+#[derive(Debug)]
+pub(crate) struct Identity(RwLock<Arc<CertifiedKey>>);
+
+impl Identity {
+    pub(crate) fn new(certificate: CertifiedKey) -> Self {
+        Self(RwLock::new(Arc::new(certificate)))
+    }
+
+    pub(crate) fn replace(&self, certificate: CertifiedKey) {
+        *self.0.write() = Arc::new(certificate);
+    }
+}
+
+impl ResolvesServerCert for Identity {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.read().clone())
+    }
 }
 
 #[cfg(test)]

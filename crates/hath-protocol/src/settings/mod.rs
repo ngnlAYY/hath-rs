@@ -63,6 +63,15 @@ pub struct Settings {
     pub verify_cache: bool,
     /// 估算缓存的磁盘占用时假定的文件系统块大小。
     pub filesystem_blocksize: u64,
+    /// 不限制上行速度。
+    pub disable_bwm: bool,
+    /// 不限制单个地址新建连接的频率。
+    pub disable_flood_control: bool,
+    /// 不核对来源地址，任何对端都算作 RPC 服务器。来源地址会被转发改写时（例如 Docker 的
+    /// 端口映射）需要打开。
+    pub disable_ip_origin_check: bool,
+    /// 发送缓存文件时不顺带校验它的内容。
+    pub disable_file_verification: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +93,10 @@ impl Default for Settings {
             max_connections: 0,
             verify_cache: false,
             filesystem_blocksize: 4096,
+            disable_bwm: false,
+            disable_flood_control: false,
+            disable_ip_origin_check: false,
+            disable_file_verification: false,
         }
     }
 }
@@ -134,6 +147,10 @@ impl Settings {
                 }
                 self.filesystem_blocksize = size;
             }
+            "disable_bwm" => self.disable_bwm = value == "true",
+            "disable_flood_control" => self.disable_flood_control = value == "true",
+            "disable_ip_origin_check" => self.disable_ip_origin_check = value == "true",
+            "disable_file_verification" => self.disable_file_verification = value == "true",
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
@@ -169,6 +186,11 @@ impl Settings {
         } else {
             20 + (self.throttle_bytes / 10_000).min(480)
         }
+    }
+
+    /// 来自 ip 的连接是不是 RPC 服务器发起的。
+    pub fn is_rpc_server(&self, ip: IpAddr) -> bool {
+        self.disable_ip_origin_check || self.rpc_servers.contains(&ip.to_canonical())
     }
 
     /// 文件是否落在分配给本客户端的 static range 内。
@@ -228,6 +250,19 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
         assert_eq!(settings.rpc_servers, expected);
+    }
+
+    #[test]
+    fn rpc_servers_are_recognised_by_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", "1.2.3.4").unwrap();
+        assert!(settings.is_rpc_server(ip("1.2.3.4")));
+        assert!(settings.is_rpc_server(ip("::ffff:1.2.3.4")));
+        assert!(!settings.is_rpc_server(ip("1.2.3.5")));
+
+        settings.apply("disable-ip-origin-check", "true").unwrap();
+        assert!(settings.is_rpc_server(ip("1.2.3.5")));
     }
 
     #[test]

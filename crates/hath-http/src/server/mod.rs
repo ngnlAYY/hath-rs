@@ -1,0 +1,278 @@
+//! 接受连接，在每条连接上经 TLS 答复一个 HTTP/1.1 请求。对应官方客户端的 HTTPServer 和 HTTPSession。
+
+mod body;
+mod response;
+mod source;
+
+use std::convert::Infallible;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use hath_cache::Cache;
+use hath_protocol::CLIENT_VERSION;
+use hath_protocol::settings::Settings;
+use hath_protocol::sign::Credentials;
+use hath_rpc::RpcClient;
+use hyper::header::HeaderValue;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use parking_lot::RwLock;
+use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+
+use crate::admission::{Gate, Peer, Ticket};
+use crate::cert::{self, Identity};
+use crate::throttle::{Cooldown, Throttle};
+
+/// 对端迟迟不把 TLS 握手做完、或者不把请求头发完时，等这么久就断开。
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 一条连接最多存在这么久。
+const SESSION_LIMIT: Duration = Duration::from_secs(180);
+
+/// 执行 servercmd 的连接最多存在这么久：有的命令要做很久的测试。
+const COMMAND_LIMIT: Duration = Duration::from_secs(1800);
+
+/// 每条连接上请求头的大小上限，也是攒着还没发出去的响应数据的上限。
+const CONNECTION_BUFFER: usize = 16 * 1024;
+
+/// 接受连接失败后隔这么久再试，免得一直出错时空转。
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// 连接数吃紧时，最多每隔这么久告诉服务器一次。
+const OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 边发送边校验文件，最多每隔这么久做一次。
+const VERIFICATION_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
+pub struct Server {
+    local_addr: SocketAddr,
+    gate: Arc<Gate>,
+    accepting: JoinHandle<()>,
+}
+
+impl Server {
+    /// 在 address 上开始接受连接。p12 是服务器签发的证书，RpcClient::certificate 取回的原样。
+    ///
+    /// 一开始只有 RPC 服务器连得进来，供它在登录过程中测试本客户端；
+    /// allow_normal_connections 之后才对所有人开放。
+    pub async fn bind(
+        address: SocketAddr,
+        p12: &[u8],
+        credentials: Credentials,
+        settings: Arc<RwLock<Settings>>,
+        cache: Arc<Cache>,
+        rpc: Arc<RpcClient>,
+    ) -> io::Result<Self> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let certificate = cert::parse(p12, &credentials, &provider)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let identity = Arc::new(Identity::new(certificate));
+        let tls = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_no_client_auth()
+            .with_cert_resolver(identity.clone());
+        let server_name = HeaderValue::try_from(format!(
+            "Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}"
+        ))
+        .map_err(io::Error::other)?;
+        let throttle = {
+            let settings = settings.read();
+            let rate = if settings.disable_bwm {
+                0
+            } else {
+                settings.throttle_bytes
+            };
+            Throttle::new(rate).map(Arc::new)
+        };
+
+        let listener = TcpListener::bind(address).await?;
+        let local_addr = listener.local_addr()?;
+        let gate = Gate::new();
+        let shared = Arc::new(Shared {
+            credentials,
+            settings,
+            cache,
+            rpc,
+            provider,
+            identity,
+            tls: TlsAcceptor::from(Arc::new(tls)),
+            throttle,
+            gate: gate.clone(),
+            overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
+            verification: Cooldown::new(VERIFICATION_INTERVAL),
+            server_name,
+        });
+        let accepting = tokio::spawn(accept(shared, listener));
+        Ok(Self {
+            local_addr,
+            gate,
+            accepting,
+        })
+    }
+
+    /// 实际监听的地址。
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// 启动流程走完了：从现在起接受所有人的连接。
+    pub fn allow_normal_connections(&self) {
+        self.gate.open_to_all();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+/// 所有连接共用的东西。
+struct Shared {
+    credentials: Credentials,
+    settings: Arc<RwLock<Settings>>,
+    cache: Arc<Cache>,
+    rpc: Arc<RpcClient>,
+    provider: Arc<CryptoProvider>,
+    identity: Arc<Identity>,
+    tls: TlsAcceptor,
+    /// 上行限速，不限速时是 None。与官方客户端一样，启动时定下来就不再变。
+    throttle: Option<Arc<Throttle>>,
+    gate: Arc<Gate>,
+    overload_notice: Cooldown,
+    verification: Cooldown,
+    /// Server 头的内容。
+    server_name: HeaderValue,
+}
+
+impl Shared {
+    /// 向服务器取一张新证书换上，之后的握手就出示它。
+    async fn refresh_certificate(&self) {
+        let p12 = match self.rpc.certificate().await {
+            Ok(p12) => p12,
+            Err(error) => {
+                warn!("Could not fetch a new certificate: {error}");
+                return;
+            }
+        };
+        match cert::parse(&p12, &self.credentials, &self.provider) {
+            Ok(certificate) => {
+                self.identity.replace(certificate);
+                info!("Installed the newly issued certificate.");
+            }
+            Err(error) => warn!("The newly issued certificate is unusable: {error}"),
+        }
+    }
+}
+
+/// 一条连接从握手完成到关闭的这段时间。
+#[derive(Default)]
+struct Session {
+    /// 这条连接上来的是 servercmd。
+    command: AtomicBool,
+    /// 响应的正文发不出去了。
+    stalled: Notify,
+}
+
+impl Session {
+    /// 等到这条连接存在得太久为止。
+    async fn expired(&self) {
+        tokio::time::sleep(SESSION_LIMIT).await;
+        if self.command.load(Ordering::Relaxed) {
+            tokio::time::sleep(COMMAND_LIMIT - SESSION_LIMIT).await;
+        }
+    }
+}
+
+/// 在阻塞线程池里做一次磁盘操作。
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .unwrap_or_else(|error| Err(io::Error::other(error)))
+}
+
+/// 接受连接，放行的各自交给一个任务去服务。
+async fn accept(shared: Arc<Shared>, listener: TcpListener) {
+    loop {
+        let (stream, address) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                warn!("Could not accept an incoming connection: {error}");
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+        };
+        let (peer, ticket) = {
+            let settings = shared.settings.read();
+            let peer = Peer::classify(address.ip(), &settings);
+            (peer, shared.gate.admit(peer, &settings, Instant::now()))
+        };
+        // 不放行的连接直接关掉，连握手都不做
+        let Some(ticket) = ticket else {
+            continue;
+        };
+        if ticket.crowded && shared.overload_notice.ready() {
+            let rpc = shared.rpc.clone();
+            tokio::spawn(async move {
+                if let Err(error) = rpc.notify_overload().await {
+                    warn!("Could not notify the server of the overload: {error}");
+                }
+            });
+        }
+        tokio::spawn(serve(shared.clone(), stream, peer, ticket));
+    }
+}
+
+/// 服务一条已经放行的连接，直到它答复完一个请求、或者被掐断。
+async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Ticket) {
+    let tls = match tokio::time::timeout(READ_TIMEOUT, shared.tls.accept(stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => {
+            debug!("TLS handshake with {} failed: {error}", peer.ip);
+            return;
+        }
+        Err(_) => {
+            debug!("TLS handshake with {} timed out", peer.ip);
+            return;
+        }
+    };
+    let session = Arc::new(Session::default());
+    let service = service_fn(|request| {
+        let (shared, session) = (shared.clone(), session.clone());
+        async move { Ok::<_, Infallible>(response::respond(&shared, peer, &session, request).await) }
+    });
+    let connection = http1::Builder::new()
+        .keep_alive(false)
+        .title_case_headers(true)
+        .max_buf_size(CONNECTION_BUFFER)
+        .timer(TokioTimer::new())
+        .header_read_timeout(READ_TIMEOUT)
+        .serve_connection(TokioIo::new(tls), service);
+    tokio::select! {
+        result = connection => {
+            if let Err(error) = result {
+                debug!("Connection from {} ended early: {error}", peer.ip);
+            }
+        }
+        () = session.stalled.notified() => {
+            debug!("Connection from {} stalled; closing it", peer.ip);
+        }
+        () = session.expired() => {
+            debug!("Connection from {} took too long; closing it", peer.ip);
+        }
+    }
+}

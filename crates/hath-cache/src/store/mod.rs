@@ -245,6 +245,20 @@ impl Cache {
         }
     }
 
+    /// 打开缓存里的一个文件准备发送；它不在、或者大小不对时是 None。
+    /// 同时记下这次访问，第二项就是 mark_recently_accessed 的结果。
+    pub fn open_file(&self, file: &HvFile) -> io::Result<Option<(File, bool)>> {
+        let handle = match File::open(file.local_path(&self.dir)) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if handle.metadata()?.len() != u64::from(file.size()) {
+            return Ok(None);
+        }
+        Ok(Some((handle, self.mark_recently_accessed(file))))
+    }
+
     /// 记下文件刚刚被访问，返回这是不是一次新的标记。
     ///
     /// 每个文件大约每周只有头一次访问会去碰磁盘：那时如果它的 mtime 已经落后一周以上，
@@ -587,6 +601,32 @@ mod tests {
         }
         assert!(cache.mark_recently_accessed(&fresh));
         assert!(age(&fresh.local_path(dir.path())) > DAY / 2);
+    }
+
+    #[test]
+    fn open_file_reports_the_first_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store(dir.path(), b"0123456789", 8 * DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
+
+        let (mut handle, first_access) = cache.open_file(&file).unwrap().unwrap();
+        let mut content = Vec::new();
+        handle.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"0123456789");
+        assert!(first_access);
+        assert!(!cache.open_file(&file).unwrap().unwrap().1);
+    }
+
+    #[test]
+    fn open_file_misses_truncated_and_absent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store(dir.path(), b"0123456789", DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
+
+        fs::write(file.local_path(dir.path()), b"01234").unwrap();
+        assert!(cache.open_file(&file).unwrap().is_none());
+        fs::remove_file(file.local_path(dir.path())).unwrap();
+        assert!(cache.open_file(&file).unwrap().is_none());
     }
 
     #[test]
