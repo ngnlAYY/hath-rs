@@ -1,5 +1,7 @@
 //! 流式正文的来源：缓存里的文件、正在从上游下载的文件，以及测速用的随机数据。
 
+use std::io::SeekFrom;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +9,7 @@ use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
 use hyper::body::Bytes;
 use sha1::{Digest, Sha1};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::warn;
 
 use super::blocking;
@@ -23,18 +25,23 @@ fn next_length(remaining: u64, chunk_size: usize) -> usize {
     usize::try_from(remaining).map_or(chunk_size, |remaining| remaining.min(chunk_size))
 }
 
-/// 把缓存里的一个文件送出去。verify 时边送边算 SHA-1：整个文件都送出去之后发现内容
-/// 不对，就把它从缓存里删掉，下次有人要时重新向上游取。
+/// 把缓存里的一个文件的 span 这一段送出去。verify 时边送边算 SHA-1：都送出去之后发现内容
+/// 不对，就把文件从缓存里删掉，下次有人要时重新向上游取。所以只有 span 是整个文件时才能 verify。
 pub(crate) async fn send_file(
     sink: Sink,
     handle: std::fs::File,
     file: HvFile,
+    span: Range<u64>,
     verify: bool,
     cache: Arc<Cache>,
 ) {
     let mut handle = tokio::fs::File::from_std(handle);
+    if let Err(error) = handle.seek(SeekFrom::Start(span.start)).await {
+        warn!("Could not seek in {file} in the cache: {error}");
+        return;
+    }
     let mut digest = verify.then(Sha1::new);
-    let mut remaining = u64::from(file.size());
+    let mut remaining = span.end - span.start;
     while remaining > 0 {
         let mut chunk = vec![0; next_length(remaining, sink.chunk_size())];
         if let Err(error) = handle.read_exact(&mut chunk).await {
@@ -131,7 +138,8 @@ mod tests {
     async fn deliver(cache: &Arc<Cache>, file: HvFile, verify: bool, limit: usize) -> Vec<u8> {
         let (handle, _) = cache.open_file(&file).unwrap().unwrap();
         let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
-        let sending = tokio::spawn(send_file(sink, handle, file, verify, cache.clone()));
+        let span = 0..u64::from(file.size());
+        let sending = tokio::spawn(send_file(sink, handle, file, span, verify, cache.clone()));
         let mut received = Vec::new();
         for _ in 0..limit {
             let Some(chunk) = receiver.recv().await else {

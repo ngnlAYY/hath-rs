@@ -196,6 +196,12 @@ async fn send(fixture: &Fixture, method: &str, target: &str) -> Reply {
     exchange(fixture.server.local_addr(), &fixture.certificate, &request).await.unwrap()
 }
 
+/// 带着一个额外的请求头去 GET。
+async fn get_with(fixture: &Fixture, target: &str, header: &str) -> Reply {
+    let request = format!("GET {target} HTTP/1.1\r\nHost: hath.network\r\n{header}\r\n\r\n");
+    exchange(fixture.server.local_addr(), &fixture.certificate, &request).await.unwrap()
+}
+
 async fn get(fixture: &Fixture, target: &str) -> Reply {
     send(fixture, "GET", target).await
 }
@@ -235,7 +241,7 @@ async fn a_cached_file_is_sent_with_the_official_headers() {
         "Server: Genetic Lifeform and Distributed Open Server 1.6.6",
         "Connection: close",
         "Content-Type: image/jpeg",
-        "Cache-Control: public, max-age=31536000",
+        "Cache-Control: public, max-age=31536000, immutable",
         "Content-Length: 200000",
     ] {
         assert!(reply.has(header), "{header} is missing from {:?}", reply.headers);
@@ -255,6 +261,77 @@ async fn head_gets_the_headers_without_the_content() {
     assert!(reply.has("Content-Type: image/jpeg"));
     assert!(reply.has("Content-Length: 10"));
     assert!(reply.body.is_empty());
+}
+
+#[tokio::test]
+async fn a_part_of_a_cached_file_can_be_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    // 比一块数据大，所以那一段要从文件的中间读起
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    let url = file_url(&file);
+
+    let whole = get(&fixture, &url).await;
+    assert!(whole.has("Accept-Ranges: bytes"));
+    let etag = whole.headers.iter().find_map(|line| line.strip_prefix("Etag: ")).unwrap();
+    assert_eq!(etag, format!("\"{}\"", &sha1_hex(&content)[..8]));
+
+    let middle = get_with(&fixture, &url, "Range: bytes=150005-150014").await;
+    assert_eq!(middle.status, "HTTP/1.1 206 Partial Content");
+    assert_eq!(middle.text(), "5678901234");
+    for header in [
+        "Content-Range: bytes 150005-150014/200000",
+        "Content-Length: 10",
+        "Content-Type: image/jpeg",
+        "Accept-Ranges: bytes",
+    ] {
+        assert!(middle.has(header), "{header} is missing from {:?}", middle.headers);
+    }
+
+    // 下载断了接着下：只要手里那一份的 ETag 还对得上
+    let resumed = format!("Range: bytes=199997-\r\nIf-Range: {etag}");
+    let rest = get_with(&fixture, &url, &resumed).await;
+    assert_eq!(rest.status, "HTTP/1.1 206 Partial Content");
+    assert_eq!(rest.text(), "789");
+    assert!(rest.has("Content-Range: bytes 199997-199999/200000"));
+}
+
+#[tokio::test]
+async fn a_range_that_does_not_apply_gets_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    let url = file_url(&file);
+
+    for header in ["Range: bytes=10-", "Range: bytes=2-5\r\nIf-Range: \"ffffffff\""] {
+        let reply = get_with(&fixture, &url, header).await;
+        assert_eq!(reply.status, "HTTP/1.1 200 OK", "{header}");
+        assert_eq!(reply.text(), "0123456789", "{header}");
+        assert!(!reply.headers.iter().any(|line| line.starts_with("Content-Range")), "{header}");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_is_still_good_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "0123456789";
+    let file = store(dir.path(), content);
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    let etag = format!("\"{}\"", &sha1_hex(content)[..8]);
+
+    let reply = get_with(&fixture, &file_url(&file), &format!("If-None-Match: {etag}")).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 304 Not Modified");
+    assert!(reply.body.is_empty());
+    // 头的名字按官方客户端的写法逐词大写，所以是 Etag
+    assert!(reply.has(&format!("Etag: {etag}")));
+    assert!(reply.has("Cache-Control: public, max-age=31536000, immutable"));
+    assert!(!reply.headers.iter().any(|line| line.starts_with("Content-Length")));
+
+    let other = get_with(&fixture, &file_url(&file), "If-None-Match: \"ffffffff\"").await;
+    assert_eq!(other.status, "HTTP/1.1 200 OK");
+    assert_eq!(other.text(), content);
 }
 
 #[tokio::test]
@@ -313,7 +390,7 @@ async fn a_file_that_is_not_cached_is_fetched_from_upstream_and_kept() {
     assert_eq!(reply.status, "HTTP/1.1 200 OK");
     assert_eq!(reply.text(), content);
     assert!(reply.has("Content-Type: image/jpeg"));
-    assert!(reply.has("Cache-Control: public, max-age=31536000"));
+    assert!(reply.has("Cache-Control: public, max-age=31536000, immutable"));
     downloads_settled(&fixture).await;
     assert_eq!(fs::read_to_string(&path).unwrap(), content);
 }

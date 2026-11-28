@@ -1,6 +1,7 @@
 //! 接受连接，在每条连接上经 TLS 答复一个 HTTP/1.1 请求。对应官方客户端的 HTTPServer 和 HTTPSession。
 
 mod body;
+mod conditional;
 mod proxy_test;
 mod relay;
 mod response;

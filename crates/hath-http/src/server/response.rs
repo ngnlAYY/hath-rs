@@ -1,6 +1,7 @@
 //! 一个请求该得到什么响应。对应官方客户端的 HTTPResponse，以及 HTTPSession 里写响应头的部分。
 
 use std::fs::File;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -8,33 +9,38 @@ use hath_protocol::hvfile::HvFile;
 use hath_protocol::request::{Command, Route, route};
 use hyper::body::Incoming;
 use hyper::header::{
-    ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, SERVER,
+    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    HeaderMap, HeaderName, HeaderValue, LOCATION, SERVER,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
 
 use super::body::{self, Body};
 use super::relay::{self, Relayed};
-use super::{Session, Shared, blocking, proxy_test, source};
+use super::{Session, Shared, blocking, conditional, proxy_test, source};
 use crate::admission::Peer;
 
 const HTML: &str = "text/html; charset=ISO-8859-1";
 const PLAIN: &str = "text/plain; charset=ISO-8859-1";
 
-/// 一个响应：状态、类型、这类响应特有的一个头，以及正文从哪里来。
+/// 文件由内容的 SHA-1 命名，同一个地址下的内容永远不变。官方客户端没有写 immutable。
+const FILE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
+
+/// 一个响应：状态、类型、这类响应特有的头，以及正文从哪里来。
 struct Reply {
     status: StatusCode,
     content_type: &'static str,
-    extra: Option<(HeaderName, &'static str)>,
+    extra: Vec<(HeaderName, String)>,
     content: Content,
 }
 
 enum Content {
     Text(String),
-    /// 缓存里的一个文件；verify 表示边发送边核对它的 SHA-1。
+    /// 缓存里的一个文件的 span 这一段；verify 表示边发送边核对它的 SHA-1。
     File {
         handle: File,
         file: HvFile,
+        span: Range<u64>,
         verify: bool,
     },
     /// 正在从上游下载的一个文件。
@@ -48,7 +54,7 @@ enum Content {
 
 impl Reply {
     fn ok(content_type: &'static str, content: Content) -> Self {
-        Self { status: StatusCode::OK, content_type, extra: None, content }
+        Self { status: StatusCode::OK, content_type, extra: Vec::new(), content }
     }
 
     fn text(content_type: &'static str, text: &str) -> Self {
@@ -56,10 +62,38 @@ impl Reply {
     }
 
     /// 一个文件，不管它是来自缓存还是上游。
-    fn file(file: HvFile, content: Content) -> Self {
+    fn file(file: HvFile, etag: String, content: Content) -> Self {
         Self {
-            extra: Some((CACHE_CONTROL, "public, max-age=31536000")),
+            extra: vec![(CACHE_CONTROL, FILE_CACHE_CONTROL.to_owned()), (ETAG, etag)],
             ..Self::ok(file.kind().mime(), content)
+        }
+    }
+
+    /// 缓存里的一个文件；span 是请求方只要其中一段时的那一段。
+    fn cached(
+        file: HvFile,
+        etag: String,
+        handle: File,
+        span: Option<Range<u64>>,
+        verify: bool,
+    ) -> Self {
+        let size = u64::from(file.size());
+        let sent = span.clone().unwrap_or(0..size);
+        let mut reply = Self::file(file, etag, Content::File { handle, file, span: sent, verify });
+        reply.extra.push((ACCEPT_RANGES, "bytes".to_owned()));
+        if let Some(span) = span {
+            reply.status = StatusCode::PARTIAL_CONTENT;
+            let range = format!("bytes {}-{}/{size}", span.start, span.end - 1);
+            reply.extra.push((CONTENT_RANGE, range));
+        }
+        reply
+    }
+
+    /// 请求方手里的那一份还能用，不必再发。
+    fn not_modified(file: HvFile, etag: String) -> Self {
+        Self {
+            status: StatusCode::NOT_MODIFIED,
+            ..Self::file(file, etag, Content::Text(String::new()))
         }
     }
 
@@ -79,7 +113,8 @@ impl Content {
     fn length(&self) -> u64 {
         match self {
             Self::Text(text) => u64::try_from(text.len()).unwrap_or(u64::MAX),
-            Self::File { file, .. } | Self::Relay { file, .. } => u64::from(file.size()),
+            Self::File { span, .. } => span.end - span.start,
+            Self::Relay { file, .. } => u64::from(file.size()),
             Self::Random(length) => *length,
         }
     }
@@ -93,10 +128,10 @@ impl Content {
         };
         match self {
             Self::Text(text) => Body::full(text),
-            Self::File { handle, file, verify } => {
+            Self::File { handle, file, span, verify } => {
                 let (sink, chunks) = stream();
                 let cache = shared.cache.clone();
-                tokio::spawn(source::send_file(sink, handle, file, verify, cache));
+                tokio::spawn(source::send_file(sink, handle, file, span, verify, cache));
                 Body::Stream(chunks)
             }
             Self::Relay { relayed, file } => {
@@ -124,14 +159,19 @@ pub(crate) async fn respond(
     let method = request.method();
     let target = request.uri().path_and_query().map_or("", |target| target.as_str());
     let reply = if method == Method::GET || method == Method::HEAD {
-        answer(shared, peer, session, target).await
+        answer(shared, peer, session, method, request.headers(), target).await
     } else {
-        Reply { extra: Some((ALLOW, "GET,HEAD")), ..Reply::error(StatusCode::METHOD_NOT_ALLOWED) }
+        Reply {
+            extra: vec![(ALLOW, "GET,HEAD".to_owned())],
+            ..Reply::error(StatusCode::METHOD_NOT_ALLOWED)
+        }
     };
     let length = reply.content.length();
     info!("{} Code={} Bytes={length} {method} {target}", peer.ip, reply.status.as_u16());
 
-    let body = if method == Method::HEAD {
+    // 304 没有正文，也不报长度
+    let unmodified = reply.status == StatusCode::NOT_MODIFIED;
+    let body = if method == Method::HEAD || unmodified {
         Body::empty()
     } else {
         reply.content.into_body(shared, peer, session)
@@ -141,15 +181,27 @@ pub(crate) async fn respond(
     let headers = response.headers_mut();
     headers.insert(SERVER, shared.server_name.clone());
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(reply.content_type));
-    if let Some((name, value)) = reply.extra {
-        headers.insert(name, HeaderValue::from_static(value));
+    for (name, value) in reply.extra {
+        // 这些值都是本程序自己拼出来的 ASCII，没有不合规的
+        if let Ok(value) = HeaderValue::try_from(value) {
+            headers.insert(name, value);
+        }
     }
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    if !unmodified {
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+    }
     response
 }
 
 /// GET 和 HEAD 请求的响应。
-async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &str) -> Reply {
+async fn answer(
+    shared: &Arc<Shared>,
+    peer: Peer,
+    session: &Session,
+    method: &Method,
+    headers: &HeaderMap,
+    target: &str,
+) -> Reply {
     let server_time = shared.settings.read().server_time();
     match route(target, peer.rpc_server, &shared.credentials, server_time) {
         Route::Reject(code) => {
@@ -157,11 +209,14 @@ async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &st
         }
         Route::Favicon => Reply {
             status: StatusCode::MOVED_PERMANENTLY,
-            extra: Some((LOCATION, "https://e-hentai.org/favicon.ico")),
+            extra: vec![(LOCATION, "https://e-hentai.org/favicon.ico".to_owned())],
             ..Reply::text(HTML, "")
         },
         Route::Robots => Reply::text(PLAIN, "User-agent: *\nDisallow: /"),
-        Route::File { file, fileindex, xres } => file_reply(shared, file, &fileindex, &xres).await,
+        Route::File { file, fileindex, xres } => {
+            let condition = (method, headers);
+            file_reply(shared, condition, file, &fileindex, &xres).await
+        }
         Route::SpeedTest(size) => Reply::random(size),
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
@@ -170,20 +225,35 @@ async fn answer(shared: &Arc<Shared>, peer: Peer, session: &Session, target: &st
     }
 }
 
-/// 发送一个文件：缓存里有就发缓存里的，没有就向上游取。fileindex 和 xres 是向上游取时
-/// 要交给服务器的参数。
-async fn file_reply(shared: &Arc<Shared>, file: HvFile, fileindex: &str, xres: &str) -> Reply {
+/// 发送一个文件：缓存里有就发缓存里的，没有就向上游取。condition 是请求的方法和头，里面
+/// 可能有条件和范围；fileindex 和 xres 是向上游取时要交给服务器的参数。
+async fn file_reply(
+    shared: &Arc<Shared>,
+    (method, headers): (&Method, &HeaderMap),
+    file: HvFile,
+    fileindex: &str,
+    xres: &str,
+) -> Reply {
+    let etag = conditional::etag(&file);
+    if conditional::not_modified(headers, &etag) {
+        return Reply::not_modified(file, etag);
+    }
     let cache = shared.cache.clone();
     match blocking(move || cache.open_file(&file)).await {
         Ok(Some((handle, first_access))) => {
-            // 与官方客户端一样，只在文件每周头一次被访问时校验，而且校验不能太密
+            let size = u64::from(file.size());
+            let span = conditional::requested_span(method, headers, &etag, size);
+            // 与官方客户端一样，只在文件每周头一次被访问时校验，而且校验不能太密。
+            // 只发一段的时候算不出整个文件的摘要，这一回就不校验了
             let verify = first_access
+                && span.as_ref().is_none_or(|span| *span == (0..size))
                 && !shared.settings.read().disable_file_verification
                 && shared.verification.ready();
-            Reply::file(file, Content::File { handle, file, verify })
+            Reply::cached(file, etag, handle, span, verify)
         }
+        // 上游的文件是边下边转的，只能从头发起：这时不理会 Range
         Ok(None) => match relay::start(shared, file, fileindex, xres).await {
-            Ok(relayed) => Reply::file(file, Content::Relay { relayed, file }),
+            Ok(relayed) => Reply::file(file, etag, Content::Relay { relayed, file }),
             Err(status) => Reply::error(status),
         },
         Err(error) => {
