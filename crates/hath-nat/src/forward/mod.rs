@@ -1,0 +1,197 @@
+//! 请路由器把它 WAN 口上的一个 TCP 端口转给本机，并且一直续着。先用 NAT-PMP 问默认网关，
+//! 不成再用 UPnP 在局域网里找路由器。
+
+use std::convert::Infallible;
+use std::fmt;
+use std::mem;
+use std::net::SocketAddrV4;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tracing::{info, warn};
+
+use crate::gateway;
+use crate::natpmp;
+use crate::upnp::{self, Service};
+
+#[derive(Debug, Clone)]
+pub struct ForwardConfig {
+    /// 要转进来的 TCP 端口：路由器 WAN 口上的，和本机上的，是同一个号。
+    pub port: u16,
+    /// NAT-PMP 的请求发往哪里；None 表示默认网关。
+    pub natpmp_gateway: Option<SocketAddrV4>,
+    /// 找 UPnP 路由器的搜索发往哪里。
+    pub upnp_search: SocketAddrV4,
+    /// 搜索发出之后，答复等多久。
+    pub upnp_search_wait: Duration,
+    /// 隔多久续一次。
+    pub renew_interval: Duration,
+}
+
+impl Default for ForwardConfig {
+    fn default() -> Self {
+        Self {
+            port: 0,
+            natpmp_gateway: None,
+            upnp_search: upnp::SEARCH_GROUP,
+            upnp_search_wait: Duration::from_secs(3),
+            renew_interval: Duration::from_secs(60),
+        }
+    }
+}
+
+impl ForwardConfig {
+    /// 每次要的租期，以秒计：续租间隔的三倍，错过一两次也不至于断；客户端要是被杀掉了，
+    /// 转发也留不了多久。
+    fn lifetime(&self) -> u32 {
+        // 至少一秒：租期为 0 是撤销的意思
+        u32::try_from((self.renew_interval * 3).as_secs()).unwrap_or(u32::MAX).max(1)
+    }
+}
+
+/// 两种办法都没有做成，和各自的原因。
+#[derive(Debug)]
+pub struct ForwardError {
+    natpmp: String,
+    upnp: String,
+}
+
+impl fmt::Display for ForwardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NAT-PMP: {}; UPnP: {}", self.natpmp, self.upnp)
+    }
+}
+
+impl std::error::Error for ForwardError {}
+
+/// 一条做成了的转发。丢掉它，后台任务就去请路由器撤销。
+pub struct Forward {
+    stop: oneshot::Sender<Infallible>,
+    keeper: JoinHandle<()>,
+}
+
+impl Forward {
+    /// 请路由器建立转发。须在 runtime 里调用。
+    pub async fn open(config: ForwardConfig) -> Result<Self, ForwardError> {
+        let route = Route::open(&config).await?;
+        info!("The router at {route} forwards TCP port {} to this machine", config.port);
+        let (stop, stopped) = oneshot::channel();
+        let keeper = tokio::spawn(Keeper { config, route, failing: false }.run(stopped));
+        Ok(Self { stop, keeper })
+    }
+
+    /// 撤销转发，等路由器答复了才返回。
+    pub async fn close(self) {
+        drop(self.stop);
+        // 后台任务不会 panic，也没有人取消它
+        let _ = self.keeper.await;
+    }
+}
+
+/// 转发是经谁、用哪种协议办成的。
+enum Route {
+    NatPmp(SocketAddrV4),
+    Upnp(Service),
+}
+
+impl Route {
+    /// 建立转发：两种协议挨个试。
+    async fn open(config: &ForwardConfig) -> Result<Self, ForwardError> {
+        let (port, lifetime) = (config.port, config.lifetime());
+        let gateway = config
+            .natpmp_gateway
+            .or_else(|| gateway::default_gateway().map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
+        let natpmp = match gateway {
+            Some(gateway) => match natpmp::map(gateway, port, lifetime).await {
+                Ok(()) => return Ok(Self::NatPmp(gateway)),
+                Err(reason) => reason,
+            },
+            None => "this machine has no default gateway".to_owned(),
+        };
+        match upnp::open(config.upnp_search, config.upnp_search_wait, port, lifetime).await {
+            Ok(service) => Ok(Self::Upnp(service)),
+            Err(upnp) => Err(ForwardError { natpmp, upnp }),
+        }
+    }
+
+    /// 给转发续期。
+    async fn renew(&mut self, config: &ForwardConfig) -> Result<(), String> {
+        match self {
+            Self::NatPmp(gateway) => natpmp::map(*gateway, config.port, config.lifetime()).await,
+            Self::Upnp(service) => service.map(config.port, config.lifetime()).await,
+        }
+    }
+
+    /// 撤销转发。
+    async fn close(&self, port: u16) -> Result<(), String> {
+        match self {
+            Self::NatPmp(gateway) => natpmp::unmap(*gateway, port).await,
+            Self::Upnp(service) => service.unmap(port).await,
+        }
+    }
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NatPmp(gateway) => write!(f, "{} (NAT-PMP)", gateway.ip()),
+            Self::Upnp(service) => write!(f, "{} (UPnP)", service.router()),
+        }
+    }
+}
+
+/// 给转发续租的后台任务。
+struct Keeper {
+    config: ForwardConfig,
+    route: Route,
+    /// 上一次续租没有成，已经告过警了。
+    failing: bool,
+}
+
+impl Keeper {
+    /// 隔一阵续一次，直到 Forward 被丢掉；然后撤销转发。
+    async fn run(mut self, mut stopped: oneshot::Receiver<Infallible>) {
+        let interval = self.config.renew_interval;
+        let mut due = interval_at(Instant::now() + interval, interval);
+        due.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            // 续到一半不打断：免得新路由上的转发建好了，这里却还记着旧的
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = due.tick() => self.renew().await,
+            }
+        }
+        let port = self.config.port;
+        if let Err(error) = self.route.close(port).await {
+            warn!("Could not withdraw the forwarding of port {port} from the router: {error}");
+        }
+    }
+
+    async fn renew(&mut self) {
+        let port = self.config.port;
+        let Err(error) = self.route.renew(&self.config).await else {
+            if mem::take(&mut self.failing) {
+                info!("The router forwards port {port} again");
+            }
+            return;
+        };
+        // 路由器重启过、换了一台、或者关掉了原先那种协议：从头再找一遍
+        match Route::open(&self.config).await {
+            Ok(route) => {
+                info!("The router at {route} now forwards TCP port {port} to this machine");
+                self.route = route;
+                self.failing = false;
+            }
+            Err(again) => {
+                if !self.failing {
+                    warn!(
+                        "Could not renew the forwarding of port {port} ({error}), nor set it up again ({again}); will keep trying"
+                    );
+                }
+                self.failing = true;
+            }
+        }
+    }
+}
