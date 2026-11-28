@@ -20,7 +20,7 @@ use hath_protocol::sign::{Credentials, sha1_hex};
 use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, HandshakeKind, RootCertStore};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -156,12 +156,8 @@ impl Reply {
     }
 }
 
-/// 只信任 trusted 这一张证书，向 server 发一个请求，把响应读到连接关闭为止。
-async fn exchange(
-    server: SocketAddr,
-    trusted: &CertificateDer<'static>,
-    request: &str,
-) -> io::Result<Reply> {
+/// 一个只信任 trusted 这一张证书的访客。它记得住自己的会话，下次来可以接着用。
+fn visitor(trusted: &CertificateDer<'static>) -> TlsConnector {
     let mut roots = RootCertStore::empty();
     roots.add(trusted.clone()).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -170,10 +166,18 @@ async fn exchange(
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let name = ServerName::try_from("hath.network").unwrap();
+    TlsConnector::from(Arc::new(config))
+}
 
+/// 只信任 trusted 这一张证书，向 server 发一个请求，把响应读到连接关闭为止。
+async fn exchange(
+    server: SocketAddr,
+    trusted: &CertificateDer<'static>,
+    request: &str,
+) -> io::Result<Reply> {
+    let name = ServerName::try_from("hath.network").unwrap();
     let stream = TcpStream::connect(server).await?;
-    let mut tls = TlsConnector::from(Arc::new(config)).connect(name, stream).await?;
+    let mut tls = visitor(trusted).connect(name, stream).await?;
     tls.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     tls.read_to_end(&mut response).await?;
@@ -588,6 +592,32 @@ async fn a_proxy_test_reports_how_many_downloads_succeeded() {
     // 对方连不上
     let reply = get(&fixture, &test(closed_port().await, 1000)).await;
     assert_eq!(reply.text(), "OK:0-0");
+}
+
+/// visitor 来访一次：握手、问一个地址、读完答复。返回这次握手是从头来的还是接着上次的。
+async fn visit(fixture: &Fixture, visitor: &TlsConnector) -> HandshakeKind {
+    let name = ServerName::try_from("hath.network").unwrap();
+    let stream = TcpStream::connect(fixture.server.local_addr()).await.unwrap();
+    let mut tls = visitor.connect(name, stream).await.unwrap();
+    tls.write_all(b"GET /robots.txt HTTP/1.1\r\nHost: hath.network\r\n\r\n").await.unwrap();
+    // 票据跟在握手后面发来，读过答复才收得到
+    let mut reply = Vec::new();
+    tls.read_to_end(&mut reply).await.unwrap();
+    tls.get_ref().1.handshake_kind().unwrap()
+}
+
+#[tokio::test]
+async fn a_returning_visitor_resumes_however_many_came_in_between() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let returning = visitor(&fixture.certificate);
+    assert_eq!(visit(&fixture, &returning).await, HandshakeKind::Full);
+
+    // 会话要是存在服务这边，只记得住最近的 256 个，中间来过这么多人就该忘了
+    for _ in 0..300 {
+        visit(&fixture, &visitor(&fixture.certificate)).await;
+    }
+    assert_eq!(visit(&fixture, &returning).await, HandshakeKind::Resumed);
 }
 
 #[tokio::test]

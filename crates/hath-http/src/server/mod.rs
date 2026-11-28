@@ -28,6 +28,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::RwLock;
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
+use rustls::server::NoServerSessionStorage;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -92,11 +93,16 @@ impl Server {
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let identity = Arc::new(Identity::new(certificate));
-        let tls = ServerConfig::builder_with_provider(provider.clone())
+        let mut tls = ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_no_client_auth()
             .with_cert_resolver(identity.clone());
+        // 会话靠票据恢复，状态由客户端带着，服务这边一个也不存：存的话只记得住最近的几百个，
+        // 来的人一多，回头客就都得从头握手
+        tls.ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
+        tls.session_storage = Arc::new(NoServerSessionStorage {});
+        tls.send_tls13_tickets = 1;
         let server_name = HeaderValue::try_from(format!(
             "Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}"
         ))
