@@ -1,0 +1,205 @@
+//! 日志：打到控制台，同时写进日志目录下的 log_out 和 log_err。对应官方客户端的 Out。
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use parking_lot::Mutex;
+use tracing::level_filters::LevelFilter;
+use tracing::warn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{Layer, Registry, fmt, reload};
+
+/// log_out 里写满这么多条就换一个新的，与官方客户端一致。
+const OUT_LIMIT: u32 = 100_000;
+
+/// log_err 里写满这么多条就换一个新的，与官方客户端一致。
+const ERR_LIMIT: u32 = 10_000;
+
+/// 一个日志文件。写满 limit 条就换一个新的，原来的改名为 .old 留着。每一条都直接落进
+/// 文件，不攒着：进程怎么结束都丢不了。
+struct LogFile {
+    limit: u32,
+    /// 为 false 时什么也不写。
+    enabled: AtomicBool,
+    /// 还没有 open 时是 None。
+    open: Mutex<Option<Open>>,
+}
+
+struct Open {
+    path: PathBuf,
+    file: File,
+    /// 这个文件里已经写了多少条。
+    written: u32,
+}
+
+impl LogFile {
+    fn new(limit: u32) -> Self {
+        Self { limit, enabled: AtomicBool::new(true), open: Mutex::new(None) }
+    }
+
+    /// 开始往 path 里写。
+    fn open(&self, path: PathBuf) -> io::Result<()> {
+        let file = start(&path)?;
+        *self.open.lock() = Some(Open { path, file, written: 0 });
+        Ok(())
+    }
+}
+
+/// 把 path 上原有的日志改名为 .old，再开一个新的。
+fn start(path: &Path) -> io::Result<File> {
+    let mut old = OsString::from(path);
+    old.push(".old");
+    match fs::rename(path, old) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    File::create(path)
+}
+
+/// 日志的每一条是一次写进来的。
+impl Write for &LogFile {
+    fn write(&mut self, entry: &[u8]) -> io::Result<usize> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return Ok(entry.len());
+        }
+        let mut open = self.open.lock();
+        let Some(open) = open.as_mut() else {
+            return Ok(entry.len());
+        };
+        if open.written >= self.limit {
+            open.file = start(&open.path)?;
+            open.written = 0;
+        }
+        open.file.write_all(entry)?;
+        open.written += 1;
+        Ok(entry.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 装好的日志输出，和它的几个开关。
+pub struct Logs {
+    out: Arc<LogFile>,
+    err: Arc<LogFile>,
+    console: reload::Handle<LevelFilter, Registry>,
+}
+
+/// 装上全局的日志输出。这时只打到控制台，open 之后才往文件里写。
+pub fn init() -> Logs {
+    let out = Arc::new(LogFile::new(OUT_LIMIT));
+    let err = Arc::new(LogFile::new(ERR_LIMIT));
+    let (shown, console) = reload::Layer::new(LevelFilter::INFO);
+    let ansi = io::stdout().is_terminal();
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_ansi(ansi).with_filter(shown))
+        // 与官方客户端一样：调试信息只进文件，警告和错误另外再记一份
+        .with(
+            fmt::layer().with_ansi(false).with_writer(out.clone()).with_filter(LevelFilter::DEBUG),
+        )
+        .with(fmt::layer().with_ansi(false).with_writer(err.clone()).with_filter(LevelFilter::WARN))
+        .init();
+    Logs { out, err, console }
+}
+
+impl Logs {
+    /// 开始往 dir 下的 log_out 和 log_err 里写；上一次运行留下的改名为 .old。
+    pub fn open(&self, dir: &Path) -> io::Result<()> {
+        self.err.open(dir.join("log_err"))?;
+        self.out.open(dir.join("log_out"))
+    }
+
+    /// 让控制台安静些：quiet 每加一，就再略去一级。0 是照常，3 和以上什么也不打。
+    pub fn quiet(&self, quiet: u8) {
+        let shown = match quiet {
+            0 => LevelFilter::INFO,
+            1 => LevelFilter::WARN,
+            2 => LevelFilter::ERROR,
+            _ => LevelFilter::OFF,
+        };
+        if let Err(error) = self.console.reload(shown) {
+            warn!("Could not change what the console shows: {error}");
+        }
+    }
+
+    /// log_out 写还是不写。log_err 不归它管：出了岔子总要留下记录。
+    pub fn write_out(&self, enabled: bool) {
+        self.out.enabled.store(enabled, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(mut log: &LogFile, entries: &[&str]) {
+        for entry in entries {
+            log.write_all(entry.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_until_the_file_is_opened() {
+        let log = LogFile::new(10);
+
+        write(&log, &["early\n"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        log.open(dir.path().join("log_out")).unwrap();
+        write(&log, &["late\n"]);
+        assert_eq!(fs::read_to_string(dir.path().join("log_out")).unwrap(), "late\n");
+    }
+
+    #[test]
+    fn the_log_of_the_last_run_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log_out");
+        fs::write(&path, "last run\n").unwrap();
+        fs::write(dir.path().join("log_out.old"), "the run before\n").unwrap();
+        let log = LogFile::new(10);
+
+        log.open(path.clone()).unwrap();
+        write(&log, &["this run\n"]);
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "this run\n");
+        assert_eq!(fs::read_to_string(dir.path().join("log_out.old")).unwrap(), "last run\n");
+    }
+
+    #[test]
+    fn a_full_file_is_set_aside_and_a_new_one_begun() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log_err");
+        let log = LogFile::new(2);
+        log.open(path.clone()).unwrap();
+
+        write(&log, &["1\n", "2\n", "3\n"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "3\n");
+        assert_eq!(fs::read_to_string(dir.path().join("log_err.old")).unwrap(), "1\n2\n");
+
+        write(&log, &["4\n", "5\n"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "5\n");
+        assert_eq!(fs::read_to_string(dir.path().join("log_err.old")).unwrap(), "3\n4\n");
+    }
+
+    #[test]
+    fn a_file_that_is_switched_off_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log_out");
+        let log = LogFile::new(10);
+        log.open(path.clone()).unwrap();
+
+        log.enabled.store(false, Ordering::Relaxed);
+        write(&log, &["unseen\n"]);
+        log.enabled.store(true, Ordering::Relaxed);
+        write(&log, &["seen\n"]);
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "seen\n");
+    }
+}

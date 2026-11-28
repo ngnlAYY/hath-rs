@@ -15,6 +15,13 @@ Directories:
   --cache-dir=DIR            Holds the cached files (default: cache)
   --temp-dir=DIR             Holds files while they are being fetched (default: tmp)
   --download-dir=DIR         Holds downloaded galleries (default: download)
+  --log-dir=DIR              Holds log_out and log_err (default: log)
+
+Logging:
+  --disable-logging          Keep only warnings and errors in the log files,
+                             that is, write log_err but not log_out
+  --quiet[=N], -q            Show less on the console: warnings and errors only;
+                             with N=2 or -qq errors only, with N=3 or -qqq nothing
 
 Network:
   --port=PORT                Listen on this port instead of the one set on the
@@ -92,6 +99,10 @@ pub struct Options {
     pub temp_dir: PathBuf,
     /// 下载的画廊放在这里。
     pub download_dir: PathBuf,
+    /// 日志文件放在这里。
+    pub log_dir: PathBuf,
+    /// 控制台上略去几级日志。
+    pub quiet: u8,
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
@@ -117,6 +128,8 @@ impl Default for Options {
             cache_dir: PathBuf::from("cache"),
             temp_dir: PathBuf::from("tmp"),
             download_dir: PathBuf::from("download"),
+            log_dir: PathBuf::from("log"),
+            quiet: 0,
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
@@ -139,6 +152,10 @@ impl Options {
             "cache_dir" => self.cache_dir = PathBuf::from(value),
             "temp_dir" => self.temp_dir = PathBuf::from(value),
             "download_dir" => self.download_dir = PathBuf::from(value),
+            "log_dir" => self.log_dir = PathBuf::from(value),
+            // 不带值的 --quiet 是略去一级
+            "quiet" if value == "true" => self.quiet = 1,
+            "quiet" => self.quiet = value.parse().map_err(|_| ApplyError::Invalid)?,
             "image_proxy_host" => self.image_proxy_host = Some(value.to_ascii_lowercase()),
             "image_proxy_type" => {
                 self.image_proxy_kind = match value.to_ascii_lowercase().as_str() {
@@ -167,10 +184,9 @@ impl Options {
             }
             "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
             "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
-            // 官方客户端的选项，在这里没有对应的东西：日志只写到标准输出，缓存每次启动都重新
-            // 清点。照搬官方的命令行时不必为它们告警。
-            "log_dir" | "rescan_cache" | "use_less_memory" | "disable_logging" | "flush_logs"
-            | "silentstart" => {}
+            // 官方客户端和 hath-rust 的选项，在这里没有对应的东西：日志的每一条本来就直接落进
+            // 文件，缓存每次启动都重新清点。照搬它们的命令行时不必为这些告警。
+            "rescan_cache" | "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
@@ -216,6 +232,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
     let mut options = Options::default();
     let mut settings = Settings::default();
     for arg in args {
+        // hath-rust 的写法：-q 有几个 q，就略去几级
+        if let Some(quiet) = arg.strip_prefix('-').filter(|rest| rest.bytes().all(|q| q == b'q'))
+            && !quiet.is_empty()
+        {
+            options.quiet = u8::try_from(quiet.len()).unwrap_or(u8::MAX);
+            continue;
+        }
         let Some((key, value)) = split_arg(&arg) else {
             warn!("Invalid command argument: {arg}");
             continue;
@@ -306,6 +329,30 @@ mod tests {
     }
 
     #[test]
+    fn the_console_can_be_told_to_say_less() {
+        let parsed = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned()));
+        assert_eq!(parsed(&[]).0.quiet, 0);
+        assert_eq!(parsed(&["--quiet"]).0.quiet, 1);
+        assert_eq!(parsed(&["--quiet=2"]).0.quiet, 2);
+        assert_eq!(parsed(&["-q"]).0.quiet, 1);
+        assert_eq!(parsed(&["-qqq"]).0.quiet, 3);
+        assert_eq!(parsed(&["--quiet=loud"]).0.quiet, 0);
+        assert_eq!(parsed(&["-"]).0.quiet, 0);
+    }
+
+    #[test]
+    fn where_the_logs_go_and_whether_they_are_kept_is_up_to_the_command_line() {
+        let (options, settings) = parse(Vec::new());
+        assert_eq!(options.log_dir, PathBuf::from("log"));
+        assert!(!settings.disable_logging);
+
+        let args = ["--log-dir=/var/log/hath", "--disable-logging"];
+        let (options, settings) = parse(args.map(String::from));
+        assert_eq!(options.log_dir, PathBuf::from("/var/log/hath"));
+        assert!(settings.disable_logging);
+    }
+
+    #[test]
     fn the_mark_has_to_fit_in_six_bits() {
         let dscp = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.dscp;
         assert_eq!(dscp(&[]), 0);
@@ -334,7 +381,7 @@ mod tests {
     #[test]
     fn options_of_the_official_client_that_mean_nothing_here_are_accepted() {
         let mut options = Options::default();
-        for key in ["log-dir", "rescan_cache", "use_less_memory", "silentstart"] {
+        for key in ["rescan_cache", "use_less_memory", "flush-logs", "flush_log", "silentstart"] {
             assert_eq!(options.apply(key, "true"), Ok(()));
         }
         assert_eq!(options, Options::default());

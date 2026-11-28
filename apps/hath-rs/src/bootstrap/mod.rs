@@ -29,6 +29,7 @@ use tracing::{error, info, warn};
 use self::cli::Options;
 use self::nat::Mapping;
 use self::storage::Scan;
+use crate::logging::Logs;
 use crate::upkeep::{self, Upkeep};
 
 /// 启动完成后回看这么久的黑名单，与官方客户端一致。
@@ -48,7 +49,18 @@ const FAREWELLS: [&str; 5] = [
     "Good-night",
 ];
 
-pub async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+pub async fn run(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>> {
+    // 日志往哪里写、控制台上打多少都看命令行，所以先读它；这之前的话只上得了控制台
+    let (options, settings) = cli::parse(args);
+    logs.quiet(options.quiet);
+    storage::create_directories(&options)?;
+    logs.write_out(!settings.disable_logging);
+    if let Err(error) = logs.open(&options.log_dir) {
+        warn!(
+            "Could not start the log files in {}, so there will be none: {error}",
+            options.log_dir.display()
+        );
+    }
     info!(
         "Hentai@Home {CLIENT_VERSION} (Build {CLIENT_BUILD}) [hath-rs {}] starting up",
         env!("CARGO_PKG_VERSION")
@@ -60,13 +72,13 @@ pub async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     // 启动阶段被打断就直接退出：还没有登记到网络里，没有什么要收尾的
     let (client, scanning) = tokio::select! {
-        started = Client::start(args) => started?,
+        started = Client::start(options, settings) => started?,
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
             return Ok(());
         }
     };
-    client.serve(scanning).await
+    client.serve(scanning, logs).await
 }
 
 /// 等到有人要求退出：Ctrl+C，或者容器停止时发来的 SIGTERM。
@@ -229,9 +241,7 @@ struct Client {
 
 impl Client {
     /// 走完启动流程。返回的第二项是缓存还在后台进行的清点。
-    async fn start(args: Vec<String>) -> Result<(Self, Scan), Box<dyn Error>> {
-        let (options, settings) = cli::parse(args);
-        storage::create_directories(&options)?;
+    async fn start(options: Options, settings: Settings) -> Result<(Self, Scan), Box<dyn Error>> {
         let credentials = login::load(&options.data_dir)?;
 
         let settings = Arc::new(RwLock::new(settings));
@@ -329,7 +339,7 @@ impl Client {
     }
 
     /// 运行到被要求退出，或者出了没法继续的错为止，然后收尾。
-    async fn serve(mut self, scanning: Scan) -> Result<(), Box<dyn Error>> {
+    async fn serve(mut self, scanning: Scan, logs: &Logs) -> Result<(), Box<dyn Error>> {
         if !self.registered {
             // 留着不退：服务器的测试连接仍然进得来，用户可以边改转发边看日志
             exit_requested().await;
@@ -337,7 +347,7 @@ impl Client {
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = self.operate(scanning) => Some(reason),
+            reason = self.operate(scanning, logs) => Some(reason),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
@@ -357,7 +367,7 @@ impl Client {
     }
 
     /// 正常运行；只有出了没法继续的错才返回，返回值是原因。
-    async fn operate(&self, scanning: Scan) -> String {
+    async fn operate(&self, scanning: Scan, logs: &Logs) -> String {
         self.server.allow_normal_connections();
         if self.cache.count() < 1 {
             info!(
@@ -379,6 +389,7 @@ impl Client {
             cache: &self.cache,
             server: &self.server,
             cache_dir: &self.options.cache_dir,
+            logs,
         };
         upkeep.process_blacklist(STARTUP_BLACKLIST_WINDOW).await;
         info!("Startup completed successfully. Starting normal operation");

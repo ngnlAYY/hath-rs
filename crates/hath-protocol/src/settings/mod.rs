@@ -80,6 +80,8 @@ pub struct Settings {
     pub max_allowed_filesize: u64,
     /// 画廊目录名的长度上限。
     pub max_filename_length: usize,
+    /// 不把日常的日志写进文件；警告和错误照写。
+    pub disable_logging: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +111,7 @@ impl Default for Settings {
             skip_free_space_check: false,
             max_allowed_filesize: 1_073_741_824,
             max_filename_length: 125,
+            disable_logging: false,
         }
     }
 }
@@ -173,6 +176,7 @@ impl Settings {
             "disable_flood_control" => self.disable_flood_control = value == "true",
             "disable_ip_origin_check" => self.disable_ip_origin_check = value == "true",
             "disable_file_verification" => self.disable_file_verification = value == "true",
+            "disable_logging" => self.disable_logging = value == "true",
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())

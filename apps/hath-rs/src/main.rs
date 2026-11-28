@@ -4,9 +4,9 @@
 //! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
 
 mod bootstrap;
+mod logging;
 mod upkeep;
 
-use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use tokio::runtime::Runtime;
@@ -19,7 +19,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    tracing_subscriber::fmt().with_ansi(std::io::stdout().is_terminal()).init();
+    let logs = logging::init();
 
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
@@ -28,7 +28,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = runtime.block_on(bootstrap::run(args));
+    let outcome = runtime.block_on(bootstrap::run(args, &logs));
     // 阻塞线程里可能还在清点或者淘汰缓存，退出时不等它们
     runtime.shutdown_background();
     match outcome {

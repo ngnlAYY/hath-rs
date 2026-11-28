@@ -16,6 +16,8 @@ use parking_lot::RwLock;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 use tracing::{debug, info, warn};
 
+use crate::logging::Logs;
+
 /// 每隔这么久向服务器报到一次。
 const ALIVE_INTERVAL: Duration = Duration::from_secs(110);
 
@@ -27,6 +29,9 @@ const DISK_INTERVAL: Duration = Duration::from_secs(300);
 
 /// 每隔这么久清空最近访问表的下一段。
 const LRU_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 每隔这么久看一眼设置里日志还写不写文件：服务器随时可以改它。
+const LOGGING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 每隔这么久给失败过的 RPC 服务器一次机会。
 const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
@@ -84,6 +89,7 @@ pub struct Upkeep<'a> {
     pub cache: &'a Arc<Cache>,
     pub server: &'a Server,
     pub cache_dir: &'a Path,
+    pub logs: &'a Logs,
 }
 
 impl Upkeep<'_> {
@@ -97,6 +103,7 @@ impl Upkeep<'_> {
             never = self.cycle_lru() => match never {},
             never = self.forgive_rpc_servers() => match never {},
             never = self.clear_blacklisted() => match never {},
+            never = self.follow_the_logging_setting() => match never {},
         }
     }
 
@@ -125,6 +132,14 @@ impl Upkeep<'_> {
         match deleting.await {
             Ok(removed) => info!("{removed} blacklisted files were removed."),
             Err(error) => warn!("Deleting the blacklisted files failed: {error}"),
+        }
+    }
+
+    /// 设置里说日志不写文件了，或者又要写了，就照办。
+    async fn follow_the_logging_setting(&self) -> Infallible {
+        loop {
+            self.logs.write_out(!self.settings.read().disable_logging);
+            tokio::time::sleep(LOGGING_INTERVAL).await;
         }
     }
 

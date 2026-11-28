@@ -29,7 +29,13 @@ pub type Scan = JoinHandle<io::Result<()>>;
 
 /// 建好程序要用的几个目录。
 pub fn create_directories(options: &Options) -> Result<(), String> {
-    let dirs = [&options.data_dir, &options.cache_dir, &options.temp_dir, &options.download_dir];
+    let dirs = [
+        &options.data_dir,
+        &options.cache_dir,
+        &options.temp_dir,
+        &options.download_dir,
+        &options.log_dir,
+    ];
     for dir in dirs {
         fs::create_dir_all(dir).map_err(|error| {
             format!(

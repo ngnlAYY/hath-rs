@@ -27,7 +27,7 @@ RUN useradd --uid 1000 --user-group --no-create-home hath \
     && install --directory --owner=hath --group=hath /hath
 COPY --from=builder /usr/local/bin/hath-rs /usr/local/bin/hath-rs
 USER hath
-# data、cache、tmp、download 这几个默认目录都相对于工作目录，放在同一个卷里：
+# data、cache、tmp、download、log 这几个默认目录都相对于工作目录，放在同一个卷里：
 # 临时文件收进缓存时只用改名，不用复制
 WORKDIR /hath
 VOLUME /hath
