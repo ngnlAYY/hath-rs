@@ -1,6 +1,7 @@
 //! 接受连接，在每条连接上经 TLS 答复一个 HTTP/1.1 请求。对应官方客户端的 HTTPServer 和 HTTPSession。
 
 mod body;
+mod proxy_test;
 mod response;
 mod source;
 
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hath_cache::Cache;
+use hath_fetch::Fetcher;
 use hath_protocol::CLIENT_VERSION;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
@@ -54,6 +56,15 @@ const OVERLOAD_NOTICE_INTERVAL: Duration = Duration::from_secs(30);
 /// 边发送边校验文件，最多每隔这么久做一次。
 const VERIFICATION_INTERVAL: Duration = Duration::from_secs(2);
 
+/// 服务要用到的、由应用装配好的东西。
+pub struct Context {
+    pub credentials: Credentials,
+    pub settings: Arc<RwLock<Settings>>,
+    pub cache: Arc<Cache>,
+    pub rpc: Arc<RpcClient>,
+    pub fetcher: Arc<Fetcher>,
+}
+
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
 pub struct Server {
     local_addr: SocketAddr,
@@ -62,18 +73,18 @@ pub struct Server {
 }
 
 impl Server {
-    /// 在 address 上开始接受连接。p12 是服务器签发的证书，RpcClient::certificate 取回的原样。
+    /// 开始在 listener 上接受连接。p12 是服务器签发的证书，RpcClient::certificate 取回的原样。
     ///
     /// 一开始只有 RPC 服务器连得进来，供它在登录过程中测试本客户端；
     /// allow_normal_connections 之后才对所有人开放。
-    pub async fn bind(
-        address: SocketAddr,
-        p12: &[u8],
-        credentials: Credentials,
-        settings: Arc<RwLock<Settings>>,
-        cache: Arc<Cache>,
-        rpc: Arc<RpcClient>,
-    ) -> io::Result<Self> {
+    pub fn start(listener: TcpListener, p12: &[u8], context: Context) -> io::Result<Self> {
+        let Context {
+            credentials,
+            settings,
+            cache,
+            rpc,
+            fetcher,
+        } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -97,7 +108,6 @@ impl Server {
             Throttle::new(rate).map(Arc::new)
         };
 
-        let listener = TcpListener::bind(address).await?;
         let local_addr = listener.local_addr()?;
         let gate = Gate::new();
         let shared = Arc::new(Shared {
@@ -105,6 +115,7 @@ impl Server {
             settings,
             cache,
             rpc,
+            fetcher,
             provider,
             identity,
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -145,6 +156,7 @@ struct Shared {
     settings: Arc<RwLock<Settings>>,
     cache: Arc<Cache>,
     rpc: Arc<RpcClient>,
+    fetcher: Arc<Fetcher>,
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,
     tls: TlsAcceptor,

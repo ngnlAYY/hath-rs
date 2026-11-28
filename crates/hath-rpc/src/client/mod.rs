@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use hath_protocol::rpc::{RpcError, parse_response};
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use parking_lot::{Mutex, RwLock};
+use rustls::{ClientConfig, RootCertStore};
 use tracing::warn;
 
 /// 服务器还没有下发 RPC 服务器列表时使用的域名。
@@ -62,6 +64,13 @@ impl ServerPick {
             self.current = None;
         }
     }
+
+    /// 不再记恨失败过的那台服务器，并重新选一台。
+    fn forgive(&mut self) {
+        if self.last_failed.take().is_some() {
+            self.current = None;
+        }
+    }
 }
 
 /// 一次 HTTP 请求失败的原因，只用于日志。
@@ -102,17 +111,26 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
-    pub fn new(credentials: Credentials, settings: Arc<RwLock<Settings>>) -> reqwest::Result<Self> {
+    pub fn new(credentials: Credentials, settings: Arc<RwLock<Settings>>) -> io::Result<Self> {
+        // RPC 只走明文 HTTP：TLS 这边一个根证书也不信任，被引到 https 上也不会跟过去
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
         let version = env!("CARGO_PKG_VERSION");
         let http = reqwest::Client::builder()
             .user_agent(format!("Hentai@Home {CLIENT_VERSION} (hath-rs {version})"))
+            .tls_backend_preconfigured(tls)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             // 服务器把请求的来源地址当作本客户端的公网地址，所以 RPC 不能经过代理
             .no_proxy()
             // 与官方客户端一样，每个请求用一条新连接
             .pool_max_idle_per_host(0)
-            .build()?;
+            .build()
+            .map_err(io::Error::other)?;
         Ok(Self {
             http,
             credentials,
@@ -155,6 +173,70 @@ impl RpcClient {
         self.call("overload", "").await.map(drop)
     }
 
+    /// 启动完成：请服务器回连测试，通过后把本客户端登记到网络里。
+    pub async fn start(&self) -> Result<(), RpcError> {
+        self.call("client_start", "").await.map(drop)
+    }
+
+    /// 告诉服务器本客户端要下线了。
+    pub async fn stop(&self) -> Result<(), RpcError> {
+        self.call("client_stop", "").await.map(drop)
+    }
+
+    /// 定期报到，服务器借此确认本客户端还在线。
+    pub async fn still_alive(&self) -> Result<(), RpcError> {
+        self.call("still_alive", "").await.map(drop)
+    }
+
+    /// 最近 seconds 秒内被列入黑名单的文件的 fileid。
+    pub async fn blacklist(&self, seconds: u64) -> Result<Vec<String>, RpcError> {
+        self.call("get_blacklist", &seconds.to_string()).await
+    }
+
+    /// 本地没有的文件可以从哪些地址取。
+    pub async fn static_range_fetch(
+        &self,
+        fileindex: &str,
+        xres: &str,
+        fileid: &str,
+    ) -> Result<Vec<String>, RpcError> {
+        let add = format!("{fileindex};{xres};{fileid}");
+        let lines = self.call("srfetch", &add).await?;
+        Ok(lines.into_iter().filter(|line| !line.is_empty()).collect())
+    }
+
+    /// 画廊里的一个文件可以从哪个地址下载。
+    pub async fn downloader_fetch(
+        &self,
+        gid: u32,
+        page: u32,
+        fileindex: u32,
+        xres: &str,
+        attempt: u32,
+    ) -> Result<Option<String>, RpcError> {
+        let add = format!("{gid};{page};{fileindex};{xres};{attempt}");
+        Ok(self.call("dlfetch", &add).await?.into_iter().next())
+    }
+
+    /// 上报画廊下载中失败过的来源。
+    pub async fn report_download_failures(&self, failures: &[String]) -> Result<(), RpcError> {
+        self.call("dlfails", &failures.join(";")).await.map(drop)
+    }
+
+    /// 取下一个排队等待下载的画廊的元数据；finished 是刚处理完的那个画廊的 gid 和 minxres。
+    /// 这个接口的答复没有签名，原样返回。
+    pub async fn fetch_queue(&self, finished: Option<(u32, &str)>) -> Option<String> {
+        let add = finished.map_or_else(String::new, |(gid, minxres)| format!("{gid};{minxres}"));
+        let (_, url) = self.url_at("16/dl?", "fetchqueue", &add);
+        let body = self.fetch(&url).await?;
+        Some(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// 给失败过的 RPC 服务器一次重新被选中的机会。
+    pub fn forgive_failed_server(&self) {
+        self.servers.lock().forgive();
+    }
+
     /// 发起一次 RPC。服务器说签名用的时间过期时，同步时钟后再试一次。
     async fn call(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
         match self.request(act, add).await {
@@ -185,6 +267,12 @@ impl RpcClient {
 
     /// 选一台服务器，拼出带签名的请求地址。
     fn url(&self, act: &str, add: &str) -> (Option<IpAddr>, String) {
+        let path = self.settings.read().rpc_path.clone();
+        self.url_at(&path, act, add)
+    }
+
+    /// 同上，但请求的是 path 这个接口。
+    fn url_at(&self, path: &str, act: &str, add: &str) -> (Option<IpAddr>, String) {
         let settings = self.settings.read();
         let server = self.servers.lock().pick(&settings.rpc_servers);
         let host = match server {
@@ -192,10 +280,7 @@ impl RpcClient {
             None => DEFAULT_RPC_HOST.to_owned(),
         };
         let query = self.credentials.rpc_query(act, add, settings.server_time());
-        (
-            server,
-            format!("http://{host}/{}{query}", settings.rpc_path),
-        )
+        (server, format!("http://{host}/{path}{query}"))
     }
 
     /// 取回响应体。与官方客户端一样，失败后原样重试，总共最多三次。

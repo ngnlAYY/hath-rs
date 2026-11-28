@@ -14,7 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
 
 use super::body::{self, Body};
-use super::{Session, Shared, blocking, source};
+use super::{Session, Shared, blocking, proxy_test, source};
 use crate::admission::Peer;
 
 const HTML: &str = "text/html; charset=ISO-8859-1";
@@ -221,6 +221,9 @@ async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
             warn!("The server asked for the gallery downloader, which is not implemented yet.");
             Reply::text(HTML, "")
         }
-        Command::ProxyTest(_) | Command::Invalid => Reply::text(HTML, "INVALID_COMMAND"),
+        Command::ProxyTest(test) => {
+            Reply::text(HTML, &proxy_test::run(&shared.fetcher, &test).await)
+        }
+        Command::Invalid => Reply::text(HTML, "INVALID_COMMAND"),
     }
 }

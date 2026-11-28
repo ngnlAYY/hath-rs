@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use hath_cache::Cache;
-use hath_http::Server;
+use hath_fetch::Fetcher;
+use hath_http::{Context, Server};
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
 use hath_protocol::sign::{Credentials, sha1_hex};
@@ -112,10 +113,15 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
     let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone()).unwrap());
 
     let (certificate, p12) = issue();
-    let address = SocketAddr::from(([127, 0, 0, 1], 0));
-    let server = Server::bind(address, &p12, credentials, settings, cache, rpc)
-        .await
-        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let context = Context {
+        credentials,
+        settings,
+        cache,
+        rpc,
+        fetcher: Arc::new(Fetcher::new(None).unwrap()),
+    };
+    let server = Server::start(listener, &p12, context).unwrap();
     Fixture {
         server,
         certificate,
@@ -203,12 +209,12 @@ fn file_url(file: &HvFile) -> String {
     )
 }
 
-fn command_url(command: &str) -> String {
+fn command_url(command: &str, additional: &str) -> String {
     let time = unix_now();
     let key = sha1_hex(&format!(
-        "hentai@home-servercmd-{command}--{ID}-{time}-{KEY}"
+        "hentai@home-servercmd-{command}-{additional}-{ID}-{time}-{KEY}"
     ));
-    format!("/servercmd/{command}//{time}/{key}")
+    format!("/servercmd/{command}/{additional}/{time}/{key}")
 }
 
 fn speed_test_url(size: u32) -> String {
@@ -359,7 +365,7 @@ async fn other_methods_are_not_allowed() {
 #[tokio::test]
 async fn server_commands_are_for_rpc_servers_only() {
     let dir = tempfile::tempdir().unwrap();
-    let url = command_url("still_alive");
+    let url = command_url("still_alive", "");
 
     let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
     assert_eq!(get(&fixture, &url).await.status, "HTTP/1.1 403 Forbidden");
@@ -403,7 +409,7 @@ async fn refresh_settings_is_acknowledged_even_when_the_rpc_fails() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = start(dir.path(), &[], rpc_here().await).await;
 
-    let reply = get(&fixture, &command_url("refresh_settings")).await;
+    let reply = get(&fixture, &command_url("refresh_settings", "")).await;
 
     assert_eq!(reply.status, "HTTP/1.1 200 OK");
     assert!(reply.has("Content-Length: 0"));
@@ -419,7 +425,7 @@ async fn refresh_certs_installs_the_newly_issued_certificate() {
     let robots = "GET /robots.txt HTTP/1.1\r\nHost: hath.network\r\n\r\n";
     assert!(exchange(address, &renewed, robots).await.is_err());
 
-    let reply = get(&fixture, &command_url("refresh_certs")).await;
+    let reply = get(&fixture, &command_url("refresh_certs", "")).await;
     assert_eq!(reply.status, "HTTP/1.1 200 OK");
     assert!(reply.body.is_empty());
 
@@ -429,6 +435,31 @@ async fn refresh_certs_installs_the_newly_issued_certificate() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_proxy_test_reports_how_many_downloads_succeeded() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_here().await).await;
+    // 被测的另一个客户端：不管问什么都给 1000 个字节
+    let other = rpc_answering(vec![0; 1000]).await.port();
+    let test = |port: u16, size: u32| {
+        let additional = format!(
+            "hostname=127.0.0.1;protocol=http;port={port};testsize={size};testcount=3;testtime=1;testkey=k"
+        );
+        command_url("threaded_proxy_test", &additional)
+    };
+
+    let reply = get(&fixture, &test(other, 1000)).await;
+    assert!(reply.text().starts_with("OK:3-"), "{}", reply.text());
+
+    // 对方给的比要求的少，不算成功
+    let reply = get(&fixture, &test(other, 1001)).await;
+    assert_eq!(reply.text(), "OK:0-0");
+
+    // 对方连不上
+    let reply = get(&fixture, &test(closed_port().await, 1000)).await;
+    assert_eq!(reply.text(), "OK:0-0");
 }
 
 #[tokio::test]

@@ -5,4 +5,4 @@ mod cert;
 mod server;
 mod throttle;
 
-pub use server::Server;
+pub use server::{Context, Server};

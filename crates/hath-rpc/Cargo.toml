@@ -9,6 +9,7 @@ fastrand.workspace = true
 hath-protocol.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
