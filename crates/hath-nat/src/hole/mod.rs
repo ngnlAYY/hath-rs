@@ -1,0 +1,233 @@
+//! 打洞，并且守住它：定期在 keep-alive 连接上发请求，断了就重连，再隔一阵向 STUN
+//! 服务器复查公网地址有没有变。
+
+use std::fmt;
+use std::future;
+use std::io;
+use std::mem;
+use std::net::SocketAddrV4;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
+use tracing::{debug, info, warn};
+
+use crate::keepalive::KeepAlive;
+use crate::shared_port;
+use crate::stun;
+
+/// 支持 TCP 的公共 STUN 服务器，取自 Natter 的默认列表。
+const STUN_SERVERS: [&str; 11] = [
+    "fwa.lifesizecloud.com",
+    "global.turn.twilio.com",
+    "turn.cloudflare.com",
+    "stun.nextcloud.com",
+    "stun.freeswitch.org",
+    "stun.voip.blackberry.com",
+    "stun.sipnet.com",
+    "stun.radiojar.com",
+    "stun.sonetel.com",
+    "stun.telnyx.com",
+    "turn.cloud-rtc.com:80",
+];
+
+/// 问一台 STUN 服务器最多花这么久。
+const STUN_LIMIT: Duration = Duration::from_secs(5);
+
+/// 每发这么多次 keep-alive 请求，复查一次公网地址。
+const BEATS_PER_CHECK: u32 = 20;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// 本地端口；0 表示由系统挑一个。
+    pub local_port: u16,
+    /// STUN 服务器，写成“主机”或者“主机:端口”；它们得支持 TCP。
+    pub stun_servers: Vec<String>,
+    /// 用来维持映射的 HTTP 服务器，写成“主机”或者“主机:端口”。
+    pub keepalive_host: String,
+    /// 两次 keep-alive 请求之间的间隔。
+    pub keepalive_interval: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            local_port: 0,
+            stun_servers: STUN_SERVERS.map(String::from).to_vec(),
+            keepalive_host: "www.baidu.com".to_owned(),
+            keepalive_interval: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PunchError {
+    /// 本地端口用不了。
+    Listen(io::Error),
+    /// 连不上用来维持映射的服务器。
+    KeepAlive(io::Error),
+    /// 没有一台 STUN 服务器答复。
+    NoStunServer,
+    /// 两台 STUN 服务器看到的地址不一样：这个 NAT 给不同的目的地分配不同的映射，洞打不了。
+    NotFullCone(SocketAddrV4, SocketAddrV4),
+}
+
+impl fmt::Display for PunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Listen(error) => write!(f, "could not listen on the local port: {error}"),
+            Self::KeepAlive(error) => {
+                write!(f, "could not reach the keep-alive server: {error}")
+            }
+            Self::NoStunServer => f.write_str("none of the STUN servers answered"),
+            Self::NotFullCone(first, second) => write!(
+                f,
+                "the NAT is not full cone: one STUN server sees this client at {first}, another at {second}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PunchError {}
+
+/// 一个打好的洞。它在，守着映射的后台任务就在。
+pub struct Hole {
+    local_port: u16,
+    public: watch::Receiver<SocketAddrV4>,
+    keeper: JoinHandle<()>,
+}
+
+impl Hole {
+    /// 打洞。返回的监听套接字收得到发往公网地址的连接。须在 runtime 里调用。
+    pub async fn punch(config: Config) -> Result<(TcpListener, Self), PunchError> {
+        let listener = shared_port::listen(config.local_port).map_err(PunchError::Listen)?;
+        let local_port = listener.local_addr().map_err(PunchError::Listen)?.port();
+
+        let mut keeper = Keeper {
+            port: local_port,
+            keepalive: KeepAlive::new(local_port, config.keepalive_host),
+            interval: config.keepalive_interval,
+            stun_servers: config.stun_servers,
+            next_server: 0,
+        };
+        keeper
+            .keepalive
+            .beat()
+            .await
+            .map_err(PunchError::KeepAlive)?;
+        // 问两台不同的服务器：完全锥形的 NAT 不管连到哪里都用同一个映射
+        let first = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
+        let second = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
+        if first != second {
+            return Err(PunchError::NotFullCone(first, second));
+        }
+
+        let (announce, public) = watch::channel(first);
+        let keeper = tokio::spawn(keeper.run(announce));
+        let hole = Self {
+            local_port,
+            public,
+            keeper,
+        };
+        Ok((listener, hole))
+    }
+
+    /// 监听所在的本地端口。
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+
+    /// 现在的公网地址。
+    pub fn public_addr(&self) -> SocketAddrV4 {
+        *self.public.borrow()
+    }
+
+    /// 等到公网地址不再是 known，返回新的地址。
+    pub async fn moved(&self, known: SocketAddrV4) -> SocketAddrV4 {
+        let mut public = self.public.clone();
+        let moved = public
+            .wait_for(|&current| current != known)
+            .await
+            .map(|current| *current);
+        match moved {
+            Ok(current) => current,
+            // 后台任务只随 Hole 一起结束，走不到这里
+            Err(_) => future::pending().await,
+        }
+    }
+}
+
+impl Drop for Hole {
+    fn drop(&mut self) {
+        self.keeper.abort();
+    }
+}
+
+/// 守着映射的后台任务。
+struct Keeper {
+    port: u16,
+    keepalive: KeepAlive,
+    interval: Duration,
+    stun_servers: Vec<String>,
+    /// 下一次先问哪台 STUN 服务器。
+    next_server: usize,
+}
+
+impl Keeper {
+    /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止。
+    async fn observe(&mut self) -> Option<SocketAddrV4> {
+        for _ in 0..self.stun_servers.len() {
+            let server = &self.stun_servers[self.next_server];
+            self.next_server = (self.next_server + 1) % self.stun_servers.len();
+            let answer = timeout(STUN_LIMIT, stun::observe(self.port, server))
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+            match answer {
+                Ok(address) => {
+                    debug!("STUN server {server} sees this client at {address}");
+                    return Some(address);
+                }
+                Err(error) => debug!("STUN server {server} did not answer: {error}"),
+            }
+        }
+        None
+    }
+
+    async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
+        let mut beat = interval_at(Instant::now() + self.interval, self.interval);
+        beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut broken = false;
+        let mut beats = 0;
+        let mut check_due = false;
+        loop {
+            beat.tick().await;
+            if let Err(error) = self.keepalive.beat().await {
+                if !broken {
+                    warn!("The keep-alive connection that holds the NAT mapping broke: {error}");
+                }
+                broken = true;
+                continue;
+            }
+            if mem::take(&mut broken) {
+                info!("The keep-alive connection is back");
+                // 连接断过，映射可能已经换了
+                check_due = true;
+            }
+            beats = (beats + 1) % BEATS_PER_CHECK;
+            check_due |= beats == 0;
+            if !check_due {
+                continue;
+            }
+            let Some(address) = self.observe().await else {
+                warn!("None of the STUN servers answered; the public address was not checked");
+                continue;
+            };
+            check_due = false;
+            if announce.send_if_modified(|public| mem::replace(public, address) != address) {
+                warn!("The NAT now maps this client to {address}");
+            }
+        }
+    }
+}

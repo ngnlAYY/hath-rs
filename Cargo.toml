@@ -14,6 +14,7 @@ hath-cache = { path = "crates/hath-cache" }
 hath-fetch = { path = "crates/hath-fetch" }
 hath-gallery = { path = "crates/hath-gallery" }
 hath-http = { path = "crates/hath-http" }
+hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
 

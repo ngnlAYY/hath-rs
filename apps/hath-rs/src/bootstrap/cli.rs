@@ -1,7 +1,9 @@
 //! 命令行。沿用官方客户端的写法：--key=value，--flag 等同于 --flag=true。
 
+use std::mem;
 use std::path::PathBuf;
 
+use hath_nat::Config;
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
 
@@ -26,6 +28,20 @@ Network:
   --image-proxy-host=HOST    Fetch files from upstream through this proxy
   --image-proxy-type=TYPE    socks (default) or http
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
+
+NAT traversal, for a full cone NAT (NAT1) on which no port can be forwarded:
+  --nat-punch                Keep a port open through the NAT and listen on it.
+                             The NAT picks the public port: it is logged at
+                             startup and has to be set on the H@H settings page.
+                             --port then names the local port (default: any)
+  --nat-notify-command=PATH  Run PATH <public-ip> <public-port> once the port is
+                             open and wait for it to finish, so that a script
+                             can update the settings page
+  --nat-stun-servers=LIST    Comma-separated HOST[:PORT] of STUN servers that
+                             answer over TCP
+  --nat-keepalive-host=HOST[:PORT]
+                             HTTP server that keeps the mapping alive
+                             (default: www.baidu.com)
 
 Cache:
   --verify-cache             Check the SHA-1 of every cached file at startup
@@ -66,6 +82,15 @@ pub struct Options {
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
+    /// 用内置的打洞穿过 NAT。
+    nat_punch: bool,
+    /// 打洞用的本地端口；0 表示由系统挑一个。
+    nat_local_port: u16,
+    /// 为空时用 hath-nat 自带的列表。
+    nat_stun_servers: Vec<String>,
+    nat_keepalive_host: Option<String>,
+    /// 洞打好之后执行的程序。
+    pub nat_notify_command: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -78,6 +103,11 @@ impl Default for Options {
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
+            nat_punch: false,
+            nat_local_port: 0,
+            nat_stun_servers: Vec::new(),
+            nat_keepalive_host: None,
+            nat_notify_command: None,
         }
     }
 }
@@ -101,6 +131,17 @@ impl Options {
             "image_proxy_port" => {
                 self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
             }
+            "nat_punch" => self.nat_punch = value == "true",
+            "nat_stun_servers" => {
+                self.nat_stun_servers = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|server| !server.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
+            "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
             // 官方客户端的选项，在这里没有对应的东西：日志只写到标准输出，缓存每次启动都重新
             // 清点。照搬官方的命令行时不必为它们告警。
             "log_dir" | "rescan_cache" | "use_less_memory" | "disable_logging" | "flush_logs"
@@ -120,6 +161,24 @@ impl Options {
         };
         let port = self.image_proxy_port.unwrap_or(default_port);
         Some(format!("{scheme}://{host}:{port}"))
+    }
+
+    /// 打洞用的配置；没有要求打洞时是 None。
+    pub fn nat(&self) -> Option<Config> {
+        if !self.nat_punch {
+            return None;
+        }
+        let mut config = Config {
+            local_port: self.nat_local_port,
+            ..Config::default()
+        };
+        if !self.nat_stun_servers.is_empty() {
+            config.stun_servers.clone_from(&self.nat_stun_servers);
+        }
+        if let Some(host) = &self.nat_keepalive_host {
+            config.keepalive_host.clone_from(host);
+        }
+        Some(config)
     }
 }
 
@@ -145,6 +204,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
         if let Err(error) = result {
             warn!("Ignoring {arg}: {error}");
         }
+    }
+    if options.nat_punch {
+        // 打洞时 --port 指的是本地端口。设置里的那个位置让出来，留给服务器登记的端口：
+        // 它要拿来与公网端口对照
+        options.nat_local_port = mem::take(&mut settings.port);
     }
     (options, settings)
 }
@@ -208,6 +272,25 @@ mod tests {
             .as_deref(),
             Some("socks5h://10.0.0.1:9050")
         );
+    }
+
+    #[test]
+    fn with_nat_punching_the_port_option_names_the_local_port() {
+        let args = [
+            "--nat-punch",
+            "--port=4443",
+            "--nat-stun-servers=a.example, b.example:3479,",
+        ];
+        let (options, settings) = parse(args.map(String::from));
+        let config = options.nat().unwrap();
+        assert_eq!(config.local_port, 4443);
+        assert_eq!(config.stun_servers, ["a.example", "b.example:3479"]);
+        assert_eq!(config.keepalive_host, Config::default().keepalive_host);
+        assert_eq!(settings.port, 0);
+
+        let (options, settings) = parse(["--port=4443".to_owned()]);
+        assert!(options.nat().is_none());
+        assert_eq!(settings.port, 4443);
     }
 
     #[test]

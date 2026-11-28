@@ -1,0 +1,142 @@
+//! 内置的 NAT 打洞在启动流程里的那一段：打洞，把公网地址告诉用户或者用户的脚本，
+//! 再等服务器那边登记的端口与公网端口对上。
+
+use std::error::Error;
+use std::net::{IpAddr, SocketAddrV4};
+use std::path::Path;
+use std::process::Stdio;
+
+use hath_nat::{Config, Hole};
+use hath_protocol::settings::Settings;
+use hath_rpc::RpcClient;
+use parking_lot::RwLock;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tracing::{info, warn};
+
+use super::{log_in, notice};
+
+/// 穿过 NAT 的映射，和打洞时它的公网地址。
+pub struct Mapping {
+    hole: Hole,
+    public: SocketAddrV4,
+}
+
+impl Mapping {
+    /// 打洞。洞打好之后执行用户给的程序，等它结束才返回。
+    pub async fn open(
+        config: Config,
+        notify: Option<&Path>,
+    ) -> Result<(TcpListener, Self), Box<dyn Error>> {
+        info!("Punching a hole through the NAT...");
+        let (listener, hole) = Hole::punch(config)
+            .await
+            .map_err(|error| format!("Could not punch a hole through the NAT: {error}"))?;
+        let public = hole.public_addr();
+        info!("The NAT maps local port {} to {public}", hole.local_port());
+        if let Some(command) = notify {
+            run(command, public).await;
+        }
+        Ok((listener, Self { hole, public }))
+    }
+
+    /// 等到服务器登记的端口与公网端口一致：在那之前它的连接测试进不来，报到也是白报。
+    pub async fn settle(
+        &self,
+        rpc: &RpcClient,
+        settings: &RwLock<Settings>,
+    ) -> Result<(), Box<dyn Error>> {
+        let public_port = self.public.port();
+        loop {
+            let (host, port) = {
+                let settings = settings.read();
+                (settings.host.clone(), settings.port)
+            };
+            let seen = host.parse::<IpAddr>().map(|ip| ip.to_canonical());
+            if seen.is_ok_and(|ip| ip != IpAddr::V4(*self.public.ip())) {
+                warn!(
+                    "The server sees this client at {host}, but the NAT mapping is at {}. The server can only connect when both are the same address.",
+                    self.public.ip()
+                );
+            }
+            if port == public_port {
+                return Ok(());
+            }
+            notice(&[
+                &format!(
+                    "The H@H settings page has port {port} for this client, but the NAT maps it to port {public_port}."
+                ),
+                &format!(
+                    "Set the port to {public_port} at https://e-hentai.org/hentaiathome.php, then send SIGUSR1 to continue:"
+                ),
+                &format!(
+                    "    kill -USR1 {}    or    docker kill --signal=USR1 <container>",
+                    std::process::id()
+                ),
+                "Do not restart the client instead: the NAT may pick another port. The mapping is kept open in the meantime.",
+                "To have a script do this, see --nat-notify-command.",
+            ]);
+            tokio::select! {
+                () = continue_requested() => {}
+                reason = self.lost() => return Err(reason.into()),
+            }
+            // 设置里的端口是先设置的生效：清掉它，让服务器现在的值写进来
+            settings.write().port = 0;
+            log_in(rpc).await?;
+        }
+    }
+
+    /// 映射还是打洞时的那个，才值得向服务器报到。
+    pub fn check(&self) -> Result<(), String> {
+        let current = self.hole.public_addr();
+        if current == self.public {
+            Ok(())
+        } else {
+            Err(self.changed_to(current))
+        }
+    }
+
+    /// 等到映射变了，返回没法继续的原因。
+    pub async fn lost(&self) -> String {
+        self.changed_to(self.hole.moved(self.public).await)
+    }
+
+    fn changed_to(&self, current: SocketAddrV4) -> String {
+        format!(
+            "The NAT mapping changed from {} to {current}; the client has to be started again to register the new address.",
+            self.public
+        )
+    }
+}
+
+/// 执行用户给的程序，参数是公网 IP 和端口。它失败了只告警：端口对不上的话，后面还会拦住。
+async fn run(command: &Path, public: SocketAddrV4) {
+    let command_line = format!("{} {} {}", command.display(), public.ip(), public.port());
+    info!("Running {command_line}");
+    let status = Command::new(command)
+        .arg(public.ip().to_string())
+        .arg(public.port().to_string())
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => warn!("{command_line} failed: {status}"),
+        Err(error) => warn!("Could not run {}: {error}", command.display()),
+    }
+}
+
+/// 等用户发来 SIGUSR1，表示网站上的端口已经改好了。
+async fn continue_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        if let Ok(mut requests) = signal(SignalKind::user_defined1()) {
+            requests.recv().await;
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}

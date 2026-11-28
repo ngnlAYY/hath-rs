@@ -3,6 +3,7 @@
 
 pub mod cli;
 mod login;
+mod nat;
 mod storage;
 
 use std::convert::Infallible;
@@ -26,6 +27,7 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use self::cli::Options;
+use self::nat::Mapping;
 use crate::upkeep::{self, Upkeep};
 
 /// 启动完成后回看这么久的黑名单，与官方客户端一致。
@@ -238,6 +240,8 @@ struct Client {
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
     server: Server,
+    /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
+    mapping: Option<Mapping>,
     /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
     /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
@@ -257,7 +261,17 @@ impl Client {
             credentials.id()
         );
         contact(&rpc, &settings).await?;
+        let (punched, mapping) = match options.nat() {
+            Some(config) => {
+                Some(Mapping::open(config, options.nat_notify_command.as_deref()).await?)
+            }
+            None => None,
+        }
+        .unzip();
         log_in(&rpc).await?;
+        if let Some(mapping) = &mapping {
+            mapping.settle(&rpc, &settings).await?;
+        }
 
         let cache = storage::open_cache(&options, &settings, credentials.id()).await?;
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref())?);
@@ -268,7 +282,10 @@ impl Client {
             .await
             .map_err(|error| format!("Could not retrieve the certificate: {error}"))?;
         let port = settings.read().port;
-        let listener = listen(port).await?;
+        let listener = match punched {
+            Some(listener) => listener,
+            None => listen(port).await?,
+        };
         let start_downloader = Arc::new(Notify::new());
         let context = Context {
             credentials: credentials.clone(),
@@ -284,9 +301,20 @@ impl Client {
         if upkeep::certificate_expiring(&server) {
             return Err("The retrieved certificate is expired, or the system time is off by more than a day. Correct the system time and try again.".into());
         }
-        info!("Internal HTTP Server was successfully started, and is listening on port {port}");
+        info!(
+            "Internal HTTP Server was successfully started, and is listening on port {}",
+            server.local_addr().port()
+        );
 
+        if let Some(mapping) = &mapping {
+            mapping.check()?;
+        }
         let registered = register(&rpc, &settings).await?;
+        if !registered && mapping.is_some() {
+            warn!(
+                "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
+            );
+        }
         Ok(Self {
             options,
             credentials,
@@ -295,6 +323,7 @@ impl Client {
             cache,
             fetcher,
             server,
+            mapping,
             start_downloader,
             registered,
         })
@@ -355,7 +384,16 @@ impl Client {
         info!("Startup completed successfully. Starting normal operation");
         tokio::select! {
             reason = upkeep.run() => reason,
+            reason = self.mapping_lost() => reason,
             never = self.download_galleries() => match never {},
+        }
+    }
+
+    /// 打洞得到的映射变了，就没有人连得进来了：等到那时，返回原因。没有打洞时一直等下去。
+    async fn mapping_lost(&self) -> String {
+        match &self.mapping {
+            Some(mapping) => mapping.lost().await,
+            None => std::future::pending().await,
         }
     }
 

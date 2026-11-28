@@ -453,6 +453,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hath-nat"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hath-protocol"
 version = "0.1.0"
 dependencies = [
@@ -483,6 +492,7 @@ dependencies = [
  "hath-fetch",
  "hath-gallery",
  "hath-http",
+ "hath-nat",
  "hath-protocol",
  "hath-rpc",
  "parking_lot",
