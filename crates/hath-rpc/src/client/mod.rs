@@ -171,9 +171,24 @@ impl RpcClient {
         self.call("client_stop", "").await.map(drop)
     }
 
+    /// 请服务器暂时不要把请求派过来；客户端仍然在线。
+    pub async fn suspend(&self) -> Result<(), RpcError> {
+        self.call("client_suspend", "").await.map(drop)
+    }
+
+    /// 暂停之后，请服务器恢复派发。
+    pub async fn resume(&self) -> Result<(), RpcError> {
+        self.call("client_resume", "").await.map(drop)
+    }
+
     /// 定期报到，服务器借此确认本客户端还在线。
     pub async fn still_alive(&self) -> Result<(), RpcError> {
         self.call("still_alive", "").await.map(drop)
+    }
+
+    /// 报到，同时请服务器恢复派发。官方客户端暂停后重启完 HTTP 服务时用的是它，不是 client_resume。
+    pub async fn still_alive_and_resume(&self) -> Result<(), RpcError> {
+        self.call("still_alive", "resume").await.map(drop)
     }
 
     /// 最近 seconds 秒内被列入黑名单的文件的 fileid。

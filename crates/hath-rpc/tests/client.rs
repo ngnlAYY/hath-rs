@@ -231,6 +231,21 @@ async fn overload_is_reported_to_the_server() {
 }
 
 #[tokio::test]
+async fn suspending_and_resuming_are_reported_to_the_server() {
+    let (server, requests) = serve(|_| (200, ok(&[]))).await;
+    let (rpc, _) = client(server);
+
+    assert_eq!(rpc.suspend().await, Ok(()));
+    assert_eq!(rpc.resume().await, Ok(()));
+    assert_eq!(rpc.still_alive_and_resume().await, Ok(()));
+
+    let requests = requests.lock();
+    let sent: Vec<_> =
+        requests.iter().map(|head| (param(head, "act"), param(head, "add"))).collect();
+    assert_eq!(sent, [("client_suspend", ""), ("client_resume", ""), ("still_alive", "resume")]);
+}
+
+#[tokio::test]
 async fn certificate_is_fetched_as_raw_bytes() {
     // 证书是二进制的，不是合法 UTF-8 的字节也必须原样拿到
     let p12 = vec![0x30, 0x82, 0xff, 0x00, 0xfe, b'\n', 0x80];
