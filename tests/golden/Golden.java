@@ -1,4 +1,7 @@
+import hath.base.HentaiAtHomeClient;
 import hath.base.HTTPResponse;
+import hath.base.HTTPResponseProcessor;
+import hath.base.HTTPResponseProcessorSpeedtest;
 import hath.base.HTTPServer;
 import hath.base.HTTPSession;
 import hath.base.HVFile;
@@ -14,7 +17,10 @@ import java.io.PrintWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,9 +40,48 @@ public class Golden {
 
 	static PrintWriter out;
 
+	// parseRequest 交给客户端其余部分去做的事：只记录下来，不真的去做
+	static final List<String> calls = new ArrayList<String>();
+
+	static class FakeClient extends HentaiAtHomeClient {
+		private final ServerHandler handler = new ServerHandler(this) {
+			public URL[] getStaticRangeFetchURL(String fileindex, String xres, String fileid) {
+				calls.add("srfetch " + fileindex + ";" + xres + ";" + fileid);
+				return null;
+			}
+
+			public boolean refreshServerSettings() {
+				calls.add("refresh_settings");
+				return true;
+			}
+		};
+
+		FakeClient() {
+			super(null, new String[0]);
+		}
+
+		// 父类的构造函数会启动一个执行 run 的线程；真正的启动流程不能跑起来
+		public void run() {
+		}
+
+		public ServerHandler getServerHandler() {
+			return handler;
+		}
+
+		public synchronized void startDownloader() {
+			calls.add("start_downloader");
+		}
+
+		public void setCertRefresh() {
+			calls.add("refresh_certs");
+		}
+	}
+
+	static final FakeClient CLIENT = new FakeClient();
+
 	// parseRequest 只通过这三个方法接触会话，所以不需要真实的套接字
 	static class FakeSession extends HTTPSession {
-		private final HTTPServer server = new HTTPServer(null);
+		private final HTTPServer server = new HTTPServer(CLIENT);
 
 		FakeSession() {
 			super(null, 0, false, null);
@@ -100,6 +145,7 @@ public class Golden {
 		speedtests();
 		hathRequest();
 		responses();
+		routes();
 		out.close();
 		System.exit(0);
 	}
@@ -374,5 +420,147 @@ public class Golden {
 			emit("response", c, status, detail, count);
 		}
 		server.stop(0);
+	}
+
+	// 在服务器时间恰为 NOW 时让官方的 parseRequest 处理一个请求，记录它的去向：
+	// 交给客户端其余部分的调用，以及最终的状态码和响应
+	static void route(String target, boolean fromRpcServer) throws Exception {
+		Settings.updateSetting("disable_ip_origin_check", "" + fromRpcServer);
+		String kind;
+		String detail;
+		do {
+			Settings.updateSetting("server_time", "" + NOW);
+			calls.clear();
+			HTTPResponse response = new HTTPResponse(new FakeSession());
+			try {
+				response.parseRequest("GET " + target + " HTTP/1.1", false);
+				HTTPResponseProcessor processor = response.getHTTPResponseProcessor();
+				int status = response.getResponseStatusCode();
+				int length = processor.getContentLength();
+				if(processor instanceof HTTPResponseProcessorSpeedtest) {
+					kind = "speedtest";
+					detail = status + "|" + length;
+				}
+				else {
+					byte[] body = new byte[Math.max(length, 0)];
+					if(length > 0) {
+						ByteBuffer buffer = processor.getPreparedTCPBuffer();
+						if(buffer.remaining() != length) {
+							throw new IllegalStateException("body does not fit in one packet: " + target);
+						}
+						buffer.get(body);
+					}
+					kind = "text";
+					detail = status + "|" + processor.getContentType() + "|" + processor.getHeader() + "|" + new String(body, "ISO-8859-1");
+				}
+			}
+			catch(NumberFormatException e) {
+				// 官方代码不检查数字的格式；会话线程在这里中止，连接不发任何响应就关闭
+				kind = "exception";
+				detail = e.getClass().getSimpleName();
+			}
+		} while(Settings.getServerTime() != NOW);
+		emit("route", target, fromRpcServer, NOW, String.join(",", calls), kind, detail);
+	}
+
+	static void routes() throws Exception {
+		String stamp = "keystamp=" + keystamp(NOW, FILE);
+		String args = stamp + ";fileindex=7;xres=org";
+		// 官方接受、但不是规范写法的 fileid
+		String loose = HASH + "-007-0010-0020-png";
+		String bmp = HASH + "-100-bmp";
+		String test = "/t/1000000/" + NOW + "/" + speedtestKey(1000000, NOW);
+		String alive = "/servercmd/still_alive//" + NOW + "/" + servercmdKey("still_alive", "", NOW);
+		String[] targets = {
+			"/h/" + FILE + "/" + args + "/x.jpg",
+			"/h/" + FILE + "/" + args,
+			"/h/" + FILE + "/" + args + "/",
+			"/h/" + FILE + "/" + args + "/a/b/c.jpg?x=1",
+			"/h/" + FILE + "/" + stamp + ";fileindex=123;xres=780/x.jpg",
+			"/h/" + FILE + "/xres=org;fileindex=7;" + stamp + "/x.jpg",
+			"/h/" + FILE + "/keystamp=0-0;" + args + ";fileindex=8/x.jpg",
+			"/h/" + FILE + "/" + args + ";keystamp=0-0/x.jpg",
+			"/h/" + FILE + "/" + args + ";;x;=;a=;=b/x.jpg",
+			"/h/" + FILE + "/" + args.replace("=", "%3d") + "/x.jpg",
+			"/h/" + FILE + "/" + args.replace("=", "%3D") + "/x.jpg",
+			"/h/" + loose + "/keystamp=" + keystamp(NOW, loose) + ";fileindex=7;xres=org/x.png",
+			"/h/" + bmp + "/keystamp=" + keystamp(NOW, bmp) + ";fileindex=7;xres=org/x.bmp",
+			"/h/" + bmp + "/" + args + "/x.bmp",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";xres=org/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=;xres=org/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=-7;xres=org/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7a;xres=org/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7;xres=ORG/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7;xres=org1/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7;xres=1org/x.jpg",
+			"/h/" + FILE + "/" + stamp + ";fileindex=7;xres=/x.jpg",
+			"/h/" + FILE + "/fileindex=7;xres=org/x.jpg",
+			"/h/" + FILE + "/keystamp=" + keystamp(NOW - 900, FILE) + ";fileindex=7;xres=org/x.jpg",
+			"/h/" + FILE + "//x.jpg",
+			"/h/" + FILE + "/",
+			"/h/" + FILE,
+			"/h/",
+			"/h",
+			"/H/" + FILE + "/" + args + "/x.jpg",
+			"h/" + FILE + "/" + args + "/x.jpg",
+			"//h/" + FILE + "/" + args + "/x.jpg",
+			test,
+			test + "/123456789",
+			test + "/",
+			"/t/+1000/" + NOW + "/" + speedtestKey(1000, NOW),
+			"/t/0/" + NOW + "/" + speedtestKey(0, NOW),
+			"/t/1000000/" + NOW + "/0000",
+			"/t/abc/" + NOW + "/" + speedtestKey(1000000, NOW),
+			"/t/1000000/abc/" + speedtestKey(1000000, NOW),
+			"/t/1000000/" + NOW,
+			"/t/",
+			"/t",
+			"/favicon.ico",
+			"/favicon.ico/",
+			"/favicon.ico/x",
+			"/favicon.ico?x",
+			"/robots.txt",
+			"/Robots.txt",
+			"/",
+			"",
+			"*",
+			"/x",
+			// 不是来自 RPC 服务器的 servercmd，签名再对也不行
+			alive,
+		};
+		for(String target : targets) {
+			route(target, false);
+		}
+
+		String proxyTest = "hostname=127.0.0.1;port=1;testsize=100;testcount=0;testtime=" + NOW + ";testkey=" + speedtestKey(100, NOW);
+		String[][] commands = {
+			{"still_alive", ""},
+			{"STILL_ALIVE", ""},
+			{"still_alive", "ignored=1"},
+			{"speed_test", ""},
+			{"speed_test", "testsize=2500"},
+			{"speed_test", "testsize=abc"},
+			{"refresh_settings", ""},
+			{"start_downloader", ""},
+			{"refresh_certs", ""},
+			{"no_such_command", ""},
+			{"threaded_proxy_test", ""},
+			{"threaded_proxy_test", proxyTest},
+			{"threaded_proxy_test", "protocol=https;" + proxyTest},
+			{"threaded_proxy_test", proxyTest.replace("port=1", "port=abc")},
+		};
+		for(String[] c : commands) {
+			route("/servercmd/" + c[0] + "/" + c[1] + "/" + NOW + "/" + servercmdKey(c[0], c[1], NOW), true);
+		}
+		route(alive + "/extra", true);
+		route(alive + "/", true);
+		// 签名针对还原之后的参数
+		route("/servercmd/speed_test/testsize%3d2500/" + NOW + "/" + servercmdKey("speed_test", "testsize=2500", NOW), true);
+		route("/servercmd/still_alive//" + NOW + "/0000", true);
+		route("/servercmd/still_alive//abc/" + servercmdKey("still_alive", "", NOW), true);
+		route("/servercmd/still_alive//" + NOW, true);
+		route("/servercmd", true);
+		route("/robots.txt", true);
 	}
 }

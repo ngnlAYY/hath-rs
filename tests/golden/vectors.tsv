@@ -138,3 +138,80 @@ response	FAIL_STARTUP_LOOP\ndetail	fail	FAIL_STARTUP_LOOP	0
 response	\n	null	NO_RESPONSE	0
 response	\n\n	null	NO_RESPONSE	0
 response	\nOK-1700000000-6cfe4ba55c7aa4533724608dc7e712909b2a802d	fail		0
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/x.jpg	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/a/b/c.jpg?x=1	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=123;xres=780/x.jpg	false	1700000000	srfetch 123;780;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/xres=org;fileindex=7;keystamp=1700000000-3030a40b6e/x.jpg	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=0-0;keystamp=1700000000-3030a40b6e;fileindex=7;xres=org;fileindex=8/x.jpg	false	1700000000	srfetch 8;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org;keystamp=0-0/x.jpg	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org;;x;=;a=;=b/x.jpg	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp%3d1700000000-3030a40b6e;fileindex%3d7;xres%3dorg/x.jpg	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp%3D1700000000-3030a40b6e;fileindex%3D7;xres%3Dorg/x.jpg	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-007-0010-0020-png/keystamp=1700000000-5ff088e0a9;fileindex=7;xres=org/x.png	false	1700000000	srfetch 7;org;0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-007-0010-0020-png	text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-100-bmp/keystamp=1700000000-5589218cae;fileindex=7;xres=org/x.bmp	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-100-bmp/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/x.bmp	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=-7;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7a;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=ORG/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org1/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=1org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/fileindex=7;xres=org/x.jpg	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1699999100-aadcd6e4a8;fileindex=7;xres=org/x.jpg	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg//x.jpg	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/h/	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/h	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/H/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	//h/0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg/keystamp=1700000000-3030a40b6e;fileindex=7;xres=org/x.jpg	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/t/1000000/1700000000/f5dd9124b829c74605c27321b5297d6119a433d4	false	1700000000		speedtest	200|1000000
+route	/t/1000000/1700000000/f5dd9124b829c74605c27321b5297d6119a433d4/123456789	false	1700000000		speedtest	200|1000000
+route	/t/1000000/1700000000/f5dd9124b829c74605c27321b5297d6119a433d4/	false	1700000000		speedtest	200|1000000
+route	/t/+1000/1700000000/07ee7eab4156532c21b474331abcd78c21a56b70	false	1700000000		speedtest	200|1000
+route	/t/0/1700000000/0306b9ad7e400e49b329e98738927251319c9294	false	1700000000		speedtest	200|0
+route	/t/1000000/1700000000/0000	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/t/abc/1700000000/f5dd9124b829c74605c27321b5297d6119a433d4	false	1700000000		exception	NumberFormatException
+route	/t/1000000/abc/f5dd9124b829c74605c27321b5297d6119a433d4	false	1700000000		exception	NumberFormatException
+route	/t/1000000/1700000000	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/t/	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/t	false	1700000000		text	400|text/html; charset=ISO-8859-1||An error has occurred. (400)
+route	/favicon.ico	false	1700000000		text	301|text/html; charset=ISO-8859-1|Location: https://e-hentai.org/favicon.ico\r\n|
+route	/favicon.ico/	false	1700000000		text	301|text/html; charset=ISO-8859-1|Location: https://e-hentai.org/favicon.ico\r\n|
+route	/favicon.ico/x	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/favicon.ico?x	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/robots.txt	false	1700000000		text	200|text/plain; charset=ISO-8859-1||User-agent: *\nDisallow: /
+route	/Robots.txt	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route		false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	*	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/x	false	1700000000		text	404|text/html; charset=ISO-8859-1||An error has occurred. (404)
+route	/servercmd/still_alive//1700000000/2aaf754604c4ba15086a6980339f44b94e228506	false	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/servercmd/still_alive//1700000000/2aaf754604c4ba15086a6980339f44b94e228506	true	1700000000		text	200|text/html; charset=ISO-8859-1||I feel FANTASTIC and I'm still alive
+route	/servercmd/STILL_ALIVE//1700000000/93f5ae284eb7f3708df3babca20a11435866c629	true	1700000000		text	200|text/html; charset=ISO-8859-1||I feel FANTASTIC and I'm still alive
+route	/servercmd/still_alive/ignored=1/1700000000/35408d47bfb28b79c1dd90e1862ecb22b28fe151	true	1700000000		text	200|text/html; charset=ISO-8859-1||I feel FANTASTIC and I'm still alive
+route	/servercmd/speed_test//1700000000/c369db845365f4c251f5a98a66f0b23491fae404	true	1700000000		speedtest	200|1000000
+route	/servercmd/speed_test/testsize=2500/1700000000/b43c2ff0615e7c67b32107fc34091a198abf99a2	true	1700000000		speedtest	200|2500
+route	/servercmd/speed_test/testsize=abc/1700000000/22b59ef11f72d9ac57d50a3cf556da90772b6774	true	1700000000		text	200|text/html; charset=ISO-8859-1||INVALID_COMMAND
+route	/servercmd/refresh_settings//1700000000/ec16af4ff43d29e673b2e28eba48ccab1595f9e6	true	1700000000	refresh_settings	text	200|text/html; charset=ISO-8859-1||
+route	/servercmd/start_downloader//1700000000/c48706815a47325fb8b2bdfd0aba9cf850d2a436	true	1700000000	start_downloader	text	200|text/html; charset=ISO-8859-1||
+route	/servercmd/refresh_certs//1700000000/f7470a36f48e49a3640c7f09085c6f0315fd138d	true	1700000000	refresh_certs	text	200|text/html; charset=ISO-8859-1||
+route	/servercmd/no_such_command//1700000000/5d4b22e206f086420e1577e67c81ada4a18f6a46	true	1700000000		text	200|text/html; charset=ISO-8859-1||INVALID_COMMAND
+route	/servercmd/threaded_proxy_test//1700000000/906daeb742d7c8c6d09578baa5a312a39e5222fb	true	1700000000		text	200|text/html; charset=ISO-8859-1||INVALID_COMMAND
+route	/servercmd/threaded_proxy_test/hostname=127.0.0.1;port=1;testsize=100;testcount=0;testtime=1700000000;testkey=13a95c6d263539ee25da0b7406fcdf6607be45b4/1700000000/98575023fc64e364f90286f10772fbe5809cadd3	true	1700000000		text	200|text/html; charset=ISO-8859-1||OK:0-0
+route	/servercmd/threaded_proxy_test/protocol=https;hostname=127.0.0.1;port=1;testsize=100;testcount=0;testtime=1700000000;testkey=13a95c6d263539ee25da0b7406fcdf6607be45b4/1700000000/88abc9aa3b838037b443d8465e8f515a7daee144	true	1700000000		text	200|text/html; charset=ISO-8859-1||OK:0-0
+route	/servercmd/threaded_proxy_test/hostname=127.0.0.1;port=abc;testsize=100;testcount=0;testtime=1700000000;testkey=13a95c6d263539ee25da0b7406fcdf6607be45b4/1700000000/bb58647c50d710fb968d52dd1e61ec402bb1e70c	true	1700000000		text	200|text/html; charset=ISO-8859-1||INVALID_COMMAND
+route	/servercmd/still_alive//1700000000/2aaf754604c4ba15086a6980339f44b94e228506/extra	true	1700000000		text	200|text/html; charset=ISO-8859-1||I feel FANTASTIC and I'm still alive
+route	/servercmd/still_alive//1700000000/2aaf754604c4ba15086a6980339f44b94e228506/	true	1700000000		text	200|text/html; charset=ISO-8859-1||I feel FANTASTIC and I'm still alive
+route	/servercmd/speed_test/testsize%3d2500/1700000000/b43c2ff0615e7c67b32107fc34091a198abf99a2	true	1700000000		speedtest	200|2500
+route	/servercmd/still_alive//1700000000/0000	true	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/servercmd/still_alive//abc/2aaf754604c4ba15086a6980339f44b94e228506	true	1700000000		exception	NumberFormatException
+route	/servercmd/still_alive//1700000000	true	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/servercmd	true	1700000000		text	403|text/html; charset=ISO-8859-1||An error has occurred. (403)
+route	/robots.txt	true	1700000000		text	200|text/plain; charset=ISO-8859-1||User-agent: *\nDisallow: /

@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use hath_rs::hvfile::HvFile;
+use hath_rs::request::{Command, Route, route};
 use hath_rs::rpc::{RpcError, parse_response};
 use hath_rs::settings::{ApplyError, Settings};
 use hath_rs::sign::Credentials;
@@ -124,6 +125,71 @@ fn rpc_response_matches_java() {
             other => panic!("unexpected vector {other:?}"),
         };
         assert_eq!(parse_response(&body, &credentials), expected, "{body:?}");
+    }
+}
+
+/// 把官方客户端对一个请求的处理换算成 hath-rs 的 Route。
+/// calls 是官方代码交给客户端其余部分的调用，kind 和 detail 是它最终的响应。
+fn official_route(target: &str, calls: &str, kind: &str, detail: &str) -> Route {
+    if let Some(args) = calls.strip_prefix("srfetch ") {
+        let args: Vec<&str> = args.split(';').collect();
+        return Route::File {
+            file: HvFile::parse(args[2]).expect("官方只为合规的 fileid 向上游取文件"),
+            fileindex: args[0].to_owned(),
+            xres: args[1].to_owned(),
+        };
+    }
+    let fields: Vec<&str> = detail.splitn(4, '|').collect();
+    match (calls, kind) {
+        ("refresh_settings", "text") => Route::Command(Command::RefreshSettings),
+        ("start_downloader", "text") => Route::Command(Command::StartDownloader),
+        ("refresh_certs", "text") => Route::Command(Command::RefreshCerts),
+        // 官方客户端解析数字失败时不发响应就断开连接；hath-rs 回绝这个请求
+        ("", "exception") => Route::Reject(403),
+        ("", "speedtest") => {
+            let size = fields[1].parse().unwrap();
+            if target.starts_with("/servercmd/") {
+                Route::Command(Command::SpeedTest(size))
+            } else {
+                Route::SpeedTest(size)
+            }
+        }
+        ("", "text") => {
+            let status: u16 = fields[0].parse().unwrap();
+            match unescape(fields[3]).as_str() {
+                "I feel FANTASTIC and I'm still alive" => Route::Command(Command::StillAlive),
+                "INVALID_COMMAND" => Route::Command(Command::Invalid),
+                "User-agent: *\nDisallow: /" => Route::Robots,
+                "" if status == 301 => Route::Favicon,
+                body if body == format!("An error has occurred. ({status})") => {
+                    Route::Reject(status)
+                }
+                body => panic!("unexpected response {body:?} to {target:?}"),
+            }
+        }
+        other => panic!("unexpected vector {other:?} for {target:?}"),
+    }
+}
+
+#[test]
+fn route_matches_java() {
+    let credentials = credentials();
+    for row in vectors("route") {
+        let (target, from_rpc_server) = (row[0], row[1] == "true");
+        let actual = route(
+            target,
+            from_rpc_server,
+            &credentials,
+            row[2].parse().unwrap(),
+        );
+        if row[5].ends_with("|OK:0-0") {
+            // 一份都不取的测速：官方照常执行，汇报 0 次成功
+            let proxy_test = matches!(actual, Route::Command(Command::ProxyTest(_)));
+            assert!(proxy_test, "{target:?} gave {actual:?}");
+        } else {
+            let expected = official_route(target, row[3], row[4], row[5]);
+            assert_eq!(actual, expected, "{target:?}");
+        }
     }
 }
 

@@ -7,6 +7,7 @@ pub mod cache;
 pub mod cli;
 pub mod hvfile;
 pub mod login;
+pub mod request;
 pub mod rpc;
 pub mod settings;
 pub mod sign;
