@@ -1,4 +1,4 @@
-//! UPnP IGD 里用得到的那一点：在局域网里找到路由器，请它把 WAN 口上的一个 TCP 端口转给本机。
+//! UPnP IGD 里用得到的那一点：在局域网里找到路由器，请它把 WAN 口上的一个端口转给本机。
 
 mod description;
 mod http;
@@ -15,6 +15,7 @@ use tracing::info;
 use self::description::Endpoint;
 pub(crate) use self::ssdp::GROUP as SEARCH_GROUP;
 use self::ssdp::Search;
+use crate::forward::Protocol;
 
 /// 路由器记在映射上的名字。
 const DESCRIPTION: &str = "hath-rs";
@@ -41,11 +42,12 @@ struct Fault {
     reason: String,
 }
 
-/// 找到路由器，请它把 WAN 口上的 TCP 端口 port 转给本机的同一个端口，为期 lifetime 秒。
+/// 找到路由器，请它把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。
 /// 搜索发往 targets，答复等 wait 这么久。
 pub(crate) async fn open(
     targets: &[SocketAddrV4],
     wait: Duration,
+    protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
@@ -54,7 +56,7 @@ pub(crate) async fn open(
         .map_err(|error| format!("could not search the local network: {error}"))?;
     let mut failure = "no router answered the search".to_owned();
     while let Some((host, path)) = search.next().await {
-        match open_at(host, &path, port, lifetime).await {
+        match open_at(host, &path, protocol, port, lifetime).await {
             Ok(service) => return Ok(service),
             Err(reason) => failure = reason,
         }
@@ -66,6 +68,7 @@ pub(crate) async fn open(
 async fn open_at(
     host: SocketAddrV4,
     path: &str,
+    protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
@@ -81,7 +84,7 @@ async fn open_at(
     let mut failure = format!("the device at {} does not map ports", host.ip());
     for endpoint in description::endpoints(&description, host, path) {
         let mut service = Service { endpoint, client, permanent: false };
-        match service.map(port, lifetime).await {
+        match service.map(protocol, port, lifetime).await {
             Ok(()) => return Ok(service),
             Err(reason) => failure = reason,
         }
@@ -107,16 +110,21 @@ impl Service {
     }
 
     /// 建立转发；已经有了就是续期。
-    pub(crate) async fn map(&mut self, port: u16, lifetime: u32) -> Result<(), String> {
+    pub(crate) async fn map(
+        &mut self,
+        protocol: Protocol,
+        port: u16,
+        lifetime: u32,
+    ) -> Result<(), String> {
         let lease = if self.permanent { 0 } else { lifetime };
-        let added = match self.add(port, lease).await {
+        let added = match self.add(protocol, port, lease).await {
             Err(Fault { code: Some(ONLY_PERMANENT), .. }) if !self.permanent => {
                 info!(
                     "The router at {} only keeps port mappings that never expire; this one stays behind if the client is killed",
                     self.router()
                 );
                 self.permanent = true;
-                self.add(port, 0).await
+                self.add(protocol, port, 0).await
             }
             added => added,
         };
@@ -124,17 +132,17 @@ impl Service {
     }
 
     /// 撤销转发。
-    pub(crate) async fn unmap(&self, port: u16) -> Result<(), String> {
+    pub(crate) async fn unmap(&self, protocol: Protocol, port: u16) -> Result<(), String> {
         let arguments = format!(
-            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol>"
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol>"
         );
         self.invoke("DeletePortMapping", &arguments).await.map_err(|fault| fault.reason)
     }
 
     /// 请路由器记下这条转发；lease 是租期的秒数，0 表示不过期。
-    async fn add(&self, port: u16, lease: u32) -> Result<(), Fault> {
+    async fn add(&self, protocol: Protocol, port: u16, lease: u32) -> Result<(), Fault> {
         let arguments = format!(
-            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
             self.client
         );
         self.invoke("AddPortMapping", &arguments).await

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hath_nat::{Forward, ForwardConfig};
+use hath_nat::{Forward, ForwardConfig, Protocol};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
@@ -56,6 +56,8 @@ type Request = (u16, u16, u32);
 struct Gateway {
     address: SocketAddrV4,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// 各个请求的操作码。
+    operations: Arc<Mutex<Vec<u8>>>,
     /// 答复里的结果码；0 是照办。
     result: Arc<AtomicU16>,
 }
@@ -63,6 +65,10 @@ struct Gateway {
 impl Gateway {
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn operations(&self) -> Vec<u8> {
+        self.operations.lock().unwrap().clone()
     }
 }
 
@@ -78,21 +84,25 @@ async fn gateway(skew: u16) -> Gateway {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = local_v4(socket.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let operations = Arc::new(Mutex::new(Vec::new()));
     let result = Arc::new(AtomicU16::new(0));
-    let (seen, verdict) = (requests.clone(), result.clone());
+    let (seen, asked, verdict) = (requests.clone(), operations.clone(), result.clone());
     tokio::spawn(async move {
         loop {
             let mut request = [0; 64];
             let (length, from) = socket.recv_from(&mut request).await.unwrap();
-            assert_eq!(request[..length][..4], [0, 2, 0, 0]);
+            let [0, operation, 0, 0, ..] = request else {
+                panic!("not a mapping request: {:?}", &request[..length]);
+            };
             assert_eq!(length, 12);
+            asked.lock().unwrap().push(operation);
             let internal = u16::from_be_bytes([request[4], request[5]]);
             let external = u16::from_be_bytes([request[6], request[7]]);
             let lifetime = u32::from_be_bytes([request[8], request[9], request[10], request[11]]);
             seen.lock().unwrap().push((internal, external, lifetime));
 
             let granted = if lifetime == 0 { 0 } else { external + skew };
-            let mut reply = vec![0, 130];
+            let mut reply = vec![0, 128 + operation];
             reply.extend(verdict.load(Ordering::Relaxed).to_be_bytes());
             reply.extend([0, 0, 0, 1]);
             reply.extend(internal.to_be_bytes());
@@ -101,7 +111,7 @@ async fn gateway(skew: u16) -> Gateway {
             socket.send_to(&reply, from).await.unwrap();
         }
     });
-    Gateway { address, requests, result }
+    Gateway { address, requests, operations, result }
 }
 
 /// 一个收得到包、但是从不答复的地址。套接字要留着，地址才一直有人占着。
@@ -232,6 +242,7 @@ fn argument<'a>(body: &'a str, name: &str) -> &'a str {
 
 fn config(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration) -> ForwardConfig {
     ForwardConfig {
+        protocol: Protocol::Tcp,
         port: PORT,
         natpmp_gateway: Some(gateway),
         upnp_search: Some(search),
@@ -267,7 +278,33 @@ async fn the_gateway_is_asked_first_and_the_forwarding_is_withdrawn_on_close() {
 
     forward.close().await;
     assert_eq!(gateway.requests(), [(PORT, PORT, 10_800), (PORT, 0, 0)]);
+    // 要的是 TCP 的端口
+    assert_eq!(gateway.operations(), [2, 2]);
     assert_eq!(router.calls(), []);
+}
+
+#[tokio::test]
+async fn a_udp_port_is_asked_for_as_such() {
+    let gateway = gateway(0).await;
+    let router = router(false).await;
+    let udp =
+        ForwardConfig { protocol: Protocol::Udp, ..config(gateway.address, router.search, SLOW) };
+
+    established(udp.clone()).await.close().await;
+    assert_eq!(gateway.requests(), [(PORT, PORT, 10_800), (PORT, 0, 0)]);
+    assert_eq!(gateway.operations(), [1, 1]);
+
+    // 经 UPnP 也一样
+    gateway.result.store(2, Ordering::Relaxed);
+    established(udp).await.close().await;
+    let protocols: Vec<_> = router
+        .calls()
+        .iter()
+        .map(|(action, body)| (action.clone(), argument(body, "NewProtocol").to_owned()))
+        .collect();
+    let expected = [("AddPortMapping", "UDP"), ("DeletePortMapping", "UDP")]
+        .map(|(action, protocol)| (action.to_owned(), protocol.to_owned()));
+    assert_eq!(protocols, expected);
 }
 
 #[tokio::test]

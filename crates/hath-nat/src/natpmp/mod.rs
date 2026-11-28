@@ -1,4 +1,4 @@
-//! NAT-PMP（RFC 6886）里用得到的那一点：请网关把它 WAN 口上的一个 TCP 端口转给本机。
+//! NAT-PMP（RFC 6886）里用得到的那一点：请网关把它 WAN 口上的一个端口转给本机。
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -7,53 +7,72 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+use crate::forward::Protocol;
+
 /// 网关在这个 UDP 端口上听请求。
 pub(crate) const PORT: u16 = 5351;
 
 const VERSION: u8 = 0;
-/// “映射 TCP 端口”的操作码；答复里的操作码是它加上 REPLY。
-const MAP_TCP: u8 = 2;
+/// 答复里的操作码是请求里的加上它。
 const REPLY: u8 = 0x80;
+
+/// “映射这种协议的端口”的操作码。
+fn operation(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Udp => 1,
+        Protocol::Tcp => 2,
+    }
+}
 
 /// 头一次等答复等这么久，之后每次加倍，与 RFC 6886 一样。只是不像它那样重发九次：
 /// 这里还要靠它判断网关到底懂不懂 NAT-PMP，等不了一分钟。
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const ATTEMPTS: u32 = 3;
 
-/// 请 gateway 把 WAN 口上的 TCP 端口 port 转给本机的同一个端口，为期 lifetime 秒。
-pub(crate) async fn map(gateway: SocketAddrV4, port: u16, lifetime: u32) -> Result<(), String> {
-    let external = ask(gateway, port, port, lifetime).await?;
+/// 请 gateway 把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。
+pub(crate) async fn map(
+    gateway: SocketAddrV4,
+    protocol: Protocol,
+    port: u16,
+    lifetime: u32,
+) -> Result<(), String> {
+    let external = ask(gateway, operation(protocol), port, port, lifetime).await?;
     if external == port {
         return Ok(());
     }
     // 网关可以改派别的端口，可是连进来的人只认说好的那一个：改派的用不上，退掉
-    let _ = unmap(gateway, port).await;
+    let _ = unmap(gateway, protocol, port).await;
     Err(format!("the gateway offered port {external} instead"))
 }
 
 /// 撤销 map 建立的转发。
-pub(crate) async fn unmap(gateway: SocketAddrV4, port: u16) -> Result<(), String> {
+pub(crate) async fn unmap(
+    gateway: SocketAddrV4,
+    protocol: Protocol,
+    port: u16,
+) -> Result<(), String> {
     // 外部端口和租期都填 0 就是撤销
-    ask(gateway, port, 0, 0).await.map(drop)
+    ask(gateway, operation(protocol), port, 0, 0).await.map(drop)
 }
 
-/// 发一个映射请求，返回网关派的外部端口。
+/// 发一个操作码是 operation 的映射请求，返回网关派的外部端口。
 async fn ask(
     gateway: SocketAddrV4,
+    operation: u8,
     internal: u16,
     external: u16,
     lifetime: u32,
 ) -> Result<u16, String> {
-    let reply = exchange(gateway, &request(internal, external, lifetime))
+    let reply = exchange(gateway, &request(operation, internal, external, lifetime))
         .await
         .map_err(|error| format!("no answer from {gateway}: {error}"))?;
-    granted_port(&reply, internal)
+    granted_port(&reply, operation, internal)
 }
 
-fn request(internal: u16, external: u16, lifetime: u32) -> [u8; 12] {
+fn request(operation: u8, internal: u16, external: u16, lifetime: u32) -> [u8; 12] {
     let mut message = [0; 12];
     message[0] = VERSION;
-    message[1] = MAP_TCP;
+    message[1] = operation;
     // 第 2、3 字节保留
     message[4..6].copy_from_slice(&internal.to_be_bytes());
     message[6..8].copy_from_slice(&external.to_be_bytes());
@@ -78,13 +97,14 @@ async fn exchange(gateway: SocketAddrV4, request: &[u8]) -> io::Result<Vec<u8>> 
     Err(io::ErrorKind::TimedOut.into())
 }
 
-/// 答复里网关派的外部端口。网关拒绝了、或者答复对不上请求，返回原因。
-fn granted_port(reply: &[u8], internal: u16) -> Result<u16, String> {
-    let &[VERSION, operation, r0, r1, ref rest @ ..] = reply else {
+/// 答复里网关派的外部端口；operation 是请求的操作码。网关拒绝了、或者答复对不上请求，
+/// 返回原因。
+fn granted_port(reply: &[u8], operation: u8, internal: u16) -> Result<u16, String> {
+    let &[VERSION, answered, r0, r1, ref rest @ ..] = reply else {
         return Err("the answer is not NAT-PMP".to_owned());
     };
-    if operation != REPLY | MAP_TCP {
-        return Err("the answer is not for a TCP mapping request".to_owned());
+    if answered != REPLY | operation {
+        return Err("the answer is not for this mapping request".to_owned());
     }
     let result = u16::from_be_bytes([r0, r1]);
     if result != 0 {
@@ -116,23 +136,31 @@ fn refusal(result: u16) -> String {
 mod tests {
     use super::*;
 
+    const TCP: u8 = 2;
+    const UDP: u8 = 1;
+
     #[test]
     fn a_mapping_request_follows_the_rfc_layout() {
-        assert_eq!(request(4443, 4443, 180), [0, 2, 0, 0, 0x11, 0x5B, 0x11, 0x5B, 0, 0, 0, 180]);
-        assert_eq!(request(4443, 0, 0), [0, 2, 0, 0, 0x11, 0x5B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((operation(Protocol::Tcp), operation(Protocol::Udp)), (TCP, UDP));
+        let asked = request(TCP, 4443, 4443, 180);
+        assert_eq!(asked, [0, 2, 0, 0, 0x11, 0x5B, 0x11, 0x5B, 0, 0, 0, 180]);
+        assert_eq!(request(TCP, 4443, 0, 0), [0, 2, 0, 0, 0x11, 0x5B, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(request(UDP, 4443, 0, 0), [0, 1, 0, 0, 0x11, 0x5B, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
     fn the_granted_port_is_read_from_a_success_answer() {
         let reply = [0, 130, 0, 0, 0, 1, 2, 3, 0x11, 0x5B, 0x22, 0xB8, 0, 0, 0, 180];
-        assert_eq!(granted_port(&reply, 4443), Ok(8888));
-        assert!(granted_port(&reply, 4444).is_err());
-        assert!(granted_port(&reply[..15], 4443).is_err());
+        assert_eq!(granted_port(&reply, TCP, 4443), Ok(8888));
+        assert!(granted_port(&reply, TCP, 4444).is_err());
+        assert!(granted_port(&reply[..15], TCP, 4443).is_err());
+        // 问的是 UDP 的端口，答的却是 TCP 的
+        assert!(granted_port(&reply, UDP, 4443).is_err());
     }
 
     #[test]
     fn a_refusal_may_be_cut_short_after_the_result_code() {
-        let refused = granted_port(&[0, 130, 0, 2, 0, 1, 2, 3], 4443).unwrap_err();
+        let refused = granted_port(&[0, 130, 0, 2, 0, 1, 2, 3], TCP, 4443).unwrap_err();
         assert!(refused.contains("not authorized"), "{refused}");
     }
 
@@ -140,7 +168,7 @@ mod tests {
     fn other_answers_are_not_taken_for_a_grant() {
         // 问外部地址的答复、别的版本、空包
         for reply in [&[0, 128, 0, 0, 0, 1, 2, 3, 203, 0, 113, 7][..], &[2, 130, 0, 0], &[]] {
-            assert!(granted_port(reply, 4443).is_err(), "{reply:?}");
+            assert!(granted_port(reply, TCP, 4443).is_err(), "{reply:?}");
         }
     }
 }

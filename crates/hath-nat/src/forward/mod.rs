@@ -1,4 +1,4 @@
-//! 请路由器把它 WAN 口上的一个 TCP 端口转给本机，并且一直续着。先用 NAT-PMP 问默认网关，
+//! 请路由器把它 WAN 口上的一个端口转给本机，并且一直续着。先用 NAT-PMP 问默认网关，
 //! 不成再用 UPnP 在局域网里找路由器。
 
 use std::convert::Infallible;
@@ -18,10 +18,30 @@ use crate::gateway;
 use crate::natpmp;
 use crate::upnp::{self, Service};
 
+/// 端口是哪一种协议的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// TCP 的端口。
+    Tcp,
+    /// UDP 的端口。
+    Udp,
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        })
+    }
+}
+
 /// 请路由器转发端口时的各项设定。
 #[derive(Debug, Clone)]
 pub struct ForwardConfig {
-    /// 要转进来的 TCP 端口：路由器 WAN 口上的，和本机上的，是同一个号。
+    /// 要转进来的端口是哪一种协议的。
+    pub protocol: Protocol,
+    /// 要转进来的端口：路由器 WAN 口上的，和本机上的，是同一个号。
     pub port: u16,
     /// NAT-PMP 的请求发往哪里；None 表示默认网关。
     pub natpmp_gateway: Option<SocketAddrV4>,
@@ -37,6 +57,7 @@ pub struct ForwardConfig {
 impl Default for ForwardConfig {
     fn default() -> Self {
         Self {
+            protocol: Protocol::Tcp,
             port: 0,
             natpmp_gateway: None,
             upnp_search: None,
@@ -83,7 +104,8 @@ impl Forward {
     pub async fn open(config: ForwardConfig) -> (Self, Result<(), ForwardError>) {
         let (route, outcome) = match Route::open(&config).await {
             Ok(route) => {
-                info!("The router at {route} forwards TCP port {} to this machine", config.port);
+                let ForwardConfig { protocol, port, .. } = config;
+                info!("The router at {route} forwards {protocol} port {port} to this machine");
                 (Some(route), Ok(()))
             }
             Err(error) => (None, Err(error)),
@@ -110,19 +132,19 @@ enum Route {
 impl Route {
     /// 建立转发：两种协议挨个试。
     async fn open(config: &ForwardConfig) -> Result<Self, ForwardError> {
-        let (port, lifetime) = (config.port, config.lifetime());
+        let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
         let gateway = gateway::default_gateway();
         let natpmp_gateway =
             config.natpmp_gateway.or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
         let natpmp = match natpmp_gateway {
-            Some(gateway) => match natpmp::map(gateway, port, lifetime).await {
+            Some(gateway) => match natpmp::map(gateway, protocol, port, lifetime).await {
                 Ok(()) => return Ok(Self::NatPmp(gateway)),
                 Err(reason) => reason,
             },
             None => "this machine has no default gateway".to_owned(),
         };
         let targets = search_targets(config.upnp_search, gateway);
-        match upnp::open(&targets, config.upnp_search_wait, port, lifetime).await {
+        match upnp::open(&targets, config.upnp_search_wait, protocol, port, lifetime).await {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
         }
@@ -130,17 +152,18 @@ impl Route {
 
     /// 给转发续期。
     async fn renew(&mut self, config: &ForwardConfig) -> Result<(), String> {
+        let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
         match self {
-            Self::NatPmp(gateway) => natpmp::map(*gateway, config.port, config.lifetime()).await,
-            Self::Upnp(service) => service.map(config.port, config.lifetime()).await,
+            Self::NatPmp(gateway) => natpmp::map(*gateway, protocol, port, lifetime).await,
+            Self::Upnp(service) => service.map(protocol, port, lifetime).await,
         }
     }
 
     /// 撤销转发。
-    async fn close(&self, port: u16) -> Result<(), String> {
+    async fn close(&self, protocol: Protocol, port: u16) -> Result<(), String> {
         match self {
-            Self::NatPmp(gateway) => natpmp::unmap(*gateway, port).await,
-            Self::Upnp(service) => service.unmap(port).await,
+            Self::NatPmp(gateway) => natpmp::unmap(*gateway, protocol, port).await,
+            Self::Upnp(service) => service.unmap(protocol, port).await,
         }
     }
 }
@@ -187,23 +210,26 @@ impl Keeper {
                 _ = due.tick() => self.renew().await,
             }
         }
-        let (port, Some(route)) = (self.config.port, &self.route) else {
+        let (ForwardConfig { protocol, port, .. }, Some(route)) = (&self.config, &self.route)
+        else {
             return;
         };
-        info!("Withdrawing the forwarding of port {port} from the router at {route}...");
-        if let Err(error) = route.close(port).await {
-            warn!("Could not withdraw the forwarding of port {port} from the router: {error}");
+        info!("Withdrawing the forwarding of {protocol} port {port} from the router at {route}...");
+        if let Err(error) = route.close(*protocol, *port).await {
+            warn!(
+                "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
+            );
         }
     }
 
     /// 手上有转发就续期；没有，或者续不上，就从头再找一遍路由器。
     async fn renew(&mut self) {
-        let port = self.config.port;
+        let (protocol, port) = (self.config.protocol, self.config.port);
         if let Some(route) = &mut self.route {
             match route.renew(&self.config).await {
                 Ok(()) => {
                     if mem::take(&mut self.failing) {
-                        info!("The router forwards port {port} again");
+                        info!("The router forwards {protocol} port {port} again");
                     }
                     return;
                 }
@@ -213,13 +239,15 @@ impl Keeper {
         }
         match Route::open(&self.config).await {
             Ok(route) => {
-                info!("The router at {route} now forwards TCP port {port} to this machine");
+                info!("The router at {route} now forwards {protocol} port {port} to this machine");
                 self.route = Some(route);
                 self.failing = false;
             }
             Err(error) => {
                 if !mem::replace(&mut self.failing, true) {
-                    warn!("The router no longer forwards port {port} ({error}); will keep trying");
+                    warn!(
+                        "The router no longer forwards {protocol} port {port} ({error}); will keep trying"
+                    );
                 }
             }
         }

@@ -19,5 +19,5 @@ mod shared_port;
 mod stun;
 mod upnp;
 
-pub use forward::{Forward, ForwardConfig, ForwardError};
+pub use forward::{Forward, ForwardConfig, ForwardError, Protocol};
 pub use hole::{Hole, HoleConfig, PunchError};
