@@ -10,12 +10,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use hath_protocol::hvfile::{HvFile, is_lower_hex};
+use hath_protocol::settings::Settings;
 use parking_lot::Mutex;
 use sha1::{Digest, Sha1};
 use tracing::{debug, info, warn};
-
-use crate::hvfile::{HvFile, is_lower_hex};
-use crate::settings::Settings;
 
 /// 最近访问表的格数：哈希的第 5 到第 9 位十六进制数共有 2^20 种取值。
 const LRU_SLOTS: usize = 1 << 20;

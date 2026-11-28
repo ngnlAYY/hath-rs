@@ -4,11 +4,11 @@
 
 use std::path::Path;
 
-use hath_rs::hvfile::HvFile;
-use hath_rs::request::{Command, Route, route};
-use hath_rs::rpc::{RpcError, parse_response};
-use hath_rs::settings::{ApplyError, Settings};
-use hath_rs::sign::Credentials;
+use hath_protocol::hvfile::HvFile;
+use hath_protocol::request::{Command, Route, route};
+use hath_protocol::rpc::{RpcError, parse_response};
+use hath_protocol::settings::{ApplyError, Settings};
+use hath_protocol::sign::Credentials;
 
 const VECTORS: &str = include_str!("golden/vectors.tsv");
 

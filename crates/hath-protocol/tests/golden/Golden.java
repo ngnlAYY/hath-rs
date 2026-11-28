@@ -28,8 +28,8 @@ import java.util.regex.Pattern;
 // 接受与否的判定全部来自官方的 HTTPResponse.parseRequest，而不是这里重写的逻辑。
 //
 // 在一个空目录里运行（官方代码会在当前目录创建 data、log、cache 等目录）：
-//   javac -nowarn -d classes <官方源码>/src/hath/base/*.java <本仓库>/tests/golden/Golden.java
-//   java -cp classes Golden <本仓库>/tests/golden/vectors.tsv
+//   javac -nowarn -d classes <官方源码>/src/hath/base/*.java <本仓库>/crates/hath-protocol/tests/golden/Golden.java
+//   java -cp classes Golden <本仓库>/crates/hath-protocol/tests/golden/vectors.tsv
 public class Golden {
 	static final int CID = 12345;
 	static final String KEY = "abcdefghij0123456789";
@@ -342,7 +342,7 @@ public class Golden {
 	}
 
 	// 让官方的 ServerResponse 经过一次真实的 HTTP 往返，解析构造出来的响应体。
-	// 不包含空响应体：官方把它当作失败码为空串的 FAIL，hath-rs 则视为没有响应（见 src/rpc.rs 的测试）
+	// 不包含空响应体：官方把它当作失败码为空串的 FAIL，hath-rs 则视为没有响应（见 src/rpc/mod.rs 的测试）
 	static void responses() throws Exception {
 		final byte[][] body = new byte[1][];
 		HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);

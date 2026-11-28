@@ -1,0 +1,13 @@
+[package]
+name = "hath-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hath-protocol.workspace = true
+p12.workspace = true
+rustls.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

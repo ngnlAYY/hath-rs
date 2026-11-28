@@ -45,7 +45,7 @@ impl Credentials {
     }
 
     /// 密钥本身：服务器用它加密下发的证书。
-    pub(crate) fn key(&self) -> &str {
+    pub fn key(&self) -> &str {
         &self.key
     }
 

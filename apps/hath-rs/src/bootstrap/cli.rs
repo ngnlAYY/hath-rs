@@ -2,9 +2,8 @@
 
 use std::path::PathBuf;
 
+use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
-
-use crate::settings::{ApplyError, Settings, setting_key};
 
 pub const HELP: &str = "\
 Usage: hath-rs [--option=value]...

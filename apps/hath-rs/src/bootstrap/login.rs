@@ -4,9 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::{env, fs};
 
+use hath_protocol::sign::Credentials;
 use tracing::{info, warn};
-
-use crate::sign::Credentials;
 
 /// 数据目录里保存凭据的文件名，与官方客户端相同。
 pub const CLIENT_LOGIN_FILENAME: &str = "client_login";

@@ -178,7 +178,7 @@ impl Settings {
 }
 
 /// 设置名的规范形式：小写，连字符换成下划线。
-pub(crate) fn setting_key(key: &str) -> String {
+pub fn setting_key(key: &str) -> String {
     key.to_ascii_lowercase().replace('-', "_")
 }
 

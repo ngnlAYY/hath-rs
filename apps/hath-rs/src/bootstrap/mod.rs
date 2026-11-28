@@ -1,36 +1,17 @@
+//! 启动流程：读取命令行和凭据，然后联系服务器。
+
+pub mod cli;
+mod login;
+
 use std::error::Error;
-use std::io::IsTerminal;
-use std::process::ExitCode;
 use std::sync::Arc;
 
+use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
+use hath_rpc::RpcClient;
 use parking_lot::RwLock;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
-use hath_rs::rpc::RpcClient;
-use hath_rs::{CLIENT_BUILD, CLIENT_VERSION, cli, login};
-
-#[tokio::main]
-async fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help") {
-        print!("{}", cli::HELP);
-        return ExitCode::SUCCESS;
-    }
-
-    tracing_subscriber::fmt()
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
-
-    match run(args).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            error!("{error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+pub async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     info!(
         "Hentai@Home {CLIENT_VERSION} (Build {CLIENT_BUILD}) [hath-rs {}] starting up",
         env!("CARGO_PKG_VERSION")

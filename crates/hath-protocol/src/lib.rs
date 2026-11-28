@@ -1,13 +1,8 @@
-//! Hentai@Home 客户端的 Rust 重写。
+//! Hentai@Home 协议里不涉及 I/O 的部分：文件标识、签名、设置、入站请求和 RPC 答复的解析。
 //!
-//! 协议行为以官方 Java 客户端 1.6.6 (Build 181) 为准；本项目由其源码衍生
-//! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
+//! 每一项都必须与官方 Java 客户端 1.6.6 (Build 181) 一致，由 tests/golden.rs 逐条对照。
 
-pub mod cache;
-pub mod cert;
-pub mod cli;
 pub mod hvfile;
-pub mod login;
 pub mod request;
 pub mod rpc;
 pub mod settings;

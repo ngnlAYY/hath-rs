@@ -4,9 +4,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hath_rs::rpc::{RpcClient, RpcError};
-use hath_rs::settings::{Settings, unix_now};
-use hath_rs::sign::{Credentials, sha1_hex};
+use hath_protocol::rpc::RpcError;
+use hath_protocol::settings::{Settings, unix_now};
+use hath_protocol::sign::{Credentials, sha1_hex};
+use hath_rpc::RpcClient;
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

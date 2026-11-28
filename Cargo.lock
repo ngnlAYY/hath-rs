@@ -356,17 +356,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "hath-rs"
+name = "hath-cache"
+version = "0.1.0"
+dependencies = [
+ "hath-protocol",
+ "hex",
+ "parking_lot",
+ "sha1 0.11.0",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "hath-http"
+version = "0.1.0"
+dependencies = [
+ "hath-protocol",
+ "p12",
+ "rcgen",
+ "rustls",
+]
+
+[[package]]
+name = "hath-protocol"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "sha1 0.11.0",
+]
+
+[[package]]
+name = "hath-rpc"
 version = "0.1.0"
 dependencies = [
  "fastrand",
- "hex",
- "p12",
+ "hath-protocol",
  "parking_lot",
- "rcgen",
  "reqwest",
- "rustls",
- "sha1 0.11.0",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "hath-rs"
+version = "0.1.0"
+dependencies = [
+ "hath-protocol",
+ "hath-rpc",
+ "parking_lot",
  "tempfile",
  "tokio",
  "tracing",

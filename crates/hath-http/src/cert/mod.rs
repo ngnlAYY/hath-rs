@@ -3,11 +3,10 @@
 use std::error::Error;
 use std::fmt;
 
+use hath_protocol::sign::Credentials;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
-
-use crate::sign::Credentials;
 
 #[derive(Debug)]
 pub enum CertError {

@@ -1,0 +1,15 @@
+[package]
+name = "hath-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hath-protocol.workspace = true
+parking_lot.workspace = true
+sha1.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+tempfile.workspace = true

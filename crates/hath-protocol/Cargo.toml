@@ -1,0 +1,9 @@
+[package]
+name = "hath-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+sha1.workspace = true
