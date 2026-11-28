@@ -39,6 +39,10 @@ Network:
   --disable-download-bwm     Do not limit the gallery download speed
   --disable-server-header    Do not send the Server header, by which scanners
                              would tell that this is an H@H client
+  --sni-strict               Show the certificate only to those who ask for a
+                             name on it, so that scanners trying the bare
+                             address do not see whose it is. May turn away
+                             visitors that would otherwise have been served
   --enable-metrics           Answer /metrics on the same port with the client's
                              counters in the OpenMetrics format, for Prometheus
   --proxy=URL                Fetch files from upstream through this proxy:
@@ -133,6 +137,8 @@ pub struct Options {
     pub dscp: u8,
     /// 响应里不带 Server 头。
     pub disable_server_header: bool,
+    /// 证书只出示给要对了名字的对端。
+    pub sni_strict: bool,
     /// 谁来要 /metrics 就把读数给谁。
     pub enable_metrics: bool,
     /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
@@ -168,6 +174,7 @@ impl Default for Options {
             host: None,
             dscp: 0,
             disable_server_header: false,
+            sni_strict: false,
             enable_metrics: false,
             rescan_cache: false,
             force_background_scan: false,
@@ -207,6 +214,7 @@ impl Options {
             }
             "host" => self.host = Some(value.parse().map_err(|_| ApplyError::Invalid)?),
             "disable_server_header" => self.disable_server_header = value == "true",
+            "sni_strict" => self.sni_strict = value == "true",
             "enable_metrics" => self.enable_metrics = value == "true",
             "rescan_cache" => self.rescan_cache = value == "true",
             "force_background_scan" => self.force_background_scan = value == "true",
@@ -465,6 +473,13 @@ mod tests {
         assert!(!enabled(&[]));
         assert!(enabled(&["--enable-metrics"]));
         assert!(!enabled(&["--enable_metrics=false"]));
+    }
+
+    #[test]
+    fn the_certificate_is_shown_to_everyone_unless_told_otherwise() {
+        let strict = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.sni_strict;
+        assert!(!strict(&[]));
+        assert!(strict(&["--sni-strict"]));
     }
 
     #[test]

@@ -52,6 +52,15 @@ pub(crate) struct Gate {
     flood: Mutex<FloodControl>,
 }
 
+/// 一条连接进不来的缘由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// 还在启动，或者连接已经够多了。
+    Busy,
+    /// 这个地址连得太勤。
+    Flood,
+}
+
 /// 一条被接受的连接；丢弃时把它从连接数里减掉。
 pub(crate) struct Ticket {
     gate: Arc<Gate>,
@@ -78,34 +87,34 @@ impl Gate {
         self.connections.load(Ordering::Relaxed)
     }
 
-    /// 接受来自 peer 的新连接吗？不接受时是 None。
+    /// 接受来自 peer 的新连接吗？
     pub(crate) fn admit(
         self: &Arc<Self>,
         peer: Peer,
         settings: &Settings,
         now: Instant,
-    ) -> Option<Ticket> {
+    ) -> Result<Ticket, Refusal> {
         let mut crowded = false;
         if !peer.rpc_server {
             if !self.open_to_all.load(Ordering::Relaxed) {
                 warn!("Rejecting connection request from {} during startup.", peer.ip);
-                return None;
+                return Err(Refusal::Busy);
             }
             if !peer.local {
                 let open = self.connections.load(Ordering::Relaxed);
                 let limit = settings.max_connections();
                 if open > limit {
                     warn!("Exceeded the maximum allowed number of incoming connections ({limit}).");
-                    return None;
+                    return Err(Refusal::Busy);
                 }
                 crowded = open.saturating_mul(5) > limit.saturating_mul(4);
                 if !settings.disable_flood_control && !self.flood.lock().admit(peer.ip, now) {
-                    return None;
+                    return Err(Refusal::Flood);
                 }
             }
         }
         self.connections.fetch_add(1, Ordering::Relaxed);
-        Some(Ticket { gate: self.clone(), crowded })
+        Ok(Ticket { gate: self.clone(), crowded })
     }
 }
 
@@ -227,13 +236,13 @@ mod tests {
         let (gate, settings, now) = (Gate::new(), Settings::default(), Instant::now());
         let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
         let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
-        assert!(gate.admit(server, &settings, now).is_some());
-        assert!(gate.admit(neighbour, &settings, now).is_none());
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, now).is_none());
+        assert!(gate.admit(server, &settings, now).is_ok());
+        assert_eq!(gate.admit(neighbour, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(gate.admit(stranger("203.0.113.8"), &settings, now).err(), Some(Refusal::Busy));
 
         gate.open_to_all();
-        assert!(gate.admit(neighbour, &settings, now).is_some());
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, now).is_some());
+        assert!(gate.admit(neighbour, &settings, now).is_ok());
+        assert!(gate.admit(stranger("203.0.113.8"), &settings, now).is_ok());
     }
 
     #[test]
@@ -250,14 +259,14 @@ mod tests {
         let crowded: Vec<bool> = tickets.iter().map(|ticket| ticket.crowded).collect();
         assert_eq!(crowded, [false, false, false, false, false, true]);
 
-        assert!(gate.admit(stranger("203.0.113.9"), &settings, now).is_none());
+        assert_eq!(gate.admit(stranger("203.0.113.9"), &settings, now).err(), Some(Refusal::Busy));
         let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
-        assert!(gate.admit(neighbour, &settings, now).is_some());
+        assert!(gate.admit(neighbour, &settings, now).is_ok());
         let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
-        assert!(gate.admit(server, &settings, now).is_some());
+        assert!(gate.admit(server, &settings, now).is_ok());
 
         drop(tickets);
-        assert!(gate.admit(stranger("203.0.113.9"), &settings, now).is_some());
+        assert!(gate.admit(stranger("203.0.113.9"), &settings, now).is_ok());
     }
 
     #[test]
@@ -265,15 +274,21 @@ mod tests {
         let (gate, settings, start) = (Gate::new(), Settings::default(), Instant::now());
         gate.open_to_all();
         for _ in 0..10 {
-            assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_some());
+            assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_ok());
         }
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_none());
-        assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_some());
+        assert_eq!(
+            gate.admit(stranger("203.0.113.8"), &settings, start).err(),
+            Some(Refusal::Flood)
+        );
+        assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_ok());
 
         let almost = start + Duration::from_secs(59);
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, almost).is_none());
+        assert_eq!(
+            gate.admit(stranger("203.0.113.8"), &settings, almost).err(),
+            Some(Refusal::Flood)
+        );
         let over = start + Duration::from_secs(60);
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, over).is_some());
+        assert!(gate.admit(stranger("203.0.113.8"), &settings, over).is_ok());
     }
 
     #[test]

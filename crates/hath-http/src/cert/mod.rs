@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use hath_protocol::sign::Credentials;
 use parking_lot::RwLock;
+use rustls::client::verify_server_name;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::server::{ClientHello, ParsedCertificate, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 
 #[derive(Debug)]
@@ -76,27 +77,45 @@ pub(crate) fn parse(
 
 /// 握手时出示的证书；运行中可以换成新签发的，已经建立的连接不受影响。
 #[derive(Debug)]
-pub(crate) struct Identity(RwLock<Issued>);
+pub(crate) struct Identity {
+    issued: RwLock<Issued>,
+    /// 只出示给要对了名字的对端：拿着地址挨个试的扫描器就看不到它。
+    strict: bool,
+}
 
 impl Identity {
-    pub(crate) fn new(certificate: Issued) -> Self {
-        Self(RwLock::new(certificate))
+    pub(crate) fn new(certificate: Issued, strict: bool) -> Self {
+        Self { issued: RwLock::new(certificate), strict }
     }
 
     pub(crate) fn replace(&self, certificate: Issued) {
-        *self.0.write() = certificate;
+        *self.issued.write() = certificate;
     }
 
     /// 现在出示的这张证书到期的时间（Unix 秒）。
     pub(crate) fn not_after(&self) -> i64 {
-        self.0.read().not_after
+        self.issued.read().not_after
     }
 }
 
 impl ResolvesServerCert for Identity {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().key.clone())
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let key = self.issued.read().key.clone();
+        if self.strict && !names(&key, client_hello.server_name()) {
+            return None;
+        }
+        Some(key)
     }
+}
+
+/// 证书上有没有对端要的这个名字。对端没说要哪个名字，就是没有。
+fn names(key: &CertifiedKey, wanted: Option<&str>) -> bool {
+    let Some(wanted) = wanted.and_then(|wanted| ServerName::try_from(wanted).ok()) else {
+        return false;
+    };
+    key.end_entity_cert()
+        .and_then(ParsedCertificate::try_from)
+        .is_ok_and(|certificate| verify_server_name(&certificate, &wanted).is_ok())
 }
 
 #[cfg(test)]
@@ -128,6 +147,15 @@ mod tests {
         assert_eq!(parsed.key.cert, [CertificateDer::from(cert)]);
         // rcgen 签出的证书默认到 4096 年才过期
         assert!(parsed.not_after > 60_000_000_000);
+    }
+
+    #[test]
+    fn the_certificate_names_only_what_it_was_issued_for() {
+        let (cert, key) = self_signed();
+        let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
+        assert!(names(&parsed.key, Some("hath.network")));
+        assert!(!names(&parsed.key, Some("scanner.example")));
+        assert!(!names(&parsed.key, None));
     }
 
     #[test]

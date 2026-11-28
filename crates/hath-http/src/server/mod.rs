@@ -6,6 +6,7 @@ mod proxy_test;
 mod relay;
 mod response;
 mod source;
+mod tls;
 
 use std::convert::Infallible;
 use std::io;
@@ -27,18 +28,16 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::RwLock;
-use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
-use rustls::server::NoServerSessionStorage;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use self::relay::Relays;
 pub use self::relay::TEMP_FILE_PREFIX;
-use crate::admission::{Gate, Peer, Ticket};
+use self::tls::Tls;
+use crate::admission::{Gate, Peer, Refusal, Ticket};
 use crate::cert::{self, Identity};
 use crate::throttle::{Cooldown, Throttle};
 
@@ -76,6 +75,8 @@ pub struct Context {
     pub start_downloader: Arc<Notify>,
     /// 响应里带不带 Server 头。不带的话，扫描器就认不出这是个 H@H 客户端。
     pub server_header: bool,
+    /// 证书只出示给要对了名字的对端。拿着地址挨个试的扫描器就看不到这张 H@H 的证书。
+    pub sni_strict: bool,
     /// 服务做了什么都记在这里面。
     pub metrics: Arc<Metrics>,
     /// 谁来要 /metrics 就把这些读数给谁。
@@ -104,23 +105,15 @@ impl Server {
             temp_dir,
             start_downloader,
             server_header,
+            sni_strict,
             metrics,
             metrics_endpoint,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let identity = Arc::new(Identity::new(certificate));
-        let mut tls = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_no_client_auth()
-            .with_cert_resolver(identity.clone());
-        // 会话靠票据恢复，状态由客户端带着，服务这边一个也不存：存的话只记得住最近的几百个，
-        // 来的人一多，回头客就都得从头握手
-        tls.ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
-        tls.session_storage = Arc::new(NoServerSessionStorage {});
-        tls.send_tls13_tickets = 1;
+        let identity = Arc::new(Identity::new(certificate, sni_strict));
+        let tls = Tls::new(identity.clone(), tls::hardware_aes())?;
         let server_name = if server_header {
             let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
             Some(HeaderValue::try_from(name).map_err(io::Error::other)?)
@@ -145,7 +138,7 @@ impl Server {
             start_downloader,
             provider,
             identity,
-            tls: TlsAcceptor::from(Arc::new(tls)),
+            tls,
             throttle,
             gate: Gate::new(),
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
@@ -208,7 +201,7 @@ struct Shared {
     start_downloader: Arc<Notify>,
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,
-    tls: TlsAcceptor,
+    tls: Tls,
     /// 上行限速，不限速时是 None。与官方客户端一样，启动时定下来就不再变。
     throttle: Option<Arc<Throttle>>,
     gate: Arc<Gate>,
@@ -285,9 +278,17 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
             let peer = Peer::classify(address.ip(), &settings);
             (peer, shared.gate.admit(peer, &settings, Instant::now()))
         };
-        // 不放行的连接直接关掉，连握手都不做
-        let Some(ticket) = ticket else {
-            continue;
+        let ticket = match ticket {
+            Ok(ticket) => ticket,
+            // 不放行的连接直接关掉，连握手都不做
+            Err(Refusal::Busy) => continue,
+            // 连得太勤的，连好好关掉都省了：给它一个 RST，这边不必留着连接等它那头回话
+            Err(Refusal::Flood) => {
+                if let Err(error) = stream.set_zero_linger() {
+                    debug!("Could not reset the connection from {}: {error}", peer.ip);
+                }
+                continue;
+            }
         };
         if ticket.crowded && shared.overload_notice.ready() {
             let rpc = shared.rpc.clone();

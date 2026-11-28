@@ -207,6 +207,7 @@ impl Client {
             temp_dir: options.temp_dir.clone(),
             start_downloader: start_downloader.clone(),
             server_header: !options.disable_server_header,
+            sni_strict: options.sni_strict,
             metrics: metrics.clone(),
             metrics_endpoint: options.enable_metrics,
         };

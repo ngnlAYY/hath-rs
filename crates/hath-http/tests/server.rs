@@ -114,11 +114,13 @@ struct Setup {
     proxy: Option<String>,
     /// 读数给不给人看。
     metrics_endpoint: bool,
+    /// 证书是不是只出示给要对了名字的访客。
+    sni_strict: bool,
 }
 
 impl Default for Setup {
     fn default() -> Self {
-        Self { server_header: true, proxy: None, metrics_endpoint: false }
+        Self { server_header: true, proxy: None, metrics_endpoint: false, sni_strict: false }
     }
 }
 
@@ -153,6 +155,7 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
         temp_dir: temp.path().to_owned(),
         start_downloader: start_downloader.clone(),
         server_header: setup.server_header,
+        sni_strict: setup.sni_strict,
         metrics: Arc::new(Metrics::new()),
         metrics_endpoint: setup.metrics_endpoint,
     };
@@ -855,6 +858,30 @@ async fn a_returning_visitor_resumes_however_many_came_in_between() {
         visit(&fixture, &visitor(&fixture.certificate)).await;
     }
     assert_eq!(visit(&fixture, &returning).await, HandshakeKind::Resumed);
+}
+
+/// 以 name 这个名字去握手，握不成的话是为什么。
+async fn handshake_failure(fixture: &Fixture, name: &'static str) -> Option<rustls::Error> {
+    let stream = TcpStream::connect(fixture.server.local_addr()).await.unwrap();
+    let name = ServerName::try_from(name).unwrap();
+    let error = visitor(&fixture.certificate).connect(name, stream).await.err()?;
+    Some(*error.into_inner().unwrap().downcast().unwrap())
+}
+
+#[tokio::test]
+async fn the_certificate_is_shown_only_to_those_who_ask_for_its_name_when_told_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = start(dir.path(), &[], rpc_elsewhere().await).await;
+    // 证书照样出示，是访客自己看出它不是给这个名字的
+    let failure = handshake_failure(&open, "scanner.example").await;
+    assert!(matches!(failure, Some(rustls::Error::InvalidCertificate(_))), "{failure:?}");
+
+    let setup = Setup { sni_strict: true, ..Setup::default() };
+    let strict = bind_with(dir.path(), &[], rpc_elsewhere().await, setup).await;
+    strict.server.allow_normal_connections();
+    let failure = handshake_failure(&strict, "scanner.example").await;
+    assert!(matches!(failure, Some(rustls::Error::AlertReceived(_))), "{failure:?}");
+    assert_eq!(handshake_failure(&strict, "hath.network").await, None);
 }
 
 #[tokio::test]
