@@ -35,13 +35,14 @@ impl KeepAlive {
 
     /// 发一个请求并等到答复。返回这次是不是换了一条新的连接。
     pub(crate) async fn beat(&mut self) -> io::Result<bool> {
-        if let Some(mut stream) = self.stream.take() {
-            if exchange(&mut stream, &self.request).await.is_ok() {
-                self.stream = Some(stream);
-                return Ok(false);
-            }
-            // 服务器把连接关掉是常有的事。马上重新连，别让映射空着没有连接撑着
+        if let Some(mut stream) = self.stream.take()
+            && exchange(&mut stream, &self.request).await.is_ok()
+        {
+            self.stream = Some(stream);
+            return Ok(false);
         }
+        // 走到这里，要么还没有连接，要么原来的连接不通了：服务器把连接关掉是常有的事。
+        // 马上重新连，别让映射空着没有连接撑着
         let mut stream = shared_port::connect(self.port, &self.host, DEFAULT_PORT).await?;
         exchange(&mut stream, &self.request).await?;
         self.stream = Some(stream);

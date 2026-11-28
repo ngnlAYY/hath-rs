@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
-# 构建。工具链与开发时用的版本一致。
-FROM rust:1.88-slim-bookworm AS builder
+# 构建。工具链的版本只写在 rust-toolchain.toml 里：基础镜像自带的版本与它不同时，
+# rustup 按这个文件把固定的那一版装上。
+FROM rust:1.100-slim-bookworm AS builder
 WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --no-self-update
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

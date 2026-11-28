@@ -422,7 +422,7 @@ impl Client {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if waited % 5 == 0 {
+            if waited.is_multiple_of(5) {
                 info!(
                     "Waiting for {open} request(s) to finish; will wait for another {} seconds",
                     DRAIN_SECONDS - waited

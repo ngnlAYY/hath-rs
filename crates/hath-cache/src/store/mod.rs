@@ -126,7 +126,7 @@ impl Cache {
                     }
                     oldest =
                         Some(oldest.map_or(modified, |oldest: SystemTime| oldest.min(modified)));
-                    if state.count % SCAN_PROGRESS_INTERVAL == 0 {
+                    if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
                         info!("Cache: loaded {} files so far...", state.count);
                     }
                 }
