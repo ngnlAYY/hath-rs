@@ -33,8 +33,8 @@ impl Cache {
         }
         let oldest_range = {
             let state = self.state.lock();
-            let oldest = state.oldest.iter().min_by_key(|&(_, &modified)| modified);
-            oldest.map(|(&range, &modified)| (range, modified))
+            let oldest = state.ranges.iter().min_by_key(|(_, tally)| tally.oldest);
+            oldest.map(|(&range, tally)| (range, tally.oldest))
         };
         let Some((range, oldest)) = oldest_range.filter(|_| headroom < PRUNE_HEADROOM) else {
             return Duration::from_secs(10);
@@ -53,7 +53,7 @@ impl Cache {
             Err(error) => {
                 // 不把它摘掉的话，下一轮还会选中它
                 warn!("Cache: no longer tracking static range {range:04x}: {error}");
-                self.state.lock().oldest.remove(&range);
+                self.state.lock().forget(range);
                 return again;
             }
         };
@@ -90,17 +90,13 @@ impl Cache {
 
         let mut state = self.state.lock();
         match remaining_oldest {
-            Some(oldest) => {
-                state.oldest.insert(range, oldest);
-            }
+            Some(oldest) => state.set_oldest(range, oldest),
             None => match fs::remove_dir(&dir) {
-                Ok(()) => {
-                    state.oldest.remove(&range);
-                }
+                Ok(()) => state.forget(range),
                 // 目录里还有东西，比如刚刚导入的文件；留着下次再看
                 Err(error) => {
                     debug!("Cache: kept {}: {error}", dir.display());
-                    state.oldest.insert(range, now);
+                    state.set_oldest(range, now);
                 }
             },
         }

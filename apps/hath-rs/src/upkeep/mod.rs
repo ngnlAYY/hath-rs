@@ -33,6 +33,9 @@ const LRU_INTERVAL: Duration = Duration::from_secs(10);
 /// 每隔这么久看一眼设置里日志还写不写文件：服务器随时可以改它。
 const LOGGING_INTERVAL: Duration = Duration::from_secs(10);
 
+/// 每隔这么久把缓存的清单存一次，与 hath-rust 一致。
+const CACHE_STATE_INTERVAL: Duration = Duration::from_secs(600);
+
 /// 每隔这么久给失败过的 RPC 服务器一次机会。
 const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 
@@ -55,6 +58,19 @@ const PRUNE_RETRY: Duration = Duration::from_secs(60);
 /// 服务现在出示的证书是不是已经（或者马上就要）过期。
 pub fn certificate_expiring(server: &Server) -> bool {
     server.certificate_expiry() < unix_now().saturating_add(CERTIFICATE_MARGIN)
+}
+
+/// 把缓存的清单存进 state_file，下次启动时就不必把每个文件再看一遍。
+pub async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
+    let (cache, path) = (cache.clone(), state_file.to_owned());
+    match tokio::task::spawn_blocking(move || cache.save(&path)).await {
+        Ok(Ok(true)) => debug!("Saved the cache state to {}", state_file.display()),
+        Ok(Ok(false)) => debug!("Not saving the cache state while the cache is still loading"),
+        Ok(Err(error)) => {
+            warn!("Could not save the cache state to {}: {error}", state_file.display());
+        }
+        Err(error) => warn!("Saving the cache state failed: {error}"),
+    }
 }
 
 /// 服务器拒绝了报到：这个失败码要是意味着客户端没法再运行，返回原因。
@@ -89,6 +105,8 @@ pub struct Upkeep<'a> {
     pub cache: &'a Arc<Cache>,
     pub server: &'a Server,
     pub cache_dir: &'a Path,
+    /// 缓存的清单存在这里。
+    pub cache_state: &'a Path,
     pub logs: &'a Logs,
 }
 
@@ -101,6 +119,7 @@ impl Upkeep<'_> {
             reason = self.watch_disk_space() => reason,
             never = self.prune_cache() => match never {},
             never = self.cycle_lru() => match never {},
+            never = self.keep_cache_state() => match never {},
             never = self.forgive_rpc_servers() => match never {},
             never = self.clear_blacklisted() => match never {},
             never = self.follow_the_logging_setting() => match never {},
@@ -238,6 +257,14 @@ impl Upkeep<'_> {
         loop {
             ticks.tick().await;
             self.cache.cycle_lru();
+        }
+    }
+
+    async fn keep_cache_state(&self) -> Infallible {
+        let mut ticks = every(CACHE_STATE_INTERVAL);
+        loop {
+            ticks.tick().await;
+            save_cache_state(self.cache, self.cache_state).await;
         }
     }
 

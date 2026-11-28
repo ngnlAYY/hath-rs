@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ use super::cli::Options;
 
 /// 官方客户端退出时留在数据目录里的缓存清单。
 const PERSISTENT_CACHE_FILES: [&str; 3] = ["pcache_info", "pcache_ages", "pcache_lru"];
+
+/// 本程序自己的缓存清单，也在数据目录里。
+const CACHE_STATE_FILE: &str = "hath-rs_cache_state";
 
 /// 缓存目录里的东西比分配到的 static range 还多时，留这么久给用户反悔。
 const UNEXPECTED_CACHE_GRACE: Duration = Duration::from_secs(30);
@@ -47,9 +50,15 @@ pub fn create_directories(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// 缓存的清单存在哪里。
+pub fn cache_state_file(options: &Options) -> PathBuf {
+    options.data_dir.join(CACHE_STATE_FILE)
+}
+
 /// 打开缓存，开始清点。只能在登录之后调用：清点时要用服务器下发的 static range。
 ///
 /// 清点到见着第一个文件就返回，这时缓存已经能用；余下的在后台接着做，交给 watch_scan 去等。
+/// 要核对文件内容时则与官方客户端一样全部核对完才返回，除非用户说了放到后台。
 pub async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
@@ -70,11 +79,17 @@ pub async fn open_cache(
     }
 
     let dir = options.cache_dir.clone();
+    let state_file = (!options.rescan_cache).then(|| cache_state_file(options));
+    // 坏了的文件不能发出去
+    let foreground = snapshot.verify_cache && !options.force_background_scan;
     // 缓存是不是空的，向服务器报到之前就得知道：带着一堆 static range 却拿不出文件，
     // 会让服务器不再信任这个客户端
     let (cache, snapshot) = tokio::task::spawn_blocking(move || {
-        let cache = Cache::new(&dir, &snapshot)?;
-        while cache.count() < 1 && cache.scan_next(&snapshot)? {}
+        let cache = match &state_file {
+            Some(state_file) => Cache::resume(&dir, &snapshot, state_file)?,
+            None => Cache::new(&dir, &snapshot)?,
+        };
+        while (foreground || cache.count() < 1) && cache.scan_next(&snapshot)? {}
         io::Result::Ok((cache, snapshot))
     })
     .await??;
@@ -184,7 +199,10 @@ fn check_capacity(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use hath_protocol::hvfile::HvFile;
+    use hath_protocol::sign::sha1_hex;
 
     use super::*;
 
@@ -199,16 +217,24 @@ mod tests {
         options
     }
 
-    /// 在缓存里放 count 个 10 字节的文件，一个 static range 一个；返回分配了这些 range 的设置。
+    /// 缓存里的第 serial 个文件，连同它的内容：就是这个序号写成的数字。
+    fn stocked_file(serial: u16) -> (HvFile, String) {
+        let content = serial.to_string();
+        let fileid = format!("{}-{}-jpg", sha1_hex(&content), content.len());
+        (HvFile::parse(&fileid).unwrap(), content)
+    }
+
+    /// 在缓存里放 count 个内容各不相同的文件；返回分配了它们所在的 static range 的设置。
     fn stocked(options: &Options, count: u16) -> Arc<RwLock<Settings>> {
-        let mut ranges = Vec::new();
-        for range in 0..count {
-            let file = HvFile::parse(&format!("{range:04x}{:036x}-10-jpg", 0)).unwrap();
+        let mut ranges = BTreeSet::new();
+        for serial in 0..count {
+            let (file, content) = stocked_file(serial);
             let path = file.local_path(&options.cache_dir);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, [0; 10]).unwrap();
-            ranges.push(format!("{range:04x}"));
+            fs::write(path, content).unwrap();
+            ranges.insert(format!("{:04x}", file.static_range()));
         }
+        let ranges: Vec<String> = ranges.into_iter().collect();
         let mut settings = Settings::default();
         settings.apply("static_ranges", &ranges.join(";")).unwrap();
         Arc::new(RwLock::new(settings))
@@ -225,6 +251,40 @@ mod tests {
 
         scanning.await.unwrap().unwrap();
         assert_eq!(cache.count(), 300);
+    }
+
+    #[tokio::test]
+    async fn verification_is_finished_before_the_cache_is_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_in(dir.path());
+        let settings = stocked(&options, 300);
+        settings.write().apply("verify_cache", "true").unwrap();
+
+        let (cache, _scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        assert_eq!(cache.count(), 300);
+    }
+
+    #[tokio::test]
+    async fn the_state_saved_by_the_last_run_is_used_unless_a_rescan_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options_in(dir.path());
+        let settings = stocked(&options, 11);
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        scanning.await.unwrap().unwrap();
+        assert!(cache.save(&cache_state_file(&options)).unwrap());
+        // 截短了的文件只有逐个去看才会发现
+        let cut_short = stocked_file(10).0.local_path(&options.cache_dir);
+        fs::write(&cut_short, "1").unwrap();
+
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        scanning.await.unwrap().unwrap();
+        assert_eq!(cache.count(), 11);
+
+        options.rescan_cache = true;
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        scanning.await.unwrap().unwrap();
+        assert_eq!(cache.count(), 10);
+        assert!(!cut_short.exists());
     }
 
     #[tokio::test]

@@ -75,8 +75,12 @@ NAT traversal:
                              (default: www.baidu.com)
 
 Cache:
-  --verify-cache             Check the SHA-1 of every cached file while the cache
-                             is loaded, which goes on in the background
+  --verify-cache             Check the SHA-1 of every cached file before the
+                             client starts serving
+  --force-background-scan    With --verify-cache, start serving at once and check
+                             the files in the background
+  --rescan-cache             Look at every cached file at startup instead of
+                             relying on the state saved by the last run
   --disable-file-verification
                              Do not check cached files while they are served
   --skip-free-space-check    Do not check the free disk space
@@ -127,6 +131,10 @@ pub struct Options {
     pub dscp: u8,
     /// 响应里不带 Server 头。
     pub disable_server_header: bool,
+    /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
+    pub rescan_cache: bool,
+    /// 要核对缓存文件的内容时也不等，放到后台去做。
+    pub force_background_scan: bool,
     /// 请路由器把监听的端口转进来。
     pub nat_forward: bool,
     /// 用内置的打洞穿过 NAT。
@@ -156,6 +164,8 @@ impl Default for Options {
             host: None,
             dscp: 0,
             disable_server_header: false,
+            rescan_cache: false,
+            force_background_scan: false,
             nat_forward: false,
             nat_punch: false,
             nat_local_port: 0,
@@ -192,6 +202,8 @@ impl Options {
             }
             "host" => self.host = Some(value.parse().map_err(|_| ApplyError::Invalid)?),
             "disable_server_header" => self.disable_server_header = value == "true",
+            "rescan_cache" => self.rescan_cache = value == "true",
+            "force_background_scan" => self.force_background_scan = value == "true",
             "dscp" => {
                 // 标记只有六位
                 self.dscp =
@@ -210,8 +222,8 @@ impl Options {
             "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
             "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
             // 官方客户端和 hath-rust 的选项，在这里没有对应的东西：日志的每一条本来就直接落进
-            // 文件，缓存每次启动都重新清点。照搬它们的命令行时不必为这些告警。
-            "rescan_cache" | "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
+            // 文件。照搬它们的命令行时不必为这些告警。
+            "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
@@ -441,9 +453,21 @@ mod tests {
     }
 
     #[test]
+    fn the_cache_scan_follows_the_options_of_both_other_clients() {
+        let scan = |args: &[&str]| {
+            let options = parse(args.iter().map(|&arg| arg.to_owned())).0;
+            (options.rescan_cache, options.force_background_scan)
+        };
+        assert_eq!(scan(&[]), (false, false));
+        assert_eq!(scan(&["--rescan-cache"]), (true, false));
+        assert_eq!(scan(&["--force-background-scan"]), (false, true));
+        assert_eq!(scan(&["--rescan_cache=false", "--force_background_scan=true"]), (false, true));
+    }
+
+    #[test]
     fn options_of_the_official_client_that_mean_nothing_here_are_accepted() {
         let mut options = Options::default();
-        for key in ["rescan_cache", "use_less_memory", "flush-logs", "flush_log", "silentstart"] {
+        for key in ["use_less_memory", "flush-logs", "flush_log", "silentstart"] {
             assert_eq!(options.apply(key, "true"), Ok(()));
         }
         assert_eq!(options, Options::default());

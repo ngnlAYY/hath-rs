@@ -300,6 +300,7 @@ impl Client {
             warn!("Could not refresh the settings from the server: {error}");
         }
 
+        let cache_state = storage::cache_state_file(&self.options);
         let upkeep = Upkeep {
             client_id: self.credentials.id(),
             settings: &self.settings,
@@ -307,6 +308,7 @@ impl Client {
             cache: &self.cache,
             server: &self.server,
             cache_dir: &self.options.cache_dir,
+            cache_state: &cache_state,
             logs,
         };
         upkeep.process_blacklist(STARTUP_BLACKLIST_WINDOW).await;
@@ -358,6 +360,9 @@ impl Client {
 
     /// 告诉服务器要下线了，再给已经在路上的请求一点时间。
     async fn shut_down(&mut self) {
+        // 先存清单：等不到下面这些做完就被杀掉的话，至少它已经落盘了
+        let cache_state = storage::cache_state_file(&self.options);
+        upkeep::save_cache_state(&self.cache, &cache_state).await;
         if let Err(error) = self.rpc.stop().await {
             warn!("Could not notify the server of the shutdown: {error}");
         }

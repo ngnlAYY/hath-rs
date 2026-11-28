@@ -222,7 +222,12 @@ impl Settings {
 
     /// 文件是否落在分配给本客户端的 static range 内。
     pub fn is_static_range(&self, file: &HvFile) -> bool {
-        self.static_ranges.contains(&file.static_range())
+        self.has_static_range(file.static_range())
+    }
+
+    /// 这个 static range 是否分配给了本客户端。
+    pub fn has_static_range(&self, range: u16) -> bool {
+        self.static_ranges.contains(&range)
     }
 }
 
