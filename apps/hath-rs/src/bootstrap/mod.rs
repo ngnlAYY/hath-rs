@@ -245,7 +245,7 @@ impl Client {
         let credentials = login::load(&options.data_dir)?;
 
         let settings = Arc::new(RwLock::new(settings));
-        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.dscp)?);
+        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
         let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
         info!(
             "Connecting to the Hentai@Home Server to register client with ID {}...",
@@ -274,7 +274,7 @@ impl Client {
         let port = settings.read().port;
         let listener = match punched {
             Some(listener) => listener,
-            None => listener::listen(port, options.dscp)?,
+            None => listener::listen(options.host, port, options.dscp)?,
         };
         let start_downloader = Arc::new(Notify::new());
         let context = Context {
@@ -285,6 +285,7 @@ impl Client {
             fetcher: fetcher.clone(),
             temp_dir: options.temp_dir.clone(),
             start_downloader: start_downloader.clone(),
+            server_header: !options.disable_server_header,
         };
         let server = Server::start(listener, &p12, context)
             .map_err(|error| format!("Could not start the internal HTTP server: {error}"))?;

@@ -155,7 +155,8 @@ impl Settings {
                 self.static_ranges = ranges.into_iter().collect();
             }
             "static_range_count" => self.static_range_count = parse(value)?,
-            "max_connections" => self.max_connections = parse(value)?,
+            // 后一个是 hath-rust 的写法
+            "max_connections" | "max_connection" => self.max_connections = parse(value)?,
             "verify_cache" => self.verify_cache = value == "true",
             "filesystem_blocksize" => {
                 let size = parse(value)?;

@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hath_fetch::Fetcher;
+use hath_fetch::{Fetcher, Local};
 use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::{Settings, unix_now};
 use hath_protocol::sign::{Credentials, sha1_hex};
@@ -59,7 +59,7 @@ fn client(server: SocketAddr) -> (RpcClient, Arc<RwLock<Settings>>) {
     settings.apply("rpc_server_port", &server.port().to_string()).unwrap();
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
+    let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
     (RpcClient::new(credentials, settings.clone(), fetcher), settings)
 }
 

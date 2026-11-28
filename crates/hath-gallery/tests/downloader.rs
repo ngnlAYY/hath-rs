@@ -5,7 +5,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use hath_fetch::Fetcher;
+use hath_fetch::{Fetcher, Local};
 use hath_gallery::Downloader;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::{Credentials, sha1_hex};
@@ -66,7 +66,7 @@ fn downloader(server: SocketAddr, download_dir: &std::path::Path) -> Downloader 
     settings.apply("skip_free_space_check", "true").unwrap();
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
+    let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
     Downloader {
         credentials: credentials.clone(),
         settings: settings.clone(),

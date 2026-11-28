@@ -1,8 +1,10 @@
 //! 命令行。沿用官方客户端的写法：--key=value，--flag 等同于 --flag=true。
 
 use std::mem;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
+use hath_fetch::Local;
 use hath_nat::Config;
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
@@ -26,12 +28,17 @@ Logging:
 Network:
   --port=PORT                Listen on this port instead of the one set on the
                              H@H settings page (for port forwarding to another port)
+  --host=ADDRESS             Listen on this address only, and make outgoing
+                             connections from it (default: any IPv4 address;
+                             :: listens on IPv6 as well)
   --max-connections=N        Limit on simultaneous incoming connections
   --disable-ip-origin-check  Accept server commands from any address; needed
                              when a proxy or NAT rewrites the source address
   --disable-flood-control    Do not block addresses that connect too often
   --disable-bwm              Do not limit the upload speed
   --disable-download-bwm     Do not limit the gallery download speed
+  --disable-server-header    Do not send the Server header, by which scanners
+                             would tell that this is an H@H client
   --image-proxy-host=HOST    Fetch files from upstream through this proxy
   --image-proxy-type=TYPE    socks (default) or http
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
@@ -73,6 +80,7 @@ Cache:
   --max-filename-length=N    Longest gallery directory name (default: 125)
 
   --help                     Show this help
+  --version                  Show the version
 
 The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
@@ -106,8 +114,12 @@ pub struct Options {
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
+    /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
+    pub host: Option<IpAddr>,
     /// 给发出去的包打的 DSCP 标记；0 是不打。
     pub dscp: u8,
+    /// 响应里不带 Server 头。
+    pub disable_server_header: bool,
     /// 请路由器把监听的端口转进来。
     pub nat_forward: bool,
     /// 用内置的打洞穿过 NAT。
@@ -133,7 +145,9 @@ impl Default for Options {
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
+            host: None,
             dscp: 0,
+            disable_server_header: false,
             nat_forward: false,
             nat_punch: false,
             nat_local_port: 0,
@@ -167,6 +181,8 @@ impl Options {
             "image_proxy_port" => {
                 self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
             }
+            "host" => self.host = Some(value.parse().map_err(|_| ApplyError::Invalid)?),
+            "disable_server_header" => self.disable_server_header = value == "true",
             "dscp" => {
                 // 标记只有六位
                 self.dscp =
@@ -204,6 +220,12 @@ impl Options {
         Some(format!("{scheme}://{host}:{port}"))
     }
 
+    /// 向外的连接在本机的这一头。
+    pub fn local(&self) -> Local {
+        // 监听可以不挑地址，出门时“不挑”就是交给系统去挑
+        Local { address: self.host.filter(|host| !host.is_unspecified()), dscp: self.dscp }
+    }
+
     /// 打洞用的配置；没有要求打洞时是 None。
     pub fn nat(&self) -> Option<Config> {
         if !self.nat_punch {
@@ -211,6 +233,10 @@ impl Options {
         }
         let mut config =
             Config { local_port: self.nat_local_port, dscp: self.dscp, ..Config::default() };
+        // 映射是 IPv4 上的事，IPv6 的地址在这里用不上
+        if let Some(IpAddr::V4(host)) = self.host {
+            config.local_address = host;
+        }
         if !self.nat_stun_servers.is_empty() {
             config.stun_servers.clone_from(&self.nat_stun_servers);
         }
@@ -326,6 +352,24 @@ mod tests {
         let (options, settings) = parse(["--port=4443".to_owned()]);
         assert!(options.nat().is_none());
         assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn the_host_is_where_to_listen_and_where_to_leave_from() {
+        let parsed = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0;
+        assert_eq!(parsed(&[]).local(), Local::default());
+
+        let options = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
+        assert_eq!(options.host, Some(IpAddr::from([192, 0, 2, 7])));
+        assert_eq!(options.local(), Local { address: options.host, dscp: 10 });
+        assert_eq!(options.nat().unwrap().local_address, std::net::Ipv4Addr::new(192, 0, 2, 7));
+
+        // 在所有地址上监听，不等于从“所有地址”出门
+        let options = parsed(&["--host=::", "--nat-punch"]);
+        assert_eq!(options.local(), Local::default());
+        assert_eq!(options.nat().unwrap().local_address, std::net::Ipv4Addr::UNSPECIFIED);
+
+        assert_eq!(parsed(&["--host=example.org"]).host, None);
     }
 
     #[test]

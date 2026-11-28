@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hath_fetch::{FetchError, Fetcher, Incoming, Limits};
+use hath_fetch::{FetchError, Fetcher, Incoming, Limits, Local};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
@@ -85,13 +85,13 @@ async fn body(mut incoming: Incoming) -> Result<String, FetchError> {
 
 /// 不经代理，取 url 的正文。
 async fn fetch(url: &str) -> Result<String, FetchError> {
-    body(Fetcher::new(None, 0).unwrap().get(url, &[], LIMITS, true).await?).await
+    body(Fetcher::new(None, Local::default()).unwrap().get(url, &[], LIMITS, true).await?).await
 }
 
 #[tokio::test]
 async fn a_request_carries_the_headers_of_the_official_client_and_the_caller_s_own() {
     let (server, requests) = answering(|_| ok("hello")).await;
-    let fetcher = Fetcher::new(None, 0).unwrap();
+    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let url = format!("http://{server}/h/file?x=1");
 
     let incoming = fetcher.get(&url, &[("Hath-Request", "1-abc")], LIMITS, true).await.unwrap();
@@ -183,7 +183,7 @@ async fn a_host_that_never_answers_is_given_up_on() {
     })
     .await;
     let limits = Limits { stall: Duration::from_millis(200), total: Duration::from_secs(20) };
-    let fetcher = Fetcher::new(None, 0).unwrap();
+    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let started = Instant::now();
 
     let error = fetcher.get(&format!("http://{server}/"), &[], limits, true).await.err().unwrap();
@@ -200,7 +200,7 @@ async fn a_host_that_goes_quiet_in_the_middle_is_given_up_on() {
     })
     .await;
     let limits = Limits { stall: Duration::from_millis(200), total: Duration::from_secs(20) };
-    let fetcher = Fetcher::new(None, 0).unwrap();
+    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let started = Instant::now();
 
     let mut incoming = fetcher.get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
@@ -222,7 +222,7 @@ async fn a_download_that_keeps_trickling_still_has_to_end_in_time() {
     })
     .await;
     let limits = Limits { stall: Duration::from_secs(5), total: Duration::from_millis(300) };
-    let fetcher = Fetcher::new(None, 0).unwrap();
+    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let started = Instant::now();
 
     let incoming = fetcher.get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
@@ -266,7 +266,7 @@ async fn a_socks_proxy_is_given_the_name_to_look_up() {
         socket.write_all(ok("through socks").as_bytes()).await.unwrap();
         (String::from_utf8(name).unwrap(), port, head)
     });
-    let fetcher = Fetcher::new(Some(&format!("socks5h://{proxy}")), 0).unwrap();
+    let fetcher = Fetcher::new(Some(&format!("socks5h://{proxy}")), Local::default()).unwrap();
 
     let incoming = fetcher.get("http://files.example:8080/x", &[], LIMITS, true).await.unwrap();
 
@@ -279,7 +279,7 @@ async fn a_socks_proxy_is_given_the_name_to_look_up() {
 #[tokio::test]
 async fn an_http_proxy_is_asked_for_the_whole_address() {
     let (proxy, requests) = answering(|_| ok("through the proxy")).await;
-    let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), 0).unwrap();
+    let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap();
 
     let incoming = fetcher.get("http://files.example/x?y=2", &[], LIMITS, true).await.unwrap();
 
@@ -297,7 +297,7 @@ async fn an_http_proxy_is_asked_for_the_whole_address() {
 async fn the_proxy_is_passed_by_when_the_caller_says_so() {
     let (server, _) = answering(|_| ok("direct")).await;
     let proxy = format!("socks5h://127.0.0.1:{}", closed_port().await);
-    let fetcher = Fetcher::new(Some(&proxy), 0).unwrap();
+    let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
     let url = format!("http://{server}/");
 
     assert!(fetcher.get(&url, &[], LIMITS, true).await.is_err());
@@ -306,7 +306,7 @@ async fn the_proxy_is_passed_by_when_the_caller_says_so() {
 
 #[test]
 fn a_proxy_address_that_makes_no_sense_is_refused() {
-    let error = Fetcher::new(Some("ftp://127.0.0.1:21"), 0).err().unwrap();
+    let error = Fetcher::new(Some("ftp://127.0.0.1:21"), Local::default()).err().unwrap();
 
     assert_eq!(error.to_string(), "the proxy address is not understood");
 }

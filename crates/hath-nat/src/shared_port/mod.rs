@@ -17,9 +17,11 @@ const BACKLOG: u32 = 1024;
 const KEEP_OUT: &str = "hole punching needs direct connections, so keep this client out of the proxy \
      (--dscp marks its packets for a rule to tell them by)";
 
-/// 大家共用的那个本地端口，和从它出门的包带的 DSCP 标记（0 是不打）。
+/// 大家共用的本地的那一头：地址（没有指定时是 0.0.0.0）、端口，和从它出门的包带的 DSCP
+/// 标记（0 是不打）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Local {
+    pub(crate) address: Ipv4Addr,
     pub(crate) port: u16,
     pub(crate) dscp: u8,
 }
@@ -33,7 +35,7 @@ fn socket(local: Local) -> io::Result<TcpSocket> {
         // 标记占 TOS 那个字节的高六位。连接之前就打上，握手的包才带着它
         socket.set_tos_v4(u32::from(local.dscp) << 2)?;
     }
-    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, local.port)))?;
+    socket.bind(SocketAddr::from((local.address, local.port)))?;
     Ok(socket)
 }
 
@@ -104,7 +106,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_made_up_address_is_turned_down_before_anything_is_sent() {
-        let local = Local { port: 0, dscp: 0 };
+        let local = Local { address: Ipv4Addr::UNSPECIFIED, port: 0, dscp: 0 };
         let error = connect(local, "198.18.0.1", 80).await.unwrap_err().to_string();
         assert!(error.contains("answers for 198.18.0.1 with the made-up address"), "{error}");
     }
@@ -116,8 +118,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_mark_is_on_what_goes_out_and_on_what_is_let_in() {
-        let listener = listen(Local { port: 0, dscp: 10 }).unwrap();
-        let local = Local { port: listener.local_addr().unwrap().port(), dscp: 10 };
+        let anywhere = Local { address: Ipv4Addr::UNSPECIFIED, port: 0, dscp: 10 };
+        let listener = listen(anywhere).unwrap();
+        let local = Local { port: listener.local_addr().unwrap().port(), ..anywhere };
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         let leaving = connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
@@ -127,5 +130,21 @@ mod tests {
         let (arrived, _) = listener.accept().await.unwrap();
         assert_eq!(tos(arrived), 40);
         assert_eq!(tos(visitor), 0);
+    }
+
+    #[tokio::test]
+    async fn everything_stays_on_the_address_it_was_given() {
+        let home = Ipv4Addr::new(127, 0, 0, 3);
+        let listener = listen(Local { address: home, port: 0, dscp: 0 }).unwrap();
+        let local = Local { address: home, port: listener.local_addr().unwrap().port(), dscp: 0 };
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
+        let (_, seen) = peer.accept().await.unwrap();
+        assert_eq!(seen, SocketAddr::from((home, local.port)));
+
+        // 别的地址上没有人在听
+        assert!(TcpStream::connect(("127.0.0.1", local.port)).await.is_err());
+        TcpStream::connect((home, local.port)).await.unwrap();
     }
 }

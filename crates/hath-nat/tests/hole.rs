@@ -71,6 +71,7 @@ async fn http_server(per_connection: usize) -> (String, Arc<AtomicUsize>) {
 
 fn config(stun_servers: Vec<String>, keepalive_host: String) -> Config {
     Config {
+        local_address: Ipv4Addr::UNSPECIFIED,
         local_port: 0,
         stun_servers,
         keepalive_host,

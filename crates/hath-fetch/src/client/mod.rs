@@ -27,6 +27,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsConnector;
 
+pub use self::dial::Local;
 use self::proxy::Proxy;
 
 /// 与官方客户端相同的连接时限。连上、过代理、TLS 握手都算在里面。
@@ -197,20 +198,23 @@ pub struct Fetcher {
     tls: TlsConnector,
     /// 图片代理；没有设置时是 None。
     proxy: Option<Proxy>,
-    /// 给出门的包打的 DSCP 标记；0 是不打。
-    dscp: u8,
+    local: Local,
 }
 
 impl Fetcher {
     /// proxy 是图片代理的地址，例如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:8080；
-    /// dscp 是给出门的包打的标记，0 是不打。
-    pub fn new(proxy: Option<&str>, dscp: u8) -> Result<Self, FetchError> {
+    /// local 是各条连接在本机的那一头。
+    pub fn new(proxy: Option<&str>, local: Local) -> Result<Self, FetchError> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        Self::trusting(roots, proxy, dscp)
+        Self::trusting(roots, proxy, local)
     }
 
     /// 同上，但 HTTPS 的对端要由 roots 里的证书签发。
-    fn trusting(roots: RootCertStore, proxy: Option<&str>, dscp: u8) -> Result<Self, FetchError> {
+    fn trusting(
+        roots: RootCertStore,
+        proxy: Option<&str>,
+        local: Local,
+    ) -> Result<Self, FetchError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
@@ -223,7 +227,7 @@ impl Fetcher {
             ),
             None => None,
         };
-        Ok(Self { tls: TlsConnector::from(Arc::new(tls)), proxy, dscp })
+        Ok(Self { tls: TlsConnector::from(Arc::new(tls)), proxy, local })
     }
 
     /// 发起一次 GET，对方的响应头回来后返回。与官方客户端一样，不声明正文长度的响应不收。
@@ -290,14 +294,14 @@ impl Fetcher {
     async fn reach(&self, target: &Target, proxy: Option<&Proxy>) -> io::Result<TcpStream> {
         let (host, port) = (target.host.as_str(), target.port);
         match proxy {
-            None => dial::dial(host, port, self.dscp).await,
+            None => dial::dial(host, port, self.local).await,
             Some(Proxy::Socks(proxy_host, proxy_port)) => {
-                let mut stream = dial::dial(proxy_host, *proxy_port, self.dscp).await?;
+                let mut stream = dial::dial(proxy_host, *proxy_port, self.local).await?;
                 proxy::socks5(&mut stream, host, port).await?;
                 Ok(stream)
             }
             Some(Proxy::Http(proxy_host, proxy_port)) => {
-                let mut stream = dial::dial(proxy_host, *proxy_port, self.dscp).await?;
+                let mut stream = dial::dial(proxy_host, *proxy_port, self.local).await?;
                 // 明文的请求直接交给代理转发，用不着隧道
                 if target.secure {
                     proxy::tunnel(&mut stream, host, port).await?;
@@ -487,7 +491,7 @@ mod tests {
     async fn an_https_address_is_fetched_over_tls() {
         let (roots, acceptor) = identity();
         let (port, heads) = serve(acceptor, false).await;
-        let fetcher = Fetcher::trusting(roots, None, 0).unwrap();
+        let fetcher = Fetcher::trusting(roots, None, Local::default()).unwrap();
 
         let body = fetch(&fetcher, &format!("https://localhost:{port}/x")).await.unwrap();
 
@@ -501,7 +505,7 @@ mod tests {
         let (roots, acceptor) = identity();
         let (port, heads) = serve(acceptor, true).await;
         let proxy = format!("http://127.0.0.1:{port}");
-        let fetcher = Fetcher::trusting(roots, Some(&proxy), 0).unwrap();
+        let fetcher = Fetcher::trusting(roots, Some(&proxy), Local::default()).unwrap();
 
         let body = fetch(&fetcher, "https://localhost:8443/x").await.unwrap();
 
@@ -515,7 +519,7 @@ mod tests {
     async fn a_certificate_that_nobody_vouches_for_is_refused() {
         let (_, acceptor) = identity();
         let (port, heads) = serve(acceptor, false).await;
-        let fetcher = Fetcher::new(None, 0).unwrap();
+        let fetcher = Fetcher::new(None, Local::default()).unwrap();
 
         let error = fetch(&fetcher, &format!("https://localhost:{port}/x")).await.unwrap_err();
 
@@ -527,7 +531,8 @@ mod tests {
     async fn the_mark_is_on_the_connection_whether_it_goes_to_the_host_or_to_the_proxy() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let fetcher = Fetcher::new(Some(&format!("http://127.0.0.1:{port}")), 12).unwrap();
+        let local = Local { dscp: 12, ..Local::default() };
+        let fetcher = Fetcher::new(Some(&format!("http://127.0.0.1:{port}")), local).unwrap();
 
         let here = Target::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
         assert_eq!(tos(fetcher.reach(&here, None).await.unwrap()), 48);

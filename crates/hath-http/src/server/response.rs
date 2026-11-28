@@ -9,8 +9,8 @@ use hath_protocol::hvfile::HvFile;
 use hath_protocol::request::{Command, Route, route};
 use hyper::body::Incoming;
 use hyper::header::{
-    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderMap, HeaderName, HeaderValue, LOCATION, SERVER,
+    ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, LOCATION, SERVER,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
@@ -179,7 +179,9 @@ pub(crate) async fn respond(
     let mut response = Response::new(body);
     *response.status_mut() = reply.status;
     let headers = response.headers_mut();
-    headers.insert(SERVER, shared.server_name.clone());
+    if let Some(name) = &shared.server_name {
+        headers.insert(SERVER, name.clone());
+    }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(reply.content_type));
     for (name, value) in reply.extra {
         // 这些值都是本程序自己拼出来的 ASCII，没有不合规的
@@ -215,13 +217,31 @@ async fn answer(
         Route::Robots => Reply::text(PLAIN, "User-agent: *\nDisallow: /"),
         Route::File { file, fileindex, xres } => {
             let condition = (method, headers);
-            file_reply(shared, condition, file, &fileindex, &xres).await
+            let mut reply = file_reply(shared, condition, file, &fileindex, &xres).await;
+            if reply.status.is_success() {
+                // 官方客户端不发这个头；与 hath-rust 一样带上
+                reply.extra.push((CONTENT_DISPOSITION, disposition(target)));
+            }
+            reply
         }
         Route::SpeedTest(size) => Reply::random(size),
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
             command_reply(shared, command).await
         }
+    }
+}
+
+/// 文件该怎样交给浏览器：就地显示，另存时叫地址 /h/{fileid}/{additional}/{filename} 末尾的
+/// 那个名字。名字里有转义（%）或者写不进引号里的字符时就不提它，浏览器自己会从地址里认出来。
+fn disposition(target: &str) -> String {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'%');
+    match path.splitn(5, '/').nth(4) {
+        Some(name) if !name.is_empty() && name.bytes().all(plain) => {
+            format!("inline; filename=\"{name}\"")
+        }
+        _ => "inline".to_owned(),
     }
 }
 

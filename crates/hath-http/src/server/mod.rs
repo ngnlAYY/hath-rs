@@ -73,6 +73,8 @@ pub struct Context {
     pub temp_dir: PathBuf,
     /// 服务器要求开始下载画廊时，在这上面通知一声。
     pub start_downloader: Arc<Notify>,
+    /// 响应里带不带 Server 头。不带的话，扫描器就认不出这是个 H@H 客户端。
+    pub server_header: bool,
 }
 
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
@@ -88,8 +90,16 @@ impl Server {
     /// 一开始只有 RPC 服务器连得进来，供它在登录过程中测试本客户端；
     /// allow_normal_connections 之后才对所有人开放。
     pub fn start(listener: TcpListener, p12: &[u8], context: Context) -> io::Result<Self> {
-        let Context { credentials, settings, cache, rpc, fetcher, temp_dir, start_downloader } =
-            context;
+        let Context {
+            credentials,
+            settings,
+            cache,
+            rpc,
+            fetcher,
+            temp_dir,
+            start_downloader,
+            server_header,
+        } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -104,10 +114,12 @@ impl Server {
         tls.ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
         tls.session_storage = Arc::new(NoServerSessionStorage {});
         tls.send_tls13_tickets = 1;
-        let server_name = HeaderValue::try_from(format!(
-            "Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}"
-        ))
-        .map_err(io::Error::other)?;
+        let server_name = if server_header {
+            let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
+            Some(HeaderValue::try_from(name).map_err(io::Error::other)?)
+        } else {
+            None
+        };
         let throttle = {
             let settings = settings.read();
             let rate = if settings.disable_bwm { 0 } else { settings.throttle_bytes };
@@ -193,8 +205,8 @@ struct Shared {
     gate: Arc<Gate>,
     overload_notice: Cooldown,
     verification: Cooldown,
-    /// Server 头的内容。
-    server_name: HeaderValue,
+    /// Server 头的内容；不发这个头时是 None。
+    server_name: Option<HeaderValue>,
 }
 
 impl Shared {

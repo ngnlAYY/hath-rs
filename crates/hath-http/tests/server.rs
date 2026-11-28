@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use hath_cache::Cache;
-use hath_fetch::Fetcher;
+use hath_fetch::{Fetcher, Local};
 use hath_http::{Context, Server};
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
@@ -106,6 +106,16 @@ struct Fixture {
 
 /// 启动服务，但还停在启动阶段。缓存里是 files 这些文件，RPC 服务器在 rpc 这个地址上。
 async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
+    bind_naming(cache_dir, files, rpc, true).await
+}
+
+/// 与 bind 一样；server_header 是响应里报不报自己是什么服务器。
+async fn bind_naming(
+    cache_dir: &Path,
+    files: &[HvFile],
+    rpc: SocketAddr,
+    server_header: bool,
+) -> Fixture {
     let ranges: Vec<String> =
         files.iter().map(|file| format!("{:04x}", file.static_range())).collect();
     let mut settings = Settings::default();
@@ -115,7 +125,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
     let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
+    let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
     let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
 
     let (certificate, p12) = issue();
@@ -130,6 +140,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
         fetcher,
         temp_dir: temp.path().to_owned(),
         start_downloader: start_downloader.clone(),
+        server_header,
     };
     let server = Server::start(listener, &p12, context).unwrap();
     Fixture { server, certificate, temp, start_downloader }
@@ -253,6 +264,51 @@ async fn a_cached_file_is_sent_with_the_official_headers() {
         assert!(reply.has(header), "{header} is missing from {:?}", reply.headers);
     }
     assert!(reply.headers.iter().any(|line| line.starts_with("Date: ")));
+}
+
+#[tokio::test]
+async fn the_server_does_not_name_itself_when_told_not_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = bind_naming(dir.path(), &[file], rpc_elsewhere().await, false).await;
+    fixture.server.allow_normal_connections();
+
+    let reply = get(&fixture, &file_url(&file)).await;
+
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert_eq!(reply.text(), "0123456789");
+    let named = |line: &String| line.to_ascii_lowercase().starts_with("server:");
+    assert!(!reply.headers.iter().any(named), "{:?}", reply.headers);
+}
+
+#[tokio::test]
+async fn a_file_is_handed_over_under_the_name_at_the_end_of_its_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
+    let url = file_url(&file);
+    let disposition = |reply: &Reply| -> Vec<String> {
+        let told = |line: &&String| line.starts_with("Content-Disposition: ");
+        reply.headers.iter().filter(told).cloned().collect()
+    };
+
+    let reply = get(&fixture, &url).await;
+    assert_eq!(disposition(&reply), ["Content-Disposition: inline; filename=\"x.jpg\""]);
+    let reply = get_with(&fixture, &url, "Range: bytes=2-5").await;
+    assert_eq!(reply.status, "HTTP/1.1 206 Partial Content");
+    assert_eq!(disposition(&reply), ["Content-Disposition: inline; filename=\"x.jpg\""]);
+
+    // 转义过的名字浏览器自己从地址里认，引号会把头弄坏，没有名字也不要紧
+    for name in ["/%E5%9B%BE.jpg", "/a\"b.jpg", "/", ""] {
+        let reply = get(&fixture, &url.replace("/x.jpg", name)).await;
+        assert_eq!(reply.status, "HTTP/1.1 200 OK", "{name}");
+        assert_eq!(disposition(&reply), ["Content-Disposition: inline"], "{name}");
+    }
+
+    // 不发文件的时候没有这个头
+    let reply = get(&fixture, &url.replace("keystamp=", "keystamp=1")).await;
+    assert_eq!(reply.status, "HTTP/1.1 403 Forbidden");
+    assert_eq!(disposition(&reply), [] as [&str; 0]);
 }
 
 #[tokio::test]

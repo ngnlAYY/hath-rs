@@ -9,6 +9,7 @@ mod upkeep;
 
 use std::process::ExitCode;
 
+use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
 use tokio::runtime::Runtime;
 use tracing::error;
 
@@ -16,6 +17,13 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help") {
         print!("{}", bootstrap::cli::HELP);
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!(
+            "hath-rs {} (Hentai@Home {CLIENT_VERSION} Build {CLIENT_BUILD})",
+            env!("CARGO_PKG_VERSION")
+        );
         return ExitCode::SUCCESS;
     }
 

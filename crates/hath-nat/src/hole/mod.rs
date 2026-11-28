@@ -5,7 +5,7 @@ use std::fmt;
 use std::future;
 use std::io;
 use std::mem;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -41,6 +41,8 @@ const BEATS_PER_CHECK: u32 = 20;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// 本地地址；0.0.0.0 表示哪个都行。
+    pub local_address: Ipv4Addr,
     /// 本地端口；0 表示由系统挑一个。
     pub local_port: u16,
     /// STUN 服务器，写成“主机”或者“主机:端口”；它们得支持 TCP。
@@ -56,6 +58,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            local_address: Ipv4Addr::UNSPECIFIED,
             local_port: 0,
             stun_servers: STUN_SERVERS.map(String::from).to_vec(),
             keepalive_host: "www.baidu.com".to_owned(),
@@ -107,7 +110,8 @@ pub struct Hole {
 impl Hole {
     /// 打洞。返回的监听套接字收得到发往公网地址的连接。须在 runtime 里调用。
     pub async fn punch(config: Config) -> Result<(TcpListener, Self), PunchError> {
-        let asked = Local { port: config.local_port, dscp: config.dscp };
+        let asked =
+            Local { address: config.local_address, port: config.local_port, dscp: config.dscp };
         let listener = shared_port::listen(asked).map_err(PunchError::Listen)?;
         let local_port = listener.local_addr().map_err(PunchError::Listen)?.port();
         let local = Local { port: local_port, ..asked };

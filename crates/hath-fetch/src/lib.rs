@@ -2,4 +2,4 @@
 
 mod client;
 
-pub use client::{FetchError, Fetcher, Incoming, Limits};
+pub use client::{FetchError, Fetcher, Incoming, Limits, Local};
