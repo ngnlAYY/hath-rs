@@ -1,4 +1,9 @@
+# 与 Cargo.toml 里工作区的 edition 相同：不经 cargo、直接运行 rustfmt 时也按同一个版次解析。
 edition = "2024"
+# 行宽上限。
 max_width = 100
+# 只在 Linux 和容器里构建、运行，换行统一用 LF。
 newline_style = "Unix"
+# 一行放得下的就不拆开。生产源码有单文件 600 行（mod.rs 500 行）的上限，最长的几个 mod.rs
+# 离上限不远，行数要省着用。
 use_small_heuristics = "Max"
