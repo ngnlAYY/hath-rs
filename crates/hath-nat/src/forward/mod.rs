@@ -3,8 +3,9 @@
 
 use std::convert::Infallible;
 use std::fmt;
+use std::iter;
 use std::mem;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -22,8 +23,9 @@ pub struct ForwardConfig {
     pub port: u16,
     /// NAT-PMP 的请求发往哪里；None 表示默认网关。
     pub natpmp_gateway: Option<SocketAddrV4>,
-    /// 找 UPnP 路由器的搜索发往哪里。
-    pub upnp_search: SocketAddrV4,
+    /// 找 UPnP 路由器的搜索发往哪里。None 表示发给局域网里所有的设备，另外单独给默认网关
+    /// 发一份：多播出不去的时候（比如它让代理软件的虚拟网卡接走了），路由器照样收得到。
+    pub upnp_search: Option<SocketAddrV4>,
     /// 搜索发出之后，答复等多久。
     pub upnp_search_wait: Duration,
     /// 隔多久续一次。
@@ -35,7 +37,7 @@ impl Default for ForwardConfig {
         Self {
             port: 0,
             natpmp_gateway: None,
-            upnp_search: upnp::SEARCH_GROUP,
+            upnp_search: None,
             upnp_search_wait: Duration::from_secs(3),
             renew_interval: Duration::from_secs(60),
         }
@@ -100,17 +102,18 @@ impl Route {
     /// 建立转发：两种协议挨个试。
     async fn open(config: &ForwardConfig) -> Result<Self, ForwardError> {
         let (port, lifetime) = (config.port, config.lifetime());
-        let gateway = config
-            .natpmp_gateway
-            .or_else(|| gateway::default_gateway().map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
-        let natpmp = match gateway {
+        let gateway = gateway::default_gateway();
+        let natpmp_gateway =
+            config.natpmp_gateway.or(gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
+        let natpmp = match natpmp_gateway {
             Some(gateway) => match natpmp::map(gateway, port, lifetime).await {
                 Ok(()) => return Ok(Self::NatPmp(gateway)),
                 Err(reason) => reason,
             },
             None => "this machine has no default gateway".to_owned(),
         };
-        match upnp::open(config.upnp_search, config.upnp_search_wait, port, lifetime).await {
+        let targets = search_targets(config.upnp_search, gateway);
+        match upnp::open(&targets, config.upnp_search_wait, port, lifetime).await {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
         }
@@ -139,6 +142,16 @@ impl fmt::Display for Route {
             Self::NatPmp(gateway) => write!(f, "{} (NAT-PMP)", gateway.ip()),
             Self::Upnp(service) => write!(f, "{} (UPnP)", service.router()),
         }
+    }
+}
+
+/// 找 UPnP 路由器的搜索发往哪些地址。
+fn search_targets(search: Option<SocketAddrV4>, gateway: Option<Ipv4Addr>) -> Vec<SocketAddrV4> {
+    match search {
+        Some(target) => vec![target],
+        None => iter::once(upnp::SEARCH_GROUP)
+            .chain(gateway.map(|ip| SocketAddrV4::new(ip, upnp::SEARCH_GROUP.port())))
+            .collect(),
     }
 }
 
@@ -193,5 +206,31 @@ impl Keeper {
                 self.failing = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_search_also_goes_to_the_default_gateway_by_itself() {
+        let group = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
+        let gateway = Ipv4Addr::new(192, 168, 1, 1);
+        assert_eq!(search_targets(None, Some(gateway)), [group, SocketAddrV4::new(gateway, 1900)]);
+        assert_eq!(search_targets(None, None), [group]);
+
+        let chosen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19000);
+        assert_eq!(search_targets(Some(chosen), Some(gateway)), [chosen]);
+    }
+
+    #[test]
+    fn the_lease_is_three_renewals_long_and_never_zero() {
+        let lifetime = |renew_interval| {
+            ForwardConfig { renew_interval, ..ForwardConfig::default() }.lifetime()
+        };
+        assert_eq!(lifetime(Duration::from_secs(60)), 180);
+        assert_eq!(lifetime(Duration::from_millis(20)), 1);
+        assert_eq!(lifetime(Duration::MAX / 4), u32::MAX);
     }
 }

@@ -16,6 +16,9 @@ const MAX_REPLY: usize = 256 * 1024;
 
 const DEFAULT_PORT: u16 = 80;
 
+/// 分块传输的正文以长度为 0 的一块收尾。
+const LAST_CHUNK: &[u8] = b"\r\n0\r\n\r\n";
+
 const AGENT: &str = "hath-rs UPnP/1.1";
 
 /// 把 http://地址[:端口]/路径 拆成主机和路径。只认 IPv4 地址：路由器给的都是这样的，
@@ -88,13 +91,19 @@ async fn converse(host: SocketAddrV4, request: &[u8], reply: &mut Vec<u8>) -> io
         if reply.len() > MAX_REPLY {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "the reply is too long"));
         }
-        let complete = head(reply).is_some_and(|head| {
-            head.length.is_some_and(|length| reply.len() >= head.body.saturating_add(length))
-        });
-        if complete {
+        if complete(reply) {
             return Ok(());
         }
     }
+}
+
+/// 答复是不是收全了。说不准的（既没有报长度、也不是分块传的）得等对方关连接。
+fn complete(reply: &[u8]) -> bool {
+    head(reply).is_some_and(|head| match head.length {
+        _ if head.chunked => reply.ends_with(LAST_CHUNK),
+        Some(length) => reply.len() >= head.body.saturating_add(length),
+        None => false,
+    })
 }
 
 /// 答复的头部说了些什么。
@@ -192,6 +201,19 @@ mod tests {
         assert_eq!(parse(b"HTTP/1.0 200 OK\r\n\r\nall of it"), Some((200, "all of it".to_owned())));
         assert_eq!(parse(b"HTTP/1.1 200 OK\r\nContent-Le"), None);
         assert_eq!(parse(b"garbage\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn a_reply_is_complete_once_its_length_or_its_last_chunk_is_in() {
+        assert!(!complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell"));
+        assert!(complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"));
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert!(!complete(format!("{chunked}4\r\n<roo\r\n").as_bytes()));
+        assert!(complete(format!("{chunked}4\r\n<roo\r\n0\r\n\r\n").as_bytes()));
+        assert!(complete(format!("{chunked}0\r\n\r\n").as_bytes()));
+        // 没说有多长：只有等连接关了才知道
+        assert!(!complete(b"HTTP/1.0 200 OK\r\n\r\nall of it"));
+        assert!(!complete(b"HTTP/1.1 200 OK\r\nContent-Le"));
     }
 
     #[test]

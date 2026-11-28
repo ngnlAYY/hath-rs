@@ -144,7 +144,7 @@ async fn router(only_permanent: bool) -> Router {
             let (length, from) = ssdp.recv_from(&mut request).await.unwrap();
             let request = String::from_utf8_lossy(&request[..length]);
             assert!(request.starts_with("M-SEARCH * HTTP/1.1\r\n"), "{request}");
-            assert!(request.contains("\r\nHOST: 239.255.255.250:1900\r\n"), "{request}");
+            assert!(request.contains(&format!("\r\nHOST: {search}\r\n")), "{request}");
             assert!(request.contains("\r\nMAN: \"ssdp:discover\"\r\n"), "{request}");
             assert!(request.contains(&format!("\r\nST: {DEVICE}\r\n")), "{request}");
             let answer = format!(
@@ -231,7 +231,7 @@ fn config(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration)
     ForwardConfig {
         port: PORT,
         natpmp_gateway: Some(gateway),
-        upnp_search: search,
+        upnp_search: Some(search),
         upnp_search_wait: Duration::from_millis(200),
         renew_interval,
     }
