@@ -1,0 +1,220 @@
+//! 运行期设置：服务器下发的 key=value，对应官方客户端 Settings 里的同名项。
+
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::hvfile::{HvFile, is_lower_hex};
+
+/// 一条设置没有被应用的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyError {
+    /// 不认识的键。
+    Unknown,
+    /// 值无法解析。
+    Invalid,
+    /// 值有效，但要重启客户端才会生效。
+    RestartRequired,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// 服务器要求的最低 build；高于本客户端时不能接入网络。
+    pub min_client_build: u32,
+    /// 官方当前的 build；高于本客户端时提示有新版本。
+    pub cur_client_build: u32,
+    /// 服务器时间减去本机时间（秒）。
+    pub server_time_delta: i64,
+    /// 可用的 RPC 服务器；为空时使用默认域名。
+    pub rpc_servers: Vec<IpAddr>,
+    pub rpc_port: u16,
+    pub rpc_path: String,
+    /// 服务器看到的本客户端公网地址。
+    pub host: String,
+    /// 监听端口；先设置的一方生效，所以命令行可以覆盖服务器的值。
+    pub port: u16,
+    /// 上行限速（字节每秒）。
+    pub throttle_bytes: u64,
+    /// 缓存大小上限。
+    pub disk_limit_bytes: u64,
+    /// 磁盘至少保留的空闲空间。
+    pub disk_remaining_bytes: u64,
+    /// 服务器分配的 static range 数量。
+    pub static_range_count: u32,
+    static_ranges: HashSet<u16>,
+    /// 手动指定的连接数上限；0 表示按限速推算。
+    max_connections: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            min_client_build: 0,
+            cur_client_build: 0,
+            server_time_delta: 0,
+            rpc_servers: Vec::new(),
+            rpc_port: 80,
+            rpc_path: "16/rpc?".to_owned(),
+            host: String::new(),
+            port: 0,
+            throttle_bytes: 0,
+            disk_limit_bytes: 0,
+            disk_remaining_bytes: 0,
+            static_range_count: 0,
+            static_ranges: HashSet::new(),
+            max_connections: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// 应用一条设置。键不区分大小写，连字符与下划线等价。
+    pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
+        match key.to_ascii_lowercase().replace('-', "_").as_str() {
+            "min_client_build" => self.min_client_build = parse(value)?,
+            "cur_client_build" => self.cur_client_build = parse(value)?,
+            "server_time" => self.server_time_delta = parse::<i64>(value)? - unix_now(),
+            "rpc_server_port" => self.rpc_port = parse(value)?,
+            "rpc_server_ip" => {
+                self.rpc_servers = value
+                    .split(';')
+                    .filter_map(|s| s.parse::<IpAddr>().ok())
+                    .map(|ip| ip.to_canonical())
+                    .collect();
+            }
+            "rpc_path" => self.rpc_path = value.to_owned(),
+            "host" => self.host = value.to_owned(),
+            "port" => {
+                if self.port == 0 {
+                    self.port = parse(value)?;
+                }
+            }
+            "throttle_bytes" => self.throttle_bytes = parse(value)?,
+            "disklimit_bytes" => {
+                let limit = parse(value)?;
+                if limit < self.disk_limit_bytes {
+                    return Err(ApplyError::RestartRequired);
+                }
+                self.disk_limit_bytes = limit;
+            }
+            "diskremaining_bytes" => self.disk_remaining_bytes = parse(value)?,
+            "static_ranges" => {
+                let ranges: Vec<u16> = value.split(';').filter_map(parse_static_range).collect();
+                self.static_range_count = u32::try_from(ranges.len()).unwrap_or(u32::MAX);
+                self.static_ranges = ranges.into_iter().collect();
+            }
+            "static_range_count" => self.static_range_count = parse(value)?,
+            "max_connections" => self.max_connections = parse(value)?,
+            _ => return Err(ApplyError::Unknown),
+        }
+        Ok(())
+    }
+
+    /// 逐行应用服务器下发的 key=value，忽略没有等号的行。
+    /// 返回没有被应用的行和原因，由调用方记录。
+    pub fn update<'a>(
+        &mut self,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(&'a str, ApplyError)> {
+        let mut rejected = Vec::new();
+        for line in lines {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            if let Err(error) = self.apply(key, value) {
+                rejected.push((line, error));
+            }
+        }
+        rejected
+    }
+
+    /// 服务器时间（Unix 秒）：本机时钟加上测得的偏差。
+    pub fn server_time(&self) -> i64 {
+        unix_now() + self.server_time_delta
+    }
+
+    /// 同时允许的入站连接数。
+    pub fn max_connections(&self) -> u64 {
+        if self.max_connections > 0 {
+            self.max_connections
+        } else {
+            20 + (self.throttle_bytes / 10_000).min(480)
+        }
+    }
+
+    /// 文件是否落在分配给本客户端的 static range 内。
+    pub fn is_static_range(&self, file: &HvFile) -> bool {
+        self.static_ranges.contains(&file.static_range())
+    }
+}
+
+/// 本机的 Unix 时间（秒）。
+pub fn unix_now() -> i64 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
+}
+
+fn parse<T: FromStr>(value: &str) -> Result<T, ApplyError> {
+    value.parse().map_err(|_| ApplyError::Invalid)
+}
+
+/// static range 是 4 位小写十六进制；其他形式的条目忽略。
+fn parse_static_range(s: &str) -> Option<u16> {
+    if s.len() != 4 || !is_lower_hex(s) {
+        return None;
+    }
+    u16::from_str_radix(s, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_time_follows_the_server_clock() {
+        let mut settings = Settings::default();
+        let server_now = unix_now() + 1000;
+        settings
+            .apply("server_time", &server_now.to_string())
+            .unwrap();
+        assert!((999..=1001).contains(&settings.server_time_delta));
+        assert!((server_now..=server_now + 2).contains(&settings.server_time()));
+    }
+
+    #[test]
+    fn rpc_servers_are_canonical_and_skip_garbage() {
+        let mut settings = Settings::default();
+        settings
+            .apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1")
+            .unwrap();
+        let expected: Vec<IpAddr> = ["1.2.3.4", "5.6.7.8", "2001:db8::1"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(settings.rpc_servers, expected);
+    }
+
+    #[test]
+    fn update_reports_lines_that_were_not_applied() {
+        let mut settings = Settings::default();
+        let rejected = settings.update([
+            "Throttle-Bytes=50000",
+            "no equals sign",
+            "bogus=1",
+            "port=abc",
+            "rpc_path=17/rpc?x=1",
+        ]);
+        assert_eq!(settings.throttle_bytes, 50000);
+        assert_eq!(settings.rpc_path, "17/rpc?x=1");
+        assert_eq!(
+            rejected,
+            [
+                ("bogus=1", ApplyError::Unknown),
+                ("port=abc", ApplyError::Invalid)
+            ]
+        );
+    }
+}
