@@ -68,8 +68,8 @@ pub enum PunchError {
     Listen(io::Error),
     /// 连不上用来维持映射的服务器。
     KeepAlive(io::Error),
-    /// 没有一台 STUN 服务器答复。
-    NoStunServer,
+    /// 没有一台 STUN 服务器答复；带着的是最后问的那台出的错。
+    NoStunServer(io::Error),
     /// 两台 STUN 服务器看到的地址不一样：这个 NAT 给不同的目的地分配不同的映射，洞打不了。
     NotFullCone(SocketAddrV4, SocketAddrV4),
 }
@@ -81,7 +81,9 @@ impl fmt::Display for PunchError {
             Self::KeepAlive(error) => {
                 write!(f, "could not reach the keep-alive server: {error}")
             }
-            Self::NoStunServer => f.write_str("none of the STUN servers answered"),
+            Self::NoStunServer(error) => {
+                write!(f, "none of the STUN servers answered; the last one: {error}")
+            }
             Self::NotFullCone(first, second) => write!(
                 f,
                 "the NAT is not full cone: one STUN server sees this client at {first}, another at {second}"
@@ -114,8 +116,8 @@ impl Hole {
         };
         keeper.keepalive.beat().await.map_err(PunchError::KeepAlive)?;
         // 问两台不同的服务器：完全锥形的 NAT 不管连到哪里都用同一个映射
-        let first = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
-        let second = keeper.observe().await.ok_or(PunchError::NoStunServer)?;
+        let first = keeper.observe().await.map_err(PunchError::NoStunServer)?;
+        let second = keeper.observe().await.map_err(PunchError::NoStunServer)?;
         if first != second {
             return Err(PunchError::NotFullCone(first, second));
         }
@@ -165,8 +167,10 @@ struct Keeper {
 }
 
 impl Keeper {
-    /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止。
-    async fn observe(&mut self) -> Option<SocketAddrV4> {
+    /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止。都没有答复时，
+    /// 返回的是最后问的那台出的错。
+    async fn observe(&mut self) -> io::Result<SocketAddrV4> {
+        let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no STUN server was given");
         for _ in 0..self.stun_servers.len() {
             let server = &self.stun_servers[self.next_server];
             self.next_server = (self.next_server + 1) % self.stun_servers.len();
@@ -176,17 +180,20 @@ impl Keeper {
             match answer {
                 Ok(address) => {
                     debug!("STUN server {server} sees this client at {address}");
-                    return Some(address);
+                    return Ok(address);
                 }
-                Err(error) => debug!("STUN server {server} did not answer: {error}"),
+                Err(error) => {
+                    debug!("STUN server {server} did not answer: {error}");
+                    last = error;
+                }
             }
         }
-        None
+        Err(last)
     }
 
     /// 换一台服务器再问一次，两台都说地址是 address 才算数：单独一台答错了，不该让客户端下线。
     async fn confirm(&mut self, address: SocketAddrV4) -> bool {
-        self.observe().await == Some(address)
+        self.observe().await.is_ok_and(|seen| seen == address)
     }
 
     async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
@@ -221,9 +228,14 @@ impl Keeper {
             if !check_due {
                 continue;
             }
-            let Some(address) = self.observe().await else {
-                warn!("None of the STUN servers answered; the public address was not checked");
-                continue;
+            let address = match self.observe().await {
+                Ok(address) => address,
+                Err(error) => {
+                    warn!(
+                        "None of the STUN servers answered (the last one: {error}); the public address was not checked"
+                    );
+                    continue;
+                }
             };
             if address != *announce.borrow() && !self.confirm(address).await {
                 warn!("The STUN servers disagree about the public address; checking again shortly");

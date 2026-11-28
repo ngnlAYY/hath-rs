@@ -124,7 +124,34 @@ async fn punching_fails_when_no_stun_server_answers() {
     let Err(error) = Hole::punch(config(vec![nobody], http)).await else {
         panic!("the hole should not have been punched");
     };
-    assert!(matches!(error, PunchError::NoStunServer));
+    assert!(matches!(error, PunchError::NoStunServer(_)));
+    // 为什么没有答复，也说得出来
+    let error = error.to_string();
+    assert!(error.contains("none of the STUN servers answered; the last one: "), "{error}");
+    assert!(error.to_lowercase().contains("refused"), "{error}");
+}
+
+#[tokio::test]
+async fn servers_that_a_proxy_answers_for_are_not_taken_for_the_real_ones() {
+    // 198.18.0.0/15 里的地址是代理软件造出来的；这里在连接之前就拦下了，没有包发出去
+    let (http, _) = http_server(usize::MAX).await;
+    let Err(error) = Hole::punch(config(vec!["198.18.0.1:3478".to_owned()], http)).await else {
+        panic!("the hole should not have been punched");
+    };
+    assert!(matches!(error, PunchError::NoStunServer(_)));
+    let error = error.to_string();
+    assert!(error.contains("keep this client out of the proxy"), "{error}");
+
+    let stun = vec![stun_server(no_skew()).await];
+    let Err(error) = Hole::punch(config(stun, "198.19.0.1".to_owned())).await else {
+        panic!("the hole should not have been punched");
+    };
+    assert!(matches!(error, PunchError::KeepAlive(_)));
+    let error = error.to_string();
+    assert!(
+        error.contains("answers for 198.19.0.1 with the made-up address 198.19.0.1"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
