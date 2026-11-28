@@ -1,8 +1,8 @@
 //! 本地没有的文件：向上游取，边下载边转给请求方，下完并核对无误后收进缓存。
-//! 对应官方客户端的 ProxyFileDownloader。
+//! 对应官方客户端的 ProxyFileDownloader。同一个文件同时有几个请求来要时，只取一回。
 
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +10,7 @@ use std::time::Duration;
 use hath_fetch::{FetchError, Incoming, Limits};
 use hath_protocol::hvfile::HvFile;
 use hyper::StatusCode;
+use parking_lot::Mutex;
 use sha1::{Digest, Sha1};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
@@ -31,12 +32,28 @@ const LIMITS: Limits = Limits { stall: Duration::from_secs(30), total: DOWNLOAD_
 const ATTEMPTS: usize = 3;
 
 /// 一个正在从上游下载的文件，供答复请求的那一边读。
+#[derive(Clone)]
 pub(crate) struct Relayed {
-    /// 下载任务正在写的那个临时文件。
-    pub(crate) handle: File,
+    /// 下载任务正在写的那个临时文件。要这个文件的各个请求共用这一个句柄，所以谁读都得
+    /// 先定位。
+    pub(crate) handle: Arc<tokio::sync::Mutex<tokio::fs::File>>,
     /// 已经写进临时文件的字节数。下载任务结束时通道关闭：那时还没收全，就是下载失败了。
     pub(crate) progress: watch::Receiver<u64>,
 }
+
+/// 向上游取一个文件，走到了哪一步。
+#[derive(Clone)]
+pub(crate) enum Stage {
+    /// 还在问服务器去哪里取、等上游答复。
+    Asking,
+    /// 上游答复了，正文正在下载。
+    Flowing(Relayed),
+    /// 取不了；带着的是该答复给请求方的状态码。
+    Refused(StatusCode),
+}
+
+/// 眼下正在向上游取的文件，和各自走到了哪一步。
+pub(crate) type Relays = Mutex<HashMap<HvFile, watch::Receiver<Stage>>>;
 
 /// 向上游取文件时出的岔子。
 enum Failure {
@@ -76,51 +93,52 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// 开始向上游取 file。上游的响应头回来、确认可用之后返回，正文由另一个任务接着下载；
-/// 取不了时返回该答复给请求方的状态码。
+/// 向上游取 file，或者搭上已经在取它的那一回。上游的响应头回来、确认可用之后返回，正文由
+/// 另一个任务接着下载；取不了时返回该答复给请求方的状态码。
 pub(crate) async fn start(
     shared: &Arc<Shared>,
     file: HvFile,
     fileindex: &str,
     xres: &str,
 ) -> Result<Relayed, StatusCode> {
-    let fileid = file.to_string();
-    let sources = match shared.rpc.static_range_fetch(fileindex, xres, &fileid).await {
-        Ok(sources) => sources,
-        Err(error) => {
-            warn!("Could not ask the server where to fetch {fileid} from: {error}");
-            Vec::new()
-        }
-    };
-    let job = Job {
-        shared: shared.clone(),
-        file,
-        sources,
-        signature: shared.credentials.hath_request(&fileid),
-    };
-    // 与官方客户端一样：没有来源是 404，来源都连不上是 500，有来源答复了但长度不能接受是 502
-    let mut status = if job.sources.is_empty() {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    };
-    for index in 0..job.sources.len() {
-        match job.request(index).await {
-            Ok(incoming) => {
-                return job.begin(incoming, index).await.map_err(|error| {
-                    warn!("Could not create a temporary file for {fileid}: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR
-                });
-            }
-            Err(failure) => {
-                warn!("Could not fetch {fileid} from upstream: {failure}");
-                if matches!(failure, Failure::WrongLength(_) | Failure::TooLarge(_)) {
-                    status = StatusCode::BAD_GATEWAY;
-                }
-            }
-        }
+    let mut stage = shared
+        .relays
+        .lock()
+        .entry(file)
+        .or_insert_with(|| launch(shared, file, fileindex, xres))
+        .clone();
+    match stage.wait_for(|stage| !matches!(stage, Stage::Asking)).await.as_deref() {
+        Ok(Stage::Flowing(relayed)) => Ok(relayed.clone()),
+        Ok(Stage::Refused(status)) => Err(*status),
+        // 取文件的任务总会留下结果，走不到这里
+        Ok(Stage::Asking) | Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
-    Err(status)
+}
+
+/// 起一个任务去取 file，返回的通道上看得到它走到了哪一步。请求方中途走了，它也照样做完。
+fn launch(
+    shared: &Arc<Shared>,
+    file: HvFile,
+    fileindex: &str,
+    xres: &str,
+) -> watch::Receiver<Stage> {
+    let (stage, watching) = watch::channel(Stage::Asking);
+    let (shared, fileindex, xres) = (shared.clone(), fileindex.to_owned(), xres.to_owned());
+    tokio::spawn(async move {
+        let job = Job::new(&shared, file, &fileindex, &xres).await;
+        match job.open().await {
+            Ok((incoming, index, relayed, temp, transfer)) => {
+                stage.send_replace(Stage::Flowing(relayed));
+                job.download(incoming, index, temp, transfer).await;
+            }
+            Err(status) => {
+                stage.send_replace(Stage::Refused(status));
+            }
+        }
+        // 到这里文件要么已经在缓存里，要么没取成：再有人来要，就不该搭这一回了
+        shared.relays.lock().remove(&file);
+    });
+    watching
 }
 
 /// 取一个文件要用到的东西。
@@ -134,6 +152,56 @@ struct Job {
 }
 
 impl Job {
+    /// 问服务器 file 可以去哪里取。
+    async fn new(shared: &Arc<Shared>, file: HvFile, fileindex: &str, xres: &str) -> Self {
+        let fileid = file.to_string();
+        let sources = match shared.rpc.static_range_fetch(fileindex, xres, &fileid).await {
+            Ok(sources) => sources,
+            Err(error) => {
+                warn!("Could not ask the server where to fetch {fileid} from: {error}");
+                Vec::new()
+            }
+        };
+        Self {
+            shared: shared.clone(),
+            file,
+            sources,
+            signature: shared.credentials.hath_request(&fileid),
+        }
+    }
+
+    /// 挨个来源去要，直到有一个答复得可用，再备好临时文件。得到那个响应、它是第几个来源，
+    /// 以及下载要用的东西；都不行时得到该答复给请求方的状态码。
+    async fn open(
+        &self,
+    ) -> Result<(Incoming, usize, Relayed, NamedTempFile, Transfer), StatusCode> {
+        let file = self.file;
+        // 与官方客户端一样：没有来源是 404，来源都连不上是 500，有来源答复了但长度不能接受是 502
+        let mut status = if self.sources.is_empty() {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        for index in 0..self.sources.len() {
+            match self.request(index).await {
+                Ok(incoming) => {
+                    let (relayed, temp, transfer) = self.begin().await.map_err(|error| {
+                        warn!("Could not create a temporary file for {file}: {error}");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
+                    return Ok((incoming, index, relayed, temp, transfer));
+                }
+                Err(failure) => {
+                    warn!("Could not fetch {file} from upstream: {failure}");
+                    if matches!(failure, Failure::WrongLength(_) | Failure::TooLarge(_)) {
+                        status = StatusCode::BAD_GATEWAY;
+                    }
+                }
+            }
+        }
+        Err(status)
+    }
+
     /// 向第 index 个来源要这个文件；对方声明的长度不对就不要。
     async fn request(&self, index: usize) -> Result<Incoming, Failure> {
         let headers = [("Hath-Request", self.signature.as_str())];
@@ -149,10 +217,10 @@ impl Job {
         Ok(incoming)
     }
 
-    /// 建好临时文件，把正文交给另一个任务去下载。
-    async fn begin(self, incoming: Incoming, index: usize) -> io::Result<Relayed> {
+    /// 建好临时文件：一头给下载写，一头给答复请求的那一边读。
+    async fn begin(&self) -> io::Result<(Relayed, NamedTempFile, Transfer)> {
         let dir = self.shared.temp_dir.clone();
-        let (temp, writer, handle) = blocking(move || {
+        let (temp, writer, reader) = blocking(move || {
             let temp = tempfile::Builder::new().prefix(TEMP_FILE_PREFIX).tempfile_in(dir)?;
             let (writer, reader) = (temp.reopen()?, temp.reopen()?);
             Ok((temp, writer, reader))
@@ -165,13 +233,13 @@ impl Job {
             written: 0,
             progress,
         };
-        tokio::spawn(self.download(incoming, index, temp, transfer));
-        Ok(Relayed { handle, progress: watching })
+        let handle = Arc::new(tokio::sync::Mutex::new(tokio::fs::File::from_std(reader)));
+        Ok((Relayed { handle, progress: watching }, temp, transfer))
     }
 
-    /// 把文件收全、核对、收进缓存。请求方中途走了也照样做完。
+    /// 把文件收全、核对、收进缓存。
     async fn download(
-        self,
+        &self,
         first: Incoming,
         first_index: usize,
         temp: NamedTempFile,

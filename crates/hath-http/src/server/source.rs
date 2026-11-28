@@ -1,6 +1,6 @@
 //! 流式正文的来源：缓存里的文件、正在从上游下载的文件，以及测速用的随机数据。
 
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -69,7 +69,6 @@ pub(crate) async fn send_file(
 /// 把正在从上游下载的文件转给请求方：下载任务写到哪里，就送到哪里。
 pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
     let Relayed { handle, mut progress } = relayed;
-    let mut handle = tokio::fs::File::from_std(handle);
     let mut sent = 0;
     while sent < length {
         let news = progress.wait_for(|&written| written > sent);
@@ -80,7 +79,7 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
         };
         while sent < available {
             let mut chunk = vec![0; next_length(available - sent, sink.chunk_size())];
-            if let Err(error) = handle.read_exact(&mut chunk).await {
+            if let Err(error) = read_at(&handle, sent, &mut chunk).await {
                 warn!("Could not read back a file that is being fetched from upstream: {error}");
                 return;
             }
@@ -90,6 +89,18 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
             }
         }
     }
+}
+
+/// 从文件的 offset 处起把 chunk 读满。句柄是几个请求共用的，谁读都得先定位。
+async fn read_at(
+    handle: &tokio::sync::Mutex<tokio::fs::File>,
+    offset: u64,
+    chunk: &mut [u8],
+) -> io::Result<()> {
+    let mut handle = handle.lock().await;
+    handle.seek(SeekFrom::Start(offset)).await?;
+    handle.read_exact(chunk).await?;
+    Ok(())
 }
 
 /// 送出 length 个字节的随机数据。

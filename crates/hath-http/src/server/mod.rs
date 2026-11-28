@@ -35,6 +35,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use self::relay::Relays;
 pub use self::relay::TEMP_FILE_PREFIX;
 use crate::admission::{Gate, Peer, Ticket};
 use crate::cert::{self, Identity};
@@ -121,6 +122,7 @@ impl Server {
             rpc,
             fetcher,
             temp_dir,
+            relays: Relays::default(),
             start_downloader,
             provider,
             identity,
@@ -180,6 +182,8 @@ struct Shared {
     rpc: Arc<RpcClient>,
     fetcher: Arc<Fetcher>,
     temp_dir: PathBuf,
+    /// 眼下正在向上游取的文件。
+    relays: Relays,
     start_downloader: Arc<Notify>,
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,

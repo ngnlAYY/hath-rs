@@ -9,6 +9,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use hath_cache::Cache;
@@ -416,6 +417,67 @@ async fn what_upstream_sends_is_not_kept_when_it_is_corrupt() {
 
     downloads_settled(&fixture).await;
     assert!(!path.exists());
+}
+
+/// 慢吞吞的上游每一步之间停这么久。
+const PAUSE: Duration = Duration::from_millis(150);
+
+/// 一台慢吞吞的上游：停一下才答复，正文分两半发，中间再停两下。返回它的地址和它收到的
+/// 请求数。
+async fn slow_upstream(body: Vec<u8>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            counter.fetch_add(1, Ordering::Relaxed);
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                tokio::time::sleep(PAUSE).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                socket.write_all(head.as_bytes()).await.unwrap();
+                let (first, second) = body.split_at(body.len() / 2);
+                socket.write_all(first).await.unwrap();
+                tokio::time::sleep(PAUSE * 2).await;
+                socket.write_all(second).await.unwrap();
+            });
+        }
+    });
+    (address, asked)
+}
+
+#[tokio::test]
+async fn visitors_asking_for_the_same_missing_file_share_one_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = "0123456789".repeat(20_000);
+    let file = store(dir.path(), &content);
+    let path = file.local_path(dir.path());
+    let (upstream, asked) = slow_upstream(content.clone().into_bytes()).await;
+    let source = format!("http://{upstream}/whatever");
+    let fixture = start(dir.path(), &[file], rpc_answering(signed(&[&source])).await).await;
+    fs::remove_file(&path).unwrap();
+    let url = file_url(&file);
+
+    // 头两位在上游答复之前就到了；第三位到的时候，正文已经下了一半
+    let latecomer = async {
+        tokio::time::sleep(PAUSE * 2).await;
+        get(&fixture, &url).await
+    };
+    let replies = tokio::join!(get(&fixture, &url), get(&fixture, &url), latecomer);
+
+    for reply in [replies.0, replies.1, replies.2] {
+        assert_eq!(reply.status, "HTTP/1.1 200 OK");
+        assert_eq!(reply.text(), content);
+    }
+    downloads_settled(&fixture).await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
