@@ -2,6 +2,7 @@
 //! 直到被要求退出，或者出了没法继续的错。对应官方客户端的 HentaiAtHomeClient。
 
 pub mod cli;
+mod handshake;
 mod listener;
 mod login;
 mod nat;
@@ -9,6 +10,7 @@ mod storage;
 
 use std::convert::Infallible;
 use std::error::Error;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,6 @@ use hath_fetch::Fetcher;
 use hath_gallery::Downloader;
 use hath_http::{Context, Server};
 use hath_nat::Forward;
-use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
@@ -38,6 +39,10 @@ const STARTUP_BLACKLIST_WINDOW: u64 = 259_200;
 /// 告诉服务器要下线之后，它还会有一小会儿把请求派过来：这段时间里继续接受连接。
 const LINGER: Duration = Duration::from_secs(5);
 
+/// 没法继续的时候，说完缘故歇这么久才退，与 hath-rust 一样。守着本程序的东西（docker、
+/// systemd）多半立刻把它再拉起来，而接连启动几次，服务器就把这个客户端关在门外。
+const FAILURE_PAUSE: Duration = Duration::from_secs(5);
+
 /// 停止接受连接之后，最多再等这么多秒，让已经在处理的请求做完。
 const DRAIN_SECONDS: u64 = 25;
 
@@ -49,7 +54,20 @@ const FAREWELLS: [&str; 5] = [
     "Good-night",
 ];
 
-pub async fn run(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>> {
+/// 把客户端从头跑到尾；返回的是进程的退出码。
+pub async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
+    let Err(failure) = run_client(args, logs).await else {
+        return ExitCode::SUCCESS;
+    };
+    error!("{failure}");
+    tokio::select! {
+        () = tokio::time::sleep(FAILURE_PAUSE) => {}
+        () = exit_requested() => {}
+    }
+    ExitCode::FAILURE
+}
+
+async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>> {
     // 日志往哪里写、控制台上打多少都看命令行，所以先读它；这之前的话只上得了控制台
     let (options, settings) = cli::parse(args);
     logs.quiet(options.quiet);
@@ -111,115 +129,6 @@ fn notice(lines: &[&str]) {
     info!("{rule}");
 }
 
-/// 向服务器同步时钟，并确认它还接受这个版本。
-async fn contact(rpc: &RpcClient, settings: &RwLock<Settings>) -> Result<(), Box<dyn Error>> {
-    info!("Getting initial stats from server...");
-    rpc.server_stat()
-        .await
-        .map_err(|error| format!("Failed to get initial stats from server: {error}"))?;
-
-    let (min_build, cur_build, time_delta) = {
-        let settings = settings.read();
-        (settings.min_client_build, settings.cur_client_build, settings.server_time_delta)
-    };
-    if min_build > CLIENT_BUILD {
-        return Err(format!(
-            "The server requires build {min_build} or newer, but hath-rs is compatible with build {CLIENT_BUILD}."
-        )
-        .into());
-    }
-    if cur_build > CLIENT_BUILD {
-        warn!(
-            "The official client is at build {cur_build}; hath-rs is compatible with build {CLIENT_BUILD}."
-        );
-    }
-    info!("Server contact OK; the server clock is {time_delta} s ahead of the local clock.");
-    Ok(())
-}
-
-/// 登录，取得服务器下发的设置。
-async fn log_in(rpc: &RpcClient) -> Result<(), Box<dyn Error>> {
-    info!("Reading Hentai@Home client settings from server...");
-    let code = match rpc.login().await {
-        Ok(()) => {
-            info!("Finished applying settings");
-            return Ok(());
-        }
-        Err(RpcError::Rejected(code)) => code,
-        Err(error) => return Err(format!("Failed to log in to the server: {error}").into()),
-    };
-    if code.starts_with("FAIL_STARTUP_LOOP") {
-        notice(&[
-            "The server detected that the client is stuck in a startup loop, and has blocked it for 15 minutes.",
-            "Fix whatever is preventing the client from starting, and try again in a bit.",
-        ]);
-        return Err(
-            "The client has failed too many recent startup attempts; wait 15 minutes and try again."
-                .into(),
-        );
-    }
-    if code.starts_with("FAIL_UNSUPPORTED_LOCATION") {
-        notice(&[
-            "The server detected that the client is located in a country that H@H does not support.",
-            &code,
-        ]);
-        return Err(
-            "The client appears to be located in a country that H@H does not support.".into()
-        );
-    }
-    Err(format!("Authentication failed; check your Client ID and Key (Code: {code})").into())
-}
-
-/// 告诉服务器启动完成了。它会回连测试，通过后把本客户端登记到网络里。
-/// 返回 false 表示测试没有通过，但客户端应当留着不退，方便排查。
-async fn register(rpc: &RpcClient, settings: &RwLock<Settings>) -> Result<bool, Box<dyn Error>> {
-    info!("Notifying the server that we have finished starting up the client...");
-    let code = match rpc.start().await {
-        Ok(()) => {
-            info!(
-                "Start notification successful. There may be a short wait before the server registers this client on the network."
-            );
-            return Ok(true);
-        }
-        Err(RpcError::Rejected(code)) => code,
-        Err(error) => return Err(format!("Startup notification failed: {error}").into()),
-    };
-    warn!("Startup Failure: {code}");
-    if code.starts_with("FAIL_CONNECT_TEST") {
-        let (port, host) = {
-            let settings = settings.read();
-            (settings.port, settings.host.replace("::ffff:", ""))
-        };
-        notice(&[
-            "The client has failed the external connectivity test.",
-            "The server could not connect to the client, which usually means it is not publicly reachable from the internet.",
-            &format!(
-                "If you are behind a NAT and/or firewall, check that port {port} is open and forwarded to this computer."
-            ),
-            &format!("You may also want to check that {host} matches your public IPv4 address."),
-            "Your outgoing and incoming IP address must be the same; the address above is your current outgoing IP as seen by the server.",
-            "If your setup is using a non-transparent proxy, you may be able to fix this by starting the client with --disable-ip-origin-check",
-            "This is mostly applicable if you are seeing 'Rejecting connection request during startup' errors referencing a local network IP.",
-            "The client will remain running so you can diagnose firewall and port forwarding issues.",
-            "Hit Ctrl+C to exit the program.",
-        ]);
-        return Ok(false);
-    }
-    if code.starts_with("FAIL_OTHER_CLIENT_CONNECTED") {
-        notice(&[
-            "The server detected that another client was already connected from this computer or local network.",
-            "You can only have one client running per public IPv4 address.",
-        ]);
-    } else if code.starts_with("FAIL_CID_IN_USE") {
-        notice(&[
-            "The server detected that another client is already using this Client ID.",
-            "If the client was not shut down properly and your IP changed, you may have to wait up to 24 hours for the old session to time out.",
-            "If you want to run more than one client, you have to apply for additional Client IDs.",
-        ]);
-    }
-    Err(format!("Startup Failure: {code}").into())
-}
-
 /// 启动完成的客户端。
 struct Client {
     options: Options,
@@ -242,16 +151,17 @@ struct Client {
 impl Client {
     /// 走完启动流程。返回的第二项是缓存还在后台进行的清点。
     async fn start(options: Options, settings: Settings) -> Result<(Self, Scan), Box<dyn Error>> {
-        let credentials = login::load(&options.data_dir)?;
+        let mut credentials = login::load(&options.data_dir).await?;
 
         let settings = Arc::new(RwLock::new(settings));
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
-        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+        let mut rpc =
+            Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
         info!(
             "Connecting to the Hentai@Home Server to register client with ID {}...",
             credentials.id()
         );
-        contact(&rpc, &settings).await?;
+        handshake::contact(&rpc, &settings).await?;
         let (punched, mapping) = match options.nat() {
             Some(config) => {
                 Some(Mapping::open(config, options.nat_notify_command.as_deref()).await?)
@@ -259,7 +169,14 @@ impl Client {
             None => None,
         }
         .unzip();
-        log_in(&rpc).await?;
+        // 服务器不认这份凭据时，与官方客户端一样到终端上另问一份再试
+        while !handshake::log_in(&rpc).await? {
+            let Some(entered) = login::renew(&options.data_dir).await? else {
+                return Err("Authentication failed; check your Client ID and Key.".into());
+            };
+            credentials = entered;
+            rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+        }
         if let Some(mapping) = &mapping {
             mapping.settle(&rpc, &settings).await?;
         }
@@ -320,7 +237,7 @@ impl Client {
             start_downloader,
             registered: false,
         };
-        client.registered = match register(&client.rpc, &client.settings).await {
+        client.registered = match handshake::register(&client.rpc, &client.settings).await {
             Ok(registered) => registered,
             Err(error) => {
                 client.withdraw_forward().await;

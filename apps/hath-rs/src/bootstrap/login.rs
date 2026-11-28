@@ -4,6 +4,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::{env, fs};
 
+use tokio::task;
+
 use hath_protocol::sign::Credentials;
 use tracing::{info, warn};
 
@@ -19,7 +21,7 @@ const MIN_CLIENT_ID: u32 = 1000;
 /// 依次尝试环境变量、client_login 文件和终端输入。
 ///
 /// 没有终端时不等待输入而是直接报错，这样容器里缺少凭据能立刻看出来。
-pub fn load(data_dir: &Path) -> io::Result<Credentials> {
+pub async fn load(data_dir: &Path) -> io::Result<Credentials> {
     if let Some(credentials) = from_env(env::var(ID_VAR).ok(), env::var(KEY_VAR).ok())? {
         return Ok(credentials);
     }
@@ -27,18 +29,31 @@ pub fn load(data_dir: &Path) -> io::Result<Credentials> {
     if let Some(credentials) = from_file(&path) {
         return Ok(credentials);
     }
-    if !io::stdin().is_terminal() {
-        return Err(io::Error::other(format!(
+    enter(&path).await?.ok_or_else(|| {
+        io::Error::other(format!(
             "no client credentials: set {ID_VAR} and {KEY_VAR}, or put <id>-<key> in {}",
             path.display()
-        )));
-    }
+        ))
+    })
+}
 
-    let credentials = prompt(&mut io::stdin().lock(), &mut io::stdout())?;
-    if let Err(error) = fs::write(&path, credentials.client_login()) {
+/// 服务器不认手上的凭据时，到终端上另问一份。没有终端可问时是 None。
+pub async fn renew(data_dir: &Path) -> io::Result<Option<Credentials>> {
+    enter(&data_dir.join(CLIENT_LOGIN_FILENAME)).await
+}
+
+/// 在终端上问出凭据，存进 path。没有终端可问时是 None。
+async fn enter(path: &Path) -> io::Result<Option<Credentials>> {
+    if !io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    // 等人输入的时候不能占着运行时的线程，不然这期间按 Ctrl+C 没有人理
+    let asking = task::spawn_blocking(|| prompt(&mut io::stdin().lock(), &mut io::stdout()));
+    let credentials = asking.await.map_err(io::Error::other)??;
+    if let Err(error) = fs::write(path, credentials.client_login()) {
         warn!("Could not write {}: {error}", path.display());
     }
-    Ok(credentials)
+    Ok(Some(credentials))
 }
 
 /// 环境变量里的凭据。两个变量都没有设置时是 None；只设置了一个或取值不合规是错误。

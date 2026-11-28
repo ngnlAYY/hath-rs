@@ -36,14 +36,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let outcome = runtime.block_on(bootstrap::run(args, &logs));
-    // 阻塞线程里可能还在清点或者淘汰缓存，退出时不等它们
+    let code = runtime.block_on(bootstrap::run(args, &logs));
+    // 阻塞线程里可能还在清点或者淘汰缓存，也可能还在终端上等人输入，退出时不等它们
     runtime.shutdown_background();
-    match outcome {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            error!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    code
 }

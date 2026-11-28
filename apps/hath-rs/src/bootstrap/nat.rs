@@ -14,7 +14,8 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use super::{log_in, notice};
+use super::handshake::log_in;
+use super::notice;
 
 /// 穿过 NAT 的映射，和打洞时它的公网地址。
 pub struct Mapping {
@@ -82,7 +83,9 @@ impl Mapping {
             }
             // 设置里的端口是先设置的生效：清掉它，让服务器现在的值写进来
             settings.write().port = 0;
-            log_in(rpc).await?;
+            if !log_in(rpc).await? {
+                return Err("The server no longer accepts this Client ID and Key.".into());
+            }
         }
     }
 
