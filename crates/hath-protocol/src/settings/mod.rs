@@ -119,7 +119,9 @@ impl Settings {
         match setting_key(key).as_str() {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
-            "server_time" => self.server_time_delta = parse::<i64>(value)? - unix_now(),
+            "server_time" => {
+                self.server_time_delta = parse::<i64>(value)?.saturating_sub(unix_now())
+            }
             "rpc_server_port" => self.rpc_port = parse(value)?,
             "rpc_server_ip" => {
                 self.rpc_servers = value
@@ -196,7 +198,7 @@ impl Settings {
 
     /// 服务器时间（Unix 秒）：本机时钟加上测得的偏差。
     pub fn server_time(&self) -> i64 {
-        unix_now() + self.server_time_delta
+        unix_now().saturating_add(self.server_time_delta)
     }
 
     /// 同时允许的入站连接数。
@@ -257,6 +259,21 @@ mod tests {
             .unwrap();
         assert!((999..=1001).contains(&settings.server_time_delta));
         assert!((server_now..=server_now + 2).contains(&settings.server_time()));
+    }
+
+    #[test]
+    fn an_absurd_server_time_does_not_overflow() {
+        let mut settings = Settings::default();
+        settings
+            .apply("server_time", &i64::MIN.to_string())
+            .unwrap();
+        assert_eq!(settings.server_time_delta, i64::MIN);
+        assert!(settings.server_time() < 0);
+
+        settings
+            .apply("server_time", &i64::MAX.to_string())
+            .unwrap();
+        assert_eq!(settings.server_time(), i64::MAX);
     }
 
     #[test]
