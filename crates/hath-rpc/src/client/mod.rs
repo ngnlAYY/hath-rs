@@ -3,7 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hath_fetch::{FetchError, Fetcher, Limits};
 use hath_protocol::rpc::{RpcError, parse_response};
@@ -105,8 +105,13 @@ impl RpcClient {
 
     /// 向服务器同步时钟，并取得它要求的最低 build 和当前的官方 build。
     pub async fn server_stat(&self) -> Result<(), RpcError> {
-        let lines = self.request("server_stat", "").await?;
+        let (lines, took) = self.request("server_stat", "").await?;
         self.apply_settings(&lines);
+        if lines.iter().any(|line| line.starts_with("server_time=")) {
+            let mut settings = self.settings.write();
+            settings.server_time_delta =
+                settings.server_time_delta.saturating_add(seconds_on_the_way(took));
+        }
         Ok(())
     }
 
@@ -122,7 +127,8 @@ impl RpcClient {
     /// 取回服务器为本客户端签发的证书：PKCS#12，口令是客户端密钥。
     pub async fn certificate(&self) -> Result<Vec<u8>, RpcError> {
         let (_, url) = self.url("get_cert", "");
-        self.fetch(&url).await.ok_or(RpcError::NoResponse)
+        let (body, _) = self.fetch(&url).await.ok_or(RpcError::NoResponse)?;
+        Ok(body)
     }
 
     /// 重新取一遍服务器下发的设置并应用。
@@ -207,7 +213,7 @@ impl RpcClient {
     pub async fn fetch_queue(&self, finished: Option<(u32, &str)>) -> Option<String> {
         let add = finished.map_or_else(String::new, |(gid, minxres)| format!("{gid};{minxres}"));
         let (_, url) = self.url_at("16/dl?", "fetchqueue", &add);
-        let body = self.fetch(&url).await?;
+        let (body, _) = self.fetch(&url).await?;
         Some(String::from_utf8_lossy(&body).into_owned())
     }
 
@@ -218,7 +224,7 @@ impl RpcClient {
 
     /// 发起一次 RPC。服务器说签名用的时间过期时，同步时钟后再试一次。
     async fn call(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
-        match self.request(act, add).await {
+        let result = match self.request(act, add).await {
             Err(RpcError::Rejected(code)) if code == "KEY_EXPIRED" => {
                 warn!(
                     "Server reported expired key; refreshing the time from the server and retrying"
@@ -227,14 +233,19 @@ impl RpcClient {
                 self.request(act, add).await
             }
             result => result,
-        }
+        };
+        result.map(|(lines, _)| lines)
     }
 
-    /// 发出请求并校验响应；服务器给不出答复时记下它，下次换一台。
-    async fn request(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
+    /// 发出请求并校验响应，连同拿到答复的那一次请求用了多久；服务器给不出答复时记下它，
+    /// 下次换一台。
+    async fn request(&self, act: &str, add: &str) -> Result<(Vec<String>, Duration), RpcError> {
         let (server, url) = self.url(act, add);
         let result = match self.fetch(&url).await {
-            Some(body) => parse_response(&String::from_utf8_lossy(&body), &self.credentials),
+            Some((body, took)) => {
+                parse_response(&String::from_utf8_lossy(&body), &self.credentials)
+                    .map(|lines| (lines, took))
+            }
             None => Err(RpcError::NoResponse),
         };
         if let (Err(RpcError::NoResponse | RpcError::Unavailable), Some(server)) = (&result, server)
@@ -262,11 +273,13 @@ impl RpcClient {
         (server, format!("http://{host}/{path}{query}"))
     }
 
-    /// 取回响应体。与官方客户端一样，失败后原样重试，总共最多三次。
-    async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
+    /// 取回响应体，连同成功的那一次请求用了多久。与官方客户端一样，失败后原样重试，
+    /// 总共最多三次。
+    async fn fetch(&self, url: &str) -> Option<(Vec<u8>, Duration)> {
         for attempt in 1..=FETCH_ATTEMPTS {
+            let started = Instant::now();
             match self.fetch_once(url).await {
-                Ok(body) => return Some(body),
+                Ok(body) => return Some((body, started.elapsed())),
                 Err(error) => {
                     warn!("RPC request failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}")
                 }
@@ -296,9 +309,22 @@ impl RpcClient {
     }
 }
 
+/// 服务器报出它的时间之后，答复在路上还要走多少秒才到。一次请求用掉的 took 里，建立连接
+/// 和一问一答各是一个来回，回来的这一程占四分之一。
+fn seconds_on_the_way(took: Duration) -> i64 {
+    i64::try_from((took / 4).as_secs()).unwrap_or(i64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_answer_spends_a_quarter_of_the_request_on_its_way_back() {
+        assert_eq!(seconds_on_the_way(Duration::from_millis(3999)), 0);
+        assert_eq!(seconds_on_the_way(Duration::from_secs(4)), 1);
+        assert_eq!(seconds_on_the_way(Duration::from_secs(10)), 2);
+    }
 
     fn ips(list: &[&str]) -> Vec<IpAddr> {
         list.iter().map(|ip| ip.parse().unwrap()).collect()
