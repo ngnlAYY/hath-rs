@@ -8,9 +8,35 @@ use tracing::warn;
 pub const HELP: &str = "\
 Usage: hath-rs [--option=value]...
 
-Options:
-  --data-dir=DIR  Directory that holds client_login (default: data)
-  --help          Show this help
+Directories:
+  --data-dir=DIR             Holds client_login (default: data)
+  --cache-dir=DIR            Holds the cached files (default: cache)
+  --temp-dir=DIR             Holds files while they are being fetched (default: tmp)
+  --download-dir=DIR         Holds downloaded galleries (default: download)
+
+Network:
+  --port=PORT                Listen on this port instead of the one set on the
+                             H@H settings page (for port forwarding to another port)
+  --max-connections=N        Limit on simultaneous incoming connections
+  --disable-ip-origin-check  Accept server commands from any address; needed
+                             when a proxy or NAT rewrites the source address
+  --disable-flood-control    Do not block addresses that connect too often
+  --disable-bwm              Do not limit the upload speed
+  --disable-download-bwm     Do not limit the gallery download speed
+  --image-proxy-host=HOST    Fetch files from upstream through this proxy
+  --image-proxy-type=TYPE    socks (default) or http
+  --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
+
+Cache:
+  --verify-cache             Check the SHA-1 of every cached file at startup
+  --disable-file-verification
+                             Do not check cached files while they are served
+  --skip-free-space-check    Do not check the free disk space
+  --filesystem-blocksize=N   Block size used to estimate disk usage (default: 4096)
+  --max-allowed-filesize=N   Largest file to accept from upstream, in bytes
+  --max-filename-length=N    Longest gallery directory name (default: 125)
+
+  --help                     Show this help
 
 The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
@@ -19,17 +45,39 @@ and a terminal is attached, they are asked for and saved to that file.
 Option names are case-insensitive; - and _ are interchangeable.
 ";
 
+/// 图片代理说的协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyKind {
+    Socks,
+    Http,
+}
+
 /// 只能在命令行上指定的选项；服务器下发的设置改不了它们。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     /// 存放 client_login 的目录。
     pub data_dir: PathBuf,
+    /// 缓存目录。
+    pub cache_dir: PathBuf,
+    /// 从上游下载的文件收进缓存之前放在这里。
+    pub temp_dir: PathBuf,
+    /// 下载的画廊放在这里。
+    pub download_dir: PathBuf,
+    image_proxy_host: Option<String>,
+    image_proxy_kind: ProxyKind,
+    image_proxy_port: Option<u16>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             data_dir: PathBuf::from("data"),
+            cache_dir: PathBuf::from("cache"),
+            temp_dir: PathBuf::from("tmp"),
+            download_dir: PathBuf::from("download"),
+            image_proxy_host: None,
+            image_proxy_kind: ProxyKind::Socks,
+            image_proxy_port: None,
         }
     }
 }
@@ -39,9 +87,39 @@ impl Options {
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
             "data_dir" => self.data_dir = PathBuf::from(value),
+            "cache_dir" => self.cache_dir = PathBuf::from(value),
+            "temp_dir" => self.temp_dir = PathBuf::from(value),
+            "download_dir" => self.download_dir = PathBuf::from(value),
+            "image_proxy_host" => self.image_proxy_host = Some(value.to_ascii_lowercase()),
+            "image_proxy_type" => {
+                self.image_proxy_kind = match value.to_ascii_lowercase().as_str() {
+                    "socks" => ProxyKind::Socks,
+                    "http" => ProxyKind::Http,
+                    _ => return Err(ApplyError::Invalid),
+                };
+            }
+            "image_proxy_port" => {
+                self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
+            }
+            // 官方客户端的选项，在这里没有对应的东西：日志只写到标准输出，缓存每次启动都重新
+            // 清点。照搬官方的命令行时不必为它们告警。
+            "log_dir" | "rescan_cache" | "use_less_memory" | "disable_logging" | "flush_logs"
+            | "silentstart" => {}
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
+    }
+
+    /// 图片代理的地址；没有设置时是 None。
+    pub fn image_proxy(&self) -> Option<String> {
+        let host = self.image_proxy_host.as_deref()?;
+        let (scheme, default_port) = match self.image_proxy_kind {
+            // 域名交给代理去解析：要靠代理才连得上的地方，本地的解析结果多半也靠不住
+            ProxyKind::Socks => ("socks5h", 1080),
+            ProxyKind::Http => ("http", 8080),
+        };
+        let port = self.image_proxy_port.unwrap_or(default_port);
+        Some(format!("{scheme}://{host}:{port}"))
     }
 }
 
@@ -102,5 +180,42 @@ mod tests {
         assert_eq!(settings.port, 4443);
         assert_eq!(settings.max_connections(), 77);
         assert_eq!(settings.throttle_bytes, 0);
+    }
+
+    #[test]
+    fn the_image_proxy_defaults_to_socks_on_its_usual_port() {
+        let proxy = |args: &[&str]| {
+            parse(args.iter().map(|&arg| arg.to_owned()))
+                .0
+                .image_proxy()
+        };
+        assert_eq!(proxy(&[]), None);
+        assert_eq!(proxy(&["--image-proxy-port=9050"]), None);
+        assert_eq!(
+            proxy(&["--image-proxy-host=Proxy.Local"]).as_deref(),
+            Some("socks5h://proxy.local:1080")
+        );
+        assert_eq!(
+            proxy(&["--image-proxy-host=10.0.0.1", "--image-proxy-type=http"]).as_deref(),
+            Some("http://10.0.0.1:8080")
+        );
+        assert_eq!(
+            proxy(&[
+                "--image-proxy-host=10.0.0.1",
+                "--image-proxy-type=ftp",
+                "--image-proxy-port=9050"
+            ])
+            .as_deref(),
+            Some("socks5h://10.0.0.1:9050")
+        );
+    }
+
+    #[test]
+    fn options_of_the_official_client_that_mean_nothing_here_are_accepted() {
+        let mut options = Options::default();
+        for key in ["log-dir", "rescan_cache", "use_less_memory", "silentstart"] {
+            assert_eq!(options.apply(key, "true"), Ok(()));
+        }
+        assert_eq!(options, Options::default());
     }
 }

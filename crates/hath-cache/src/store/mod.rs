@@ -231,16 +231,16 @@ impl Cache {
         Ok(())
     }
 
-    /// 从缓存里删掉一个文件；它本来就不在时什么也不做。
-    pub fn delete(&self, file: &HvFile) -> io::Result<()> {
+    /// 从缓存里删掉一个文件，返回是不是真的删了：它本来就不在时什么也不做。
+    pub fn delete(&self, file: &HvFile) -> io::Result<bool> {
         match fs::remove_file(file.local_path(&self.dir)) {
             Ok(()) => {
                 let mut state = self.state.lock();
                 state.count = state.count.saturating_sub(1);
                 state.size = state.size.saturating_sub(u64::from(file.size()));
-                Ok(())
+                Ok(true)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -343,7 +343,7 @@ impl Cache {
             };
             if modified < cutoff {
                 match self.delete(&file) {
-                    Ok(()) => {
+                    Ok(_) => {
                         debug!("Cache: pruned {file}");
                         if !pause(delay) {
                             return again;

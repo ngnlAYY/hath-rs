@@ -18,6 +18,9 @@ use tracing::{debug, warn};
 
 use super::{Shared, blocking};
 
+/// 临时文件名的前缀，与官方客户端一致。
+pub const TEMP_FILE_PREFIX: &str = "proxyfile_";
+
 /// 整个下载的时限，与官方客户端一致。
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
 
@@ -37,6 +40,8 @@ enum Failure {
     Fetch(FetchError),
     /// 上游声明的长度与文件的长度不符。
     WrongLength(u64),
+    /// 上游声明的长度超过了设置里允许的文件大小。
+    TooLarge(u64),
     Disk(io::Error),
 }
 
@@ -47,6 +52,10 @@ impl fmt::Display for Failure {
             Self::WrongLength(length) => write!(
                 f,
                 "the reported length {length} does not match the expected length of the file"
+            ),
+            Self::TooLarge(length) => write!(
+                f,
+                "the reported length {length} exceeds the maximum allowed file size"
             ),
             Self::Disk(error) => write!(f, "could not write the temporary file: {error}"),
         }
@@ -91,7 +100,7 @@ pub(crate) async fn start(
         sources,
         signature: shared.credentials.hath_request(&fileid),
     };
-    // 与官方客户端一样：没有来源是 404，来源都连不上是 500，有来源答复了但长度不对是 502
+    // 与官方客户端一样：没有来源是 404，来源都连不上是 500，有来源答复了但长度不能接受是 502
     let mut status = if job.sources.is_empty() {
         StatusCode::NOT_FOUND
     } else {
@@ -107,7 +116,7 @@ pub(crate) async fn start(
             }
             Err(failure) => {
                 warn!("Could not fetch {fileid} from upstream: {failure}");
-                if matches!(failure, Failure::WrongLength(_)) {
+                if matches!(failure, Failure::WrongLength(_) | Failure::TooLarge(_)) {
                     status = StatusCode::BAD_GATEWAY;
                 }
             }
@@ -135,8 +144,12 @@ impl Job {
             .fetcher
             .get(&self.sources[index], &headers, DOWNLOAD_LIMIT, true)
             .await?;
-        if incoming.length() != u64::from(self.file.size()) {
-            return Err(Failure::WrongLength(incoming.length()));
+        let length = incoming.length();
+        if length > self.shared.settings.read().max_allowed_filesize {
+            return Err(Failure::TooLarge(length));
+        }
+        if length != u64::from(self.file.size()) {
+            return Err(Failure::WrongLength(length));
         }
         Ok(incoming)
     }
@@ -146,7 +159,7 @@ impl Job {
         let dir = self.shared.temp_dir.clone();
         let (temp, writer, handle) = blocking(move || {
             let temp = tempfile::Builder::new()
-                .prefix("proxyfile_")
+                .prefix(TEMP_FILE_PREFIX)
                 .tempfile_in(dir)?;
             let (writer, reader) = (temp.reopen()?, temp.reopen()?);
             Ok((temp, writer, reader))

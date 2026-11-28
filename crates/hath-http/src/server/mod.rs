@@ -33,6 +33,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+pub use self::relay::TEMP_FILE_PREFIX;
 use crate::admission::{Gate, Peer, Ticket};
 use crate::cert::{self, Identity};
 use crate::throttle::{Cooldown, Throttle};
@@ -72,7 +73,7 @@ pub struct Context {
 /// 正在运行的 HTTPS 服务；丢弃它就不再接受新连接。
 pub struct Server {
     local_addr: SocketAddr,
-    gate: Arc<Gate>,
+    shared: Arc<Shared>,
     accepting: JoinHandle<()>,
 }
 
@@ -114,7 +115,6 @@ impl Server {
         };
 
         let local_addr = listener.local_addr()?;
-        let gate = Gate::new();
         let shared = Arc::new(Shared {
             credentials,
             settings,
@@ -126,15 +126,15 @@ impl Server {
             identity,
             tls: TlsAcceptor::from(Arc::new(tls)),
             throttle,
-            gate: gate.clone(),
+            gate: Gate::new(),
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
             verification: Cooldown::new(VERIFICATION_INTERVAL),
             server_name,
         });
-        let accepting = tokio::spawn(accept(shared, listener));
+        let accepting = tokio::spawn(accept(shared.clone(), listener));
         Ok(Self {
             local_addr,
-            gate,
+            shared,
             accepting,
         })
     }
@@ -146,7 +146,27 @@ impl Server {
 
     /// 启动流程走完了：从现在起接受所有人的连接。
     pub fn allow_normal_connections(&self) {
-        self.gate.open_to_all();
+        self.shared.gate.open_to_all();
+    }
+
+    /// 现在出示的证书到期的时间（Unix 秒）。
+    pub fn certificate_expiry(&self) -> i64 {
+        self.shared.identity.not_after()
+    }
+
+    /// 向服务器取一张新证书换上；没有换成的话，原因已经记在日志里。
+    pub async fn refresh_certificate(&self) {
+        self.shared.refresh_certificate().await;
+    }
+
+    /// 不再接受新连接；已经在处理的请求不受影响。
+    pub fn stop_listening(&self) {
+        self.accepting.abort();
+    }
+
+    /// 正在处理的连接数。
+    pub fn open_connections(&self) -> u64 {
+        self.shared.gate.open_connections()
     }
 }
 

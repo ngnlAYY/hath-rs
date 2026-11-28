@@ -1,0 +1,232 @@
+//! 正常运行阶段的例行事务：定期向服务器报到，盯着时钟、证书和磁盘，淘汰缓存，清理黑名单。
+//! 对应官方客户端主线程里的循环和 CachePruner。
+
+use std::convert::Infallible;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use hath_cache::Cache;
+use hath_http::Server;
+use hath_protocol::hvfile::HvFile;
+use hath_protocol::rpc::RpcError;
+use hath_protocol::settings::{Settings, unix_now};
+use hath_rpc::RpcClient;
+use parking_lot::RwLock;
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
+use tracing::{debug, info, warn};
+
+/// 每隔这么久向服务器报到一次。
+const ALIVE_INTERVAL: Duration = Duration::from_secs(110);
+
+/// 每隔这么久看一眼时钟和证书。
+const WATCH_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 每隔这么久看一眼磁盘的剩余空间。
+const DISK_INTERVAL: Duration = Duration::from_secs(300);
+
+/// 每隔这么久清空最近访问表的下一段。
+const LRU_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 每隔这么久给失败过的 RPC 服务器一次机会。
+const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
+/// 每隔这么久清理一次黑名单里的文件，每次回看的时间比间隔长一倍。
+const BLACKLIST_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const BLACKLIST_WINDOW: u64 = 12 * 3600;
+
+/// 证书在这么多秒之内到期就算过期，与官方客户端一致。
+const CERTIFICATE_MARGIN: i64 = 86400;
+
+/// 本机时钟与服务器相差超过这么多秒就提醒。
+const CLOCK_TOLERANCE: u64 = 86400;
+
+/// 无论设置如何，磁盘上至少要留这么多空闲空间，与官方客户端一致。
+const MIN_FREE_BYTES: u64 = 104_857_600;
+
+/// 缓存上限还不知道、或者淘汰出了岔子时，过这么久再看。
+const PRUNE_RETRY: Duration = Duration::from_secs(60);
+
+/// 服务现在出示的证书是不是已经（或者马上就要）过期。
+pub fn certificate_expiring(server: &Server) -> bool {
+    server.certificate_expiry() < unix_now().saturating_add(CERTIFICATE_MARGIN)
+}
+
+/// 每隔 period 响一次，第一次在 period 之后。一轮拖得太久时下一轮顺延，不补做。
+fn every(period: Duration) -> Interval {
+    let mut interval = interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
+/// 例行事务要用到的东西。
+pub struct Upkeep<'a> {
+    pub client_id: u32,
+    pub settings: &'a RwLock<Settings>,
+    pub rpc: &'a RpcClient,
+    pub cache: &'a Arc<Cache>,
+    pub server: &'a Server,
+    pub cache_dir: &'a Path,
+}
+
+impl Upkeep<'_> {
+    /// 一直做下去；只有客户端没法再运行时才返回，返回值是原因。
+    pub async fn run(&self) -> String {
+        tokio::select! {
+            reason = self.report_alive() => reason,
+            reason = self.watch_clock_and_certificate() => reason,
+            reason = self.watch_disk_space() => reason,
+            never = self.prune_cache() => match never {},
+            never = self.cycle_lru() => match never {},
+            never = self.forgive_rpc_servers() => match never {},
+            never = self.clear_blacklisted() => match never {},
+        }
+    }
+
+    /// 删掉最近 seconds 秒内被列入黑名单的文件。
+    pub async fn process_blacklist(&self, seconds: u64) {
+        info!("Retrieving list of blacklisted files...");
+        let fileids = match self.rpc.blacklist(seconds).await {
+            Ok(fileids) => fileids,
+            Err(error) => {
+                warn!("Failed to retrieve file blacklist, will try again later: {error}");
+                return;
+            }
+        };
+        let cache = self.cache.clone();
+        let deleting = tokio::task::spawn_blocking(move || {
+            let mut removed = 0u32;
+            for file in fileids.iter().filter_map(|fileid| HvFile::parse(fileid)) {
+                match cache.delete(&file) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(error) => warn!("Could not delete the blacklisted file {file}: {error}"),
+                }
+            }
+            removed
+        });
+        match deleting.await {
+            Ok(removed) => info!("{removed} blacklisted files were removed."),
+            Err(error) => warn!("Deleting the blacklisted files failed: {error}"),
+        }
+    }
+
+    async fn report_alive(&self) -> String {
+        let mut ticks = every(ALIVE_INTERVAL);
+        loop {
+            ticks.tick().await;
+            match self.rpc.still_alive().await {
+                Ok(()) => debug!("Successfully performed a stillAlive test for the server."),
+                Err(RpcError::Rejected(code)) if code.starts_with("TERM_BAD_NETWORK") => {
+                    return "Client is shutting down since the network is misconfigured; correct firewall/forwarding settings then restart the client.".to_owned();
+                }
+                Err(RpcError::Rejected(code)) => {
+                    warn!("Failed stillAlive test: ({code}) - will retry later");
+                }
+                Err(error) => warn!(
+                    "Failed to connect to the server for the stillAlive test ({error}). This is probably a temporary connection problem."
+                ),
+            }
+        }
+    }
+
+    async fn watch_clock_and_certificate(&self) -> String {
+        let mut ticks = every(WATCH_INTERVAL);
+        loop {
+            ticks.tick().await;
+            if self.settings.read().server_time_delta.unsigned_abs() > CLOCK_TOLERANCE {
+                warn!(
+                    "Your system time seems to be off by more than 24 hours. You should shut down the client and correct your system time to ensure correct operation."
+                );
+            }
+            if certificate_expiring(self.server) {
+                // 服务器通常会提前叫我们换证书；走到这里就是没有叫到，自己去取一次
+                info!(
+                    "The certificate is about to expire; requesting a new one from the server..."
+                );
+                self.server.refresh_certificate().await;
+                if certificate_expiring(self.server) {
+                    return "Either the system clock is significantly wrong, or something has gone wrong with certificate renewal. Check your system clock and internet connection, then restart the client manually.".to_owned();
+                }
+            }
+        }
+    }
+
+    async fn watch_disk_space(&self) -> String {
+        let mut ticks = every(DISK_INTERVAL);
+        loop {
+            ticks.tick().await;
+            let (skip, reserve) = {
+                let settings = self.settings.read();
+                (
+                    settings.skip_free_space_check,
+                    settings.disk_remaining_bytes.max(MIN_FREE_BYTES),
+                )
+            };
+            if skip {
+                continue;
+            }
+            match fs4::free_space(self.cache_dir) {
+                Ok(free) if free < reserve => {
+                    warn!("Minimum free disk space limit reached ({free} bytes free on device)");
+                    return format!(
+                        "The free disk space has dropped below the minimum allowed threshold. H@H cannot safely continue.\n\
+                         Free up space for H@H, or reduce the cache size from the H@H settings page:\n\
+                         https://e-hentai.org/hentaiathome.php?cid={}",
+                        self.client_id
+                    );
+                }
+                Ok(free) => debug!("Disk space constraints met ({free} bytes free on device)"),
+                Err(error) => warn!("Could not check the free disk space: {error}"),
+            }
+        }
+    }
+
+    /// 缓存逼近上限时删掉最旧的文件。删文件在阻塞线程里做，每删一个歇一下。
+    async fn prune_cache(&self) -> Infallible {
+        loop {
+            let limit = self.settings.read().disk_limit_bytes;
+            // 上限是 0 就是服务器还没有给：这时去淘汰等于清空缓存
+            let again = if limit == 0 {
+                PRUNE_RETRY
+            } else {
+                let cache = self.cache.clone();
+                let pruning = tokio::task::spawn_blocking(move || {
+                    cache.prune(limit, |pause| {
+                        std::thread::sleep(pause);
+                        true
+                    })
+                });
+                pruning.await.unwrap_or_else(|error| {
+                    warn!("Pruning the cache failed: {error}");
+                    PRUNE_RETRY
+                })
+            };
+            tokio::time::sleep(again).await;
+        }
+    }
+
+    async fn cycle_lru(&self) -> Infallible {
+        let mut ticks = every(LRU_INTERVAL);
+        loop {
+            ticks.tick().await;
+            self.cache.cycle_lru();
+        }
+    }
+
+    async fn forgive_rpc_servers(&self) -> Infallible {
+        let mut ticks = every(FORGIVE_INTERVAL);
+        loop {
+            ticks.tick().await;
+            self.rpc.forgive_failed_server();
+        }
+    }
+
+    async fn clear_blacklisted(&self) -> Infallible {
+        let mut ticks = every(BLACKLIST_INTERVAL);
+        loop {
+            ticks.tick().await;
+            self.process_blacklist(BLACKLIST_WINDOW).await;
+        }
+    }
+}

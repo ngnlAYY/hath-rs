@@ -12,11 +12,13 @@ license = "GPL-3.0-or-later"
 # 工作区内部 crate
 hath-cache = { path = "crates/hath-cache" }
 hath-fetch = { path = "crates/hath-fetch" }
+hath-http = { path = "crates/hath-http" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
 
 bytes = "1"
 fastrand = "2.5.0"
+fs4 = { version = "1.1.0", default-features = false }
 hex = "0.4.3"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }

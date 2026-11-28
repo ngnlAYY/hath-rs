@@ -79,6 +79,11 @@ impl Gate {
         self.open_to_all.store(true, Ordering::Relaxed);
     }
 
+    /// 正在处理的连接数。
+    pub(crate) fn open_connections(&self) -> u64 {
+        self.connections.load(Ordering::Relaxed)
+    }
+
     /// 接受来自 peer 的新连接吗？不接受时是 None。
     pub(crate) fn admit(
         self: &Arc<Self>,

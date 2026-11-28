@@ -4,14 +4,15 @@
 //! (Copyright 2008-2026 E-Hentai.org)，同样以 GPL-3.0-or-later 发布。
 
 mod bootstrap;
+mod upkeep;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
+use tokio::runtime::Runtime;
 use tracing::error;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help") {
         print!("{}", bootstrap::cli::HELP);
@@ -22,7 +23,17 @@ async fn main() -> ExitCode {
         .with_ansi(std::io::stdout().is_terminal())
         .init();
 
-    match bootstrap::run(args).await {
+    let runtime = match Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            error!("Could not start the async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let outcome = runtime.block_on(bootstrap::run(args));
+    // 阻塞线程里可能还在清点或者淘汰缓存，退出时不等它们
+    runtime.shutdown_background();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("{error}");

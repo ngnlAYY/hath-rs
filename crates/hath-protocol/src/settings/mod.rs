@@ -72,6 +72,14 @@ pub struct Settings {
     pub disable_ip_origin_check: bool,
     /// 发送缓存文件时不顺带校验它的内容。
     pub disable_file_verification: bool,
+    /// 不限制画廊下载的速度。
+    pub disable_download_bwm: bool,
+    /// 不检查磁盘的剩余空间。
+    pub skip_free_space_check: bool,
+    /// 向外下载时接受的文件大小上限。
+    pub max_allowed_filesize: u64,
+    /// 画廊目录名的长度上限。
+    pub max_filename_length: usize,
 }
 
 impl Default for Settings {
@@ -97,6 +105,10 @@ impl Default for Settings {
             disable_flood_control: false,
             disable_ip_origin_check: false,
             disable_file_verification: false,
+            disable_download_bwm: false,
+            skip_free_space_check: false,
+            max_allowed_filesize: 1_073_741_824,
+            max_filename_length: 125,
         }
     }
 }
@@ -147,7 +159,15 @@ impl Settings {
                 }
                 self.filesystem_blocksize = size;
             }
-            "disable_bwm" => self.disable_bwm = value == "true",
+            "disable_bwm" => {
+                // 与官方客户端一样，上行不限速时下载也不限速
+                self.disable_bwm = value == "true";
+                self.disable_download_bwm = self.disable_bwm;
+            }
+            "disable_download_bwm" => self.disable_download_bwm = value == "true",
+            "skip_free_space_check" => self.skip_free_space_check = value == "true",
+            "max_allowed_filesize" => self.max_allowed_filesize = parse(value)?,
+            "max_filename_length" => self.max_filename_length = parse(value)?,
             "disable_flood_control" => self.disable_flood_control = value == "true",
             "disable_ip_origin_check" => self.disable_ip_origin_check = value == "true",
             "disable_file_verification" => self.disable_file_verification = value == "true",

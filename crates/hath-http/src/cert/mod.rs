@@ -1,5 +1,7 @@
 //! 服务器为本客户端签发的 TLS 证书。
 
+mod validity;
+
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub(crate) enum CertError {
     NoKey,
     /// 证书和私钥对不上，或者用了不支持的算法。
     Unusable(rustls::Error),
+    /// 读不出证书的到期时间。
+    Undated,
 }
 
 impl fmt::Display for CertError {
@@ -27,18 +31,27 @@ impl fmt::Display for CertError {
             Self::Unreadable => f.write_str("not a PKCS#12 file that the client key can decrypt"),
             Self::NoKey => f.write_str("the file contains no private key"),
             Self::Unusable(error) => write!(f, "{error}"),
+            Self::Undated => f.write_str("the expiry date of the certificate could not be read"),
         }
     }
 }
 
 impl Error for CertError {}
 
-/// 解开服务器下发的 PKCS#12（口令是客户端密钥），得到证书链和私钥。
+/// 一张解开了的证书。
+#[derive(Debug)]
+pub(crate) struct Issued {
+    pub(crate) key: Arc<CertifiedKey>,
+    /// 到期的时间（Unix 秒）。
+    pub(crate) not_after: i64,
+}
+
+/// 解开服务器下发的 PKCS#12（口令是客户端密钥），得到证书链、私钥和到期时间。
 pub(crate) fn parse(
     p12: &[u8],
     credentials: &Credentials,
     provider: &CryptoProvider,
-) -> Result<CertifiedKey, CertError> {
+) -> Result<Issued, CertError> {
     let password = credentials.key();
     let pfx = p12::PFX::parse(p12).map_err(|_| CertError::Unreadable)?;
     if !pfx.verify_mac(password) {
@@ -49,33 +62,47 @@ pub(crate) fn parse(
         .map_err(|_| CertError::Unreadable)?
         .pop()
         .ok_or(CertError::NoKey)?;
-    let chain = pfx
+    let chain: Vec<CertificateDer<'static>> = pfx
         .cert_x509_bags(password)
         .map_err(|_| CertError::Unreadable)?
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
-        .map_err(CertError::Unusable)
+    // 链上的第一张是本客户端自己的证书
+    let not_after = chain
+        .first()
+        .and_then(|leaf| validity::not_after(leaf))
+        .ok_or(CertError::Undated)?;
+    let key = CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
+        .map_err(CertError::Unusable)?;
+    Ok(Issued {
+        key: Arc::new(key),
+        not_after,
+    })
 }
 
 /// 握手时出示的证书；运行中可以换成新签发的，已经建立的连接不受影响。
 #[derive(Debug)]
-pub(crate) struct Identity(RwLock<Arc<CertifiedKey>>);
+pub(crate) struct Identity(RwLock<Issued>);
 
 impl Identity {
-    pub(crate) fn new(certificate: CertifiedKey) -> Self {
-        Self(RwLock::new(Arc::new(certificate)))
+    pub(crate) fn new(certificate: Issued) -> Self {
+        Self(RwLock::new(certificate))
     }
 
-    pub(crate) fn replace(&self, certificate: CertifiedKey) {
-        *self.0.write() = Arc::new(certificate);
+    pub(crate) fn replace(&self, certificate: Issued) {
+        *self.0.write() = certificate;
+    }
+
+    /// 现在出示的这张证书到期的时间（Unix 秒）。
+    pub(crate) fn not_after(&self) -> i64 {
+        self.0.read().not_after
     }
 }
 
 impl ResolvesServerCert for Identity {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.read().clone())
+        Some(self.0.read().key.clone())
     }
 }
 
@@ -110,7 +137,9 @@ mod tests {
     fn the_client_key_unlocks_the_certificate() {
         let (cert, key) = self_signed();
         let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
-        assert_eq!(parsed.cert, [CertificateDer::from(cert)]);
+        assert_eq!(parsed.key.cert, [CertificateDer::from(cert)]);
+        // rcgen 签出的证书默认到 4096 年才过期
+        assert!(parsed.not_after > 60_000_000_000);
     }
 
     #[test]
