@@ -14,26 +14,41 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const BACKLOG: u32 = 1024;
 
 /// 连接让代理接走之后该怎么办。
-const KEEP_OUT: &str =
-    "hole punching needs direct connections, so keep this client out of the proxy";
+const KEEP_OUT: &str = "hole punching needs direct connections, so keep this client out of the proxy \
+     (--dscp marks its packets for a rule to tell them by)";
 
-fn socket(port: u16) -> io::Result<TcpSocket> {
+/// 大家共用的那个本地端口，和从它出门的包带的 DSCP 标记（0 是不打）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Local {
+    pub(crate) port: u16,
+    pub(crate) dscp: u8,
+}
+
+fn socket(local: Local) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     #[cfg(unix)]
     socket.set_reuseport(true)?;
-    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+    if local.dscp != 0 {
+        // 标记占 TOS 那个字节的高六位。连接之前就打上，握手的包才带着它
+        socket.set_tos_v4(u32::from(local.dscp) << 2)?;
+    }
+    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, local.port)))?;
     Ok(socket)
 }
 
-/// 在端口上监听；port 为 0 时由系统挑一个。
-pub(crate) fn listen(port: u16) -> io::Result<TcpListener> {
-    socket(port)?.listen(BACKLOG)
+/// 在端口上监听；端口为 0 时由系统挑一个。接进来的连接带着同样的标记。
+pub(crate) fn listen(local: Local) -> io::Result<TcpListener> {
+    socket(local)?.listen(BACKLOG)
 }
 
 /// 从这个本地端口连到 target。target 是“主机”或者“主机:端口”，没写端口时用 default_port。
 /// 连接要是让代理接走了就不算数：那样出门的端口不是这一个，对端也不是 target。
-pub(crate) async fn connect(port: u16, target: &str, default_port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn connect(
+    local: Local,
+    target: &str,
+    default_port: u16,
+) -> io::Result<TcpStream> {
     let connecting = async {
         let remote = resolve(target, default_port).await?;
         if made_up(remote.ip()) {
@@ -42,7 +57,7 @@ pub(crate) async fn connect(port: u16, target: &str, default_port: u16) -> io::R
                 remote.ip()
             )));
         }
-        let socket = socket(port)?;
+        let socket = socket(local)?;
         // 关闭时直接复位，不留 TIME_WAIT：紧接着还要从同一个端口再连到同一个地方
         socket.set_zero_linger()?;
         let stream = socket.connect(remote).await?;
@@ -89,7 +104,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_made_up_address_is_turned_down_before_anything_is_sent() {
-        let error = connect(0, "198.18.0.1", 80).await.unwrap_err().to_string();
+        let local = Local { port: 0, dscp: 0 };
+        let error = connect(local, "198.18.0.1", 80).await.unwrap_err().to_string();
         assert!(error.contains("answers for 198.18.0.1 with the made-up address"), "{error}");
+    }
+
+    /// 一条连好的连接上，TOS 那个字节现在的值。
+    fn tos(stream: TcpStream) -> u32 {
+        TcpSocket::from_std_stream(stream.into_std().unwrap()).tos_v4().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_mark_is_on_what_goes_out_and_on_what_is_let_in() {
+        let listener = listen(Local { port: 0, dscp: 10 }).unwrap();
+        let local = Local { port: listener.local_addr().unwrap().port(), dscp: 10 };
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let leaving = connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
+        assert_eq!(tos(leaving), 40);
+
+        let visitor = TcpStream::connect(("127.0.0.1", local.port)).await.unwrap();
+        let (arrived, _) = listener.accept().await.unwrap();
+        assert_eq!(tos(arrived), 40);
+        assert_eq!(tos(visitor), 0);
     }
 }

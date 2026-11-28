@@ -2,13 +2,13 @@
 //! 直到被要求退出，或者出了没法继续的错。对应官方客户端的 HentaiAtHomeClient。
 
 pub mod cli;
+mod listener;
 mod login;
 mod nat;
 mod storage;
 
 use std::convert::Infallible;
 use std::error::Error;
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +23,6 @@ use hath_protocol::sign::Credentials;
 use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
 use hath_rpc::RpcClient;
 use parking_lot::RwLock;
-use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
@@ -159,26 +158,6 @@ async fn log_in(rpc: &RpcClient) -> Result<(), Box<dyn Error>> {
     Err(format!("Authentication failed; check your Client ID and Key (Code: {code})").into())
 }
 
-/// 在服务器登记的端口上开始监听。
-async fn listen(port: u16) -> Result<TcpListener, Box<dyn Error>> {
-    if port == 0 {
-        return Err("The server did not tell us which port to listen on.".into());
-    }
-    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
-        .await
-        .map_err(|error| {
-            notice(&[
-                "Could not start the internal HTTP server.",
-                &format!(
-                    "This is most likely caused by something else running on port {port}, which H@H is trying to use."
-                ),
-                "In order to fix this, either shut down whatever else is using the port, or assign a different port to H@H.",
-                "Ports below 1024 may also need elevated privileges.",
-            ]);
-            format!("Could not listen on port {port}: {error}").into()
-        })
-}
-
 /// 告诉服务器启动完成了。它会回连测试，通过后把本客户端登记到网络里。
 /// 返回 false 表示测试没有通过，但客户端应当留着不退，方便排查。
 async fn register(rpc: &RpcClient, settings: &RwLock<Settings>) -> Result<bool, Box<dyn Error>> {
@@ -256,7 +235,7 @@ impl Client {
         let credentials = login::load(&options.data_dir)?;
 
         let settings = Arc::new(RwLock::new(settings));
-        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), 0)?);
+        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.dscp)?);
         let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
         info!(
             "Connecting to the Hentai@Home Server to register client with ID {}...",
@@ -285,7 +264,7 @@ impl Client {
         let port = settings.read().port;
         let listener = match punched {
             Some(listener) => listener,
-            None => listen(port).await?,
+            None => listener::listen(port, options.dscp)?,
         };
         let start_downloader = Arc::new(Notify::new());
         let context = Context {

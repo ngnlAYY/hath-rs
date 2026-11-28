@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::shared_port;
+use crate::shared_port::{self, Local};
 
 const DEFAULT_PORT: u16 = 80;
 
@@ -18,19 +18,19 @@ const REPLY_LIMIT: Duration = Duration::from_secs(5);
 const MAX_REPLY: usize = 16 * 1024;
 
 pub(crate) struct KeepAlive {
-    port: u16,
+    local: Local,
     host: String,
     request: Vec<u8>,
     stream: Option<TcpStream>,
 }
 
 impl KeepAlive {
-    /// port 是本地端口；host 是“主机”或者“主机:端口”。连接等到第一次 beat 才建立。
-    pub(crate) fn new(port: u16, host: String) -> Self {
+    /// local 是本地的那一头；host 是“主机”或者“主机:端口”。连接等到第一次 beat 才建立。
+    pub(crate) fn new(local: Local, host: String) -> Self {
         let request = format!(
             "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: keep-alive\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
         );
-        Self { port, host, request: request.into_bytes(), stream: None }
+        Self { local, host, request: request.into_bytes(), stream: None }
     }
 
     /// 发一个请求并等到答复。返回这次是不是换了一条新的连接。
@@ -43,7 +43,7 @@ impl KeepAlive {
         }
         // 走到这里，要么还没有连接，要么原来的连接不通了：服务器把连接关掉是常有的事。
         // 马上重新连，别让映射空着没有连接撑着
-        let mut stream = shared_port::connect(self.port, &self.host, DEFAULT_PORT).await?;
+        let mut stream = shared_port::connect(self.local, &self.host, DEFAULT_PORT).await?;
         exchange(&mut stream, &self.request).await?;
         self.stream = Some(stream);
         Ok(true)

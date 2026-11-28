@@ -15,7 +15,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
 use tracing::{debug, info, warn};
 
 use crate::keepalive::KeepAlive;
-use crate::shared_port;
+use crate::shared_port::{self, Local};
 use crate::stun;
 
 /// 支持 TCP 的公共 STUN 服务器，取自 Natter 的默认列表。
@@ -49,6 +49,8 @@ pub struct Config {
     pub keepalive_host: String,
     /// 两次 keep-alive 请求之间的间隔。
     pub keepalive_interval: Duration,
+    /// 给出门的包打的 DSCP 标记；0 是不打。
+    pub dscp: u8,
 }
 
 impl Default for Config {
@@ -58,6 +60,7 @@ impl Default for Config {
             stun_servers: STUN_SERVERS.map(String::from).to_vec(),
             keepalive_host: "www.baidu.com".to_owned(),
             keepalive_interval: Duration::from_secs(15),
+            dscp: 0,
         }
     }
 }
@@ -104,12 +107,14 @@ pub struct Hole {
 impl Hole {
     /// 打洞。返回的监听套接字收得到发往公网地址的连接。须在 runtime 里调用。
     pub async fn punch(config: Config) -> Result<(TcpListener, Self), PunchError> {
-        let listener = shared_port::listen(config.local_port).map_err(PunchError::Listen)?;
+        let asked = Local { port: config.local_port, dscp: config.dscp };
+        let listener = shared_port::listen(asked).map_err(PunchError::Listen)?;
         let local_port = listener.local_addr().map_err(PunchError::Listen)?.port();
+        let local = Local { port: local_port, ..asked };
 
         let mut keeper = Keeper {
-            port: local_port,
-            keepalive: KeepAlive::new(local_port, config.keepalive_host),
+            local,
+            keepalive: KeepAlive::new(local, config.keepalive_host),
             interval: config.keepalive_interval,
             stun_servers: config.stun_servers,
             next_server: 0,
@@ -158,7 +163,7 @@ impl Drop for Hole {
 
 /// 守着映射的后台任务。
 struct Keeper {
-    port: u16,
+    local: Local,
     keepalive: KeepAlive,
     interval: Duration,
     stun_servers: Vec<String>,
@@ -174,7 +179,7 @@ impl Keeper {
         for _ in 0..self.stun_servers.len() {
             let server = &self.stun_servers[self.next_server];
             self.next_server = (self.next_server + 1) % self.stun_servers.len();
-            let answer = timeout(STUN_LIMIT, stun::observe(self.port, server))
+            let answer = timeout(STUN_LIMIT, stun::observe(self.local, server))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
             match answer {

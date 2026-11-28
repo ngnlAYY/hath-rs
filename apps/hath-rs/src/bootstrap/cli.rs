@@ -28,6 +28,10 @@ Network:
   --image-proxy-host=HOST    Fetch files from upstream through this proxy
   --image-proxy-type=TYPE    socks (default) or http
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
+  --dscp=N                   Mark the packets of every connection that leaves
+                             this machine or is accepted on it with DSCP N
+                             (1-63), for a router or a proxy to tell this
+                             client's traffic by; 0 (default) leaves them alone
 
 NAT traversal:
   --nat-forward              Have the router forward the port the client listens
@@ -91,6 +95,8 @@ pub struct Options {
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
+    /// 给发出去的包打的 DSCP 标记；0 是不打。
+    pub dscp: u8,
     /// 请路由器把监听的端口转进来。
     pub nat_forward: bool,
     /// 用内置的打洞穿过 NAT。
@@ -114,6 +120,7 @@ impl Default for Options {
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
+            dscp: 0,
             nat_forward: false,
             nat_punch: false,
             nat_local_port: 0,
@@ -142,6 +149,11 @@ impl Options {
             }
             "image_proxy_port" => {
                 self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
+            }
+            "dscp" => {
+                // 标记只有六位
+                self.dscp =
+                    value.parse().ok().filter(|&dscp| dscp < 64).ok_or(ApplyError::Invalid)?;
             }
             "nat_forward" => self.nat_forward = value == "true",
             "nat_punch" => self.nat_punch = value == "true",
@@ -181,7 +193,8 @@ impl Options {
         if !self.nat_punch {
             return None;
         }
-        let mut config = Config { local_port: self.nat_local_port, ..Config::default() };
+        let mut config =
+            Config { local_port: self.nat_local_port, dscp: self.dscp, ..Config::default() };
         if !self.nat_stun_servers.is_empty() {
             config.stun_servers.clone_from(&self.nat_stun_servers);
         }
@@ -290,6 +303,20 @@ mod tests {
         let (options, settings) = parse(["--port=4443".to_owned()]);
         assert!(options.nat().is_none());
         assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn the_mark_has_to_fit_in_six_bits() {
+        let dscp = |args: &[&str]| parse(args.iter().map(|&arg| arg.to_owned())).0.dscp;
+        assert_eq!(dscp(&[]), 0);
+        assert_eq!(dscp(&["--dscp=10"]), 10);
+        assert_eq!(dscp(&["--dscp=63"]), 63);
+        for odd in ["--dscp=64", "--dscp=-1", "--dscp=af11", "--dscp"] {
+            assert_eq!(dscp(&[odd]), 0, "{odd}");
+        }
+
+        let (options, _) = parse(["--nat-punch", "--dscp=10"].map(String::from));
+        assert_eq!(options.nat().unwrap().dscp, 10);
     }
 
     #[test]

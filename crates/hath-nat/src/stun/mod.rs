@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::shared_port;
+use crate::shared_port::{self, Local};
 
 const DEFAULT_PORT: u16 = 3478;
 
@@ -24,9 +24,9 @@ const MAX_ATTRIBUTES: usize = 1024;
 
 type Transaction = [u8; 12];
 
-/// 从本地端口 port 连到 STUN 服务器，问它看到的地址。
-pub(crate) async fn observe(port: u16, server: &str) -> io::Result<SocketAddrV4> {
-    let mut stream = shared_port::connect(port, server, DEFAULT_PORT).await?;
+/// 从本地的那一头 local 连到 STUN 服务器，问它看到的地址。
+pub(crate) async fn observe(local: Local, server: &str) -> io::Result<SocketAddrV4> {
+    let mut stream = shared_port::connect(local, server, DEFAULT_PORT).await?;
     query(&mut stream).await
 }
 

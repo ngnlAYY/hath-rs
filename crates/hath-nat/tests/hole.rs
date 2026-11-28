@@ -75,6 +75,7 @@ fn config(stun_servers: Vec<String>, keepalive_host: String) -> Config {
         stun_servers,
         keepalive_host,
         keepalive_interval: Duration::from_millis(10),
+        dscp: 0,
     }
 }
 
