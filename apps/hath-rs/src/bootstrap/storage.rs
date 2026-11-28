@@ -30,6 +30,12 @@ const LOW_DISK: u64 = 100 * 1024 * 1024;
 
 const GIB: u64 = 1 << 30;
 
+/// 清点完才开始服务的时候，同时清点这么多个目录，与 hath-rust 一致。
+const FOREGROUND_SCAN_WORKERS: usize = 16;
+
+/// 一边服务一边清点的时候，同时清点这么多个目录，与 hath-rust 一致：磁盘要让着来要文件的人。
+const BACKGROUND_SCAN_WORKERS: usize = 4;
+
 /// 缓存在后台进行的那部分清点。
 pub(super) type Scan = JoinHandle<io::Result<()>>;
 
@@ -98,7 +104,11 @@ pub(super) async fn open_cache(
             Some(state_file) => Cache::resume(&dir, &snapshot, state_file)?,
             None => Cache::new(&dir, &snapshot)?,
         };
-        while (foreground || cache.count() < 1) && cache.scan_next(&snapshot)? {}
+        if foreground {
+            cache.scan(&snapshot, FOREGROUND_SCAN_WORKERS)?;
+        } else {
+            while cache.count() < 1 && cache.scan_next(&snapshot)? {}
+        }
         io::Result::Ok((cache, snapshot))
     })
     .await??;
@@ -113,7 +123,10 @@ pub(super) async fn open_cache(
     let cache = Arc::new(cache);
     let scanning = {
         let cache = cache.clone();
-        tokio::task::spawn_blocking(move || cache.scan(&snapshot))
+        tokio::task::spawn_blocking(move || {
+            // 上面已经清点完了的话，没有剩下的事
+            if foreground { Ok(()) } else { cache.scan(&snapshot, BACKGROUND_SCAN_WORKERS) }
+        })
     };
     Ok((cache, scanning))
 }

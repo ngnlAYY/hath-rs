@@ -6,19 +6,19 @@
 //! 缓存一打开就能用，清点（数文件、算大小、删掉不该留的）可以一个目录一个目录地在后台做。
 
 mod prune;
+mod scan;
 mod snapshot;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::fs::{self, DirEntry, File};
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use hath_protocol::hvfile::{HvFile, is_lower_hex};
 use hath_protocol::settings::Settings;
-use parking_lot::Mutex;
-use sha1::{Digest, Sha1};
+use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
 use self::snapshot::Snapshot;
@@ -32,17 +32,18 @@ const LRU_SLOTS_PER_CYCLE: usize = 17;
 /// 最近访问标记的有效期，也是 mtime 允许落后于实际访问的最长时间。
 const LRU_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// 清点时每处理这么多个文件报告一次进度。
-const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
+/// 管着各个目录的锁有这么多把。
+const DIR_LOCKS: usize = 64;
 
 /// 磁盘上的文件缓存。文件在 dir 下面；有哪些文件、占了多少、谁最久没人要，记在内存里。
 pub struct Cache {
     dir: PathBuf,
     /// 估算磁盘占用时假定的文件系统块大小。
     block_size: u64,
-    /// 清点一个目录、收进一个文件、删掉一个文件，同一时刻只做一样：不然清点到一半时动过的
-    /// 文件算没算进去就说不清了。要同时拿 state 的话，先拿这一把。
-    dir_lock: Mutex<()>,
+    /// 一个目录里，清点、收进一个文件、删掉一个文件，同一时刻只做一样：不然清点到一半时动过的
+    /// 文件算没算进去就说不清了。不相干的目录可以同时动，所以锁有好几把，一个 static range
+    /// 固定归其中一把管，用 lock_dir 去拿。要同时拿 state 的话，先拿这一把。
+    dir_locks: [Mutex<()>; DIR_LOCKS],
     state: Mutex<State>,
 }
 
@@ -147,7 +148,7 @@ impl Cache {
         Ok(Self {
             dir: dir.to_owned(),
             block_size: settings.filesystem_blocksize,
-            dir_lock: Mutex::new(()),
+            dir_locks: std::array::from_fn(|_| Mutex::new(())),
             state: Mutex::new(State {
                 count: 0,
                 size: 0,
@@ -203,114 +204,8 @@ impl Cache {
     /// 打开缓存目录，把其中的文件清点完才返回。
     pub fn open(dir: &Path, settings: &Settings) -> io::Result<Self> {
         let cache = Self::new(dir, settings)?;
-        cache.scan(settings)?;
+        cache.scan(settings, 1)?;
         Ok(cache)
-    }
-
-    /// 把还没有清点的目录都清点完。
-    pub fn scan(&self, settings: &Settings) -> io::Result<()> {
-        while self.scan_next(settings)? {}
-        let mut state = self.state.lock();
-        // 清单上还剩下的，是目录已经不在了的 static range
-        state.remembered = HashMap::new();
-        info!(
-            "Cache: finished loading ({} files, {} bytes, {} static ranges with files)",
-            state.count,
-            state.size,
-            state.ranges.len()
-        );
-        Ok(())
-    }
-
-    /// 清点下一个还没有清点的 static range 目录；已经没有剩下的了就返回 false。
-    ///
-    /// 残缺的、放错位置的、以及不在已分配 static range 里的文件会被删除，所以只能在登录
-    /// 成功、settings 里已经有服务器下发的 static range 之后调用。
-    pub fn scan_next(&self, settings: &Settings) -> io::Result<bool> {
-        let _exclusive = self.dir_lock.lock();
-        let Some(range) = self.state.lock().unscanned.first().copied() else {
-            return Ok(false);
-        };
-        let dir = self.range_dir(range);
-        let entries: Vec<_> = read_dir(&dir)?.collect();
-        let remembered = self.state.lock().remembered.remove(&range);
-        // 目录里的东西和清单上的文件一样多，又还归本客户端负责：照清单算
-        let trusted = remembered.filter(|tally| {
-            tally.count > 0
-                && settings.has_static_range(range)
-                && u64::try_from(entries.len()) == Ok(tally.count)
-        });
-        if let Some(tally) = trusted {
-            let mut state = self.state.lock();
-            state.count += tally.count;
-            state.size += tally.size;
-            state.ranges.insert(range, tally);
-            state.unscanned.remove(&range);
-            return Ok(true);
-        }
-
-        let recent = SystemTime::now() - LRU_WINDOW;
-        let mut empty = true;
-        for entry in entries {
-            let (file, modified) = match self.examine(entry, settings) {
-                Ok(Some(found)) => found,
-                Ok(None) => continue,
-                Err(error) => {
-                    warn!("Cache: skipped an entry of {}: {error}", dir.display());
-                    continue;
-                }
-            };
-            empty = false;
-            let mut state = self.state.lock();
-            state.add(&file, modified);
-            if modified > recent {
-                state.mark(&file);
-            }
-            if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
-                info!("Cache: loaded {} files so far...", state.count);
-            }
-        }
-        if empty {
-            // 目录里还有不属于缓存的东西时删不掉，那就留着
-            if let Err(error) = fs::remove_dir(&dir) {
-                debug!("Cache: kept {}: {error}", dir.display());
-            }
-        }
-        self.state.lock().unscanned.remove(&range);
-        Ok(true)
-    }
-
-    /// 检查 static range 目录里的一项。完好的缓存文件返回它的身份和 mtime；
-    /// 残缺的或不再归本客户端负责的文件会被删掉。
-    fn examine(
-        &self,
-        entry: io::Result<DirEntry>,
-        settings: &Settings,
-    ) -> io::Result<Option<(HvFile, SystemTime)>> {
-        let path = entry?.path();
-        let metadata = fs::metadata(&path)?;
-        if !metadata.is_file() {
-            return Ok(None);
-        }
-        match self.intact(&path, metadata.len(), settings)? {
-            Some(file) => Ok(Some((file, metadata.modified()?))),
-            None => {
-                debug!("Cache: removing {}", path.display());
-                fs::remove_file(&path)?;
-                Ok(None)
-            }
-        }
-    }
-
-    /// path 上长度为 len 的文件如果是完好的、仍归本客户端负责的缓存文件，返回它的身份。
-    fn intact(&self, path: &Path, len: u64, settings: &Settings) -> io::Result<Option<HvFile>> {
-        let Some(file) = self.file_at(path) else {
-            return Ok(None);
-        };
-        let intact = u64::from(file.size()) == len
-            && settings.is_static_range(&file)
-            && (!settings.verify_cache || sha1_file(path)? == *file.hash());
-        Ok(intact.then_some(file))
     }
 
     /// 按名字和位置看，path 应当是哪个缓存文件。
@@ -318,6 +213,11 @@ impl Cache {
     fn file_at(&self, path: &Path) -> Option<HvFile> {
         let name = path.file_name().and_then(OsStr::to_str)?;
         HvFile::parse(name).filter(|file| file.local_path(&self.dir) == path)
+    }
+
+    /// 拿管着 range 那个目录的锁。
+    fn lock_dir(&self, range: u16) -> MutexGuard<'_, ()> {
+        self.dir_locks[usize::from(range) % DIR_LOCKS].lock()
     }
 
     fn range_dir(&self, range: u16) -> PathBuf {
@@ -344,7 +244,7 @@ impl Cache {
     /// 把一个校验过的临时文件收进缓存。
     pub fn import(&self, temp: &Path, file: &HvFile) -> io::Result<()> {
         let path = file.local_path(&self.dir);
-        let _exclusive = self.dir_lock.lock();
+        let _exclusive = self.lock_dir(file.static_range());
         let existed = path.exists();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -364,7 +264,7 @@ impl Cache {
 
     /// 从缓存里删掉一个文件，返回是不是真的删了：它本来就不在时什么也不做。
     pub fn delete(&self, file: &HvFile) -> io::Result<bool> {
-        let _exclusive = self.dir_lock.lock();
+        let _exclusive = self.lock_dir(file.static_range());
         match fs::remove_file(file.local_path(&self.dir)) {
             Ok(()) => {
                 let mut state = self.state.lock();
@@ -443,20 +343,6 @@ fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
     Ok(dirs)
 }
 
-/// 文件内容的 SHA-1。
-fn sha1_file(path: &Path) -> io::Result<[u8; 20]> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(hasher.finalize().into());
-        }
-        hasher.update(&buffer[..read]);
-    }
-}
-
 /// mtime 落后一周以上时把它更新为现在。
 fn touch_if_stale(path: &Path) -> io::Result<()> {
     let now = SystemTime::now();
@@ -483,6 +369,10 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
+    use sha1::{Digest, Sha1};
+
     use super::prune::{DAY, PRUNE_HEADROOM, prune_window};
     use super::*;
 
@@ -562,6 +452,65 @@ mod tests {
         assert!(!cache.scan_next(&settings).unwrap());
     }
 
+    #[test]
+    fn directories_are_scanned_side_by_side_and_a_busy_one_holds_up_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = store_in(dir.path(), 0x0a00, 1, DAY);
+        let free = store_in(dir.path(), 0x0a01, 1, DAY);
+        let settings = settings_for(&[busy, free]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+        let unscanned = || cache.state.lock().unscanned.iter().copied().collect::<Vec<_>>();
+
+        std::thread::scope(|scope| {
+            // 头一个目录正有人在动
+            let held = cache.lock_dir(0x0a00);
+            scope.spawn(|| cache.scan(&settings, 2).unwrap());
+
+            // 清点的两个人里一个等着它，另一个照样把别的目录清点了
+            for _ in 0..500 {
+                if unscanned() == [0x0a00] {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(unscanned(), [0x0a00]);
+            assert_eq!(cache.count(), 1);
+            drop(held);
+        });
+
+        assert_eq!(cache.count(), 2);
+    }
+
+    #[test]
+    fn a_directory_that_has_been_scanned_is_not_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store_in(dir.path(), 0x0a1b, 1, DAY);
+        let settings = settings_for(&[file]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+
+        // 两个人都看中了这个目录，一前一后地去清点
+        cache.scan_range(0x0a1b, &settings).unwrap();
+        cache.scan_range(0x0a1b, &settings).unwrap();
+
+        assert_eq!(cache.count(), 1);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_stops_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = store_in(dir.path(), 0x0a00, 1, DAY);
+        let after = store_in(dir.path(), 0x0a01, 1, DAY);
+        let settings = settings_for(&[gone, after]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+        fs::remove_dir_all(dir.path().join("0a").join("00")).unwrap();
+
+        let error = cache.scan(&settings, 1).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        // 排在它后面的目录就不再看了
+        assert_eq!(cache.count(), 0);
+    }
+
     /// 一个编出来的 10 字节文件的身份，在指定的 static range 里。
     fn made_up(range: u16, serial: u8) -> HvFile {
         HvFile::parse(&format!("{range:04x}{serial:036x}-10-jpg")).unwrap()
@@ -591,7 +540,7 @@ mod tests {
         // 0a1b 里的变动留给清点去算；ffff 不在等着清点的目录里，当场就算
         assert_eq!(cache.count(), 1);
 
-        cache.scan(&settings).unwrap();
+        cache.scan(&settings, 1).unwrap();
         assert_eq!(cache.count(), 3);
         assert_eq!(cache.size_with_overhead(), 30 + 3 * 4096 / 2);
     }
@@ -609,7 +558,7 @@ mod tests {
         let cache = Cache::new(dir.path(), &settings).unwrap();
 
         std::thread::scope(|scope| {
-            scope.spawn(|| cache.scan(&settings).unwrap());
+            scope.spawn(|| cache.scan(&settings, 4).unwrap());
             scope.spawn(|| {
                 // 每个目录里收进两个新文件，删掉一个原有的
                 for &range in &ranges {
@@ -632,7 +581,7 @@ mod tests {
 
         let never = |_| panic!("nothing should be pruned");
         assert_eq!(cache.prune(0, never), Duration::from_secs(60));
-        cache.scan(&settings).unwrap();
+        cache.scan(&settings, 1).unwrap();
         assert_eq!(cache.prune(0, |_| true), Duration::from_secs(1));
         assert_eq!(cache.count(), 0);
     }
@@ -696,7 +645,7 @@ mod tests {
     /// 像下一次启动那样，照着存下的清单把缓存打开并清点完。
     fn reopened(dir: &Path, settings: &Settings, state_file: &Path) -> Cache {
         let cache = Cache::resume(dir, settings, state_file).unwrap();
-        cache.scan(settings).unwrap();
+        cache.scan(settings, 1).unwrap();
         cache
     }
 
@@ -759,7 +708,7 @@ mod tests {
         assert!(!cache.save(&state_file).unwrap());
         assert!(!state_file.exists());
 
-        cache.scan(&settings).unwrap();
+        cache.scan(&settings, 1).unwrap();
         assert!(cache.save(&state_file).unwrap());
         assert_eq!(reopened(dir.path(), &settings, &state_file).count(), 2);
     }

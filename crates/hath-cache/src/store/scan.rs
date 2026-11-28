@@ -1,0 +1,175 @@
+//! 清点：数缓存目录里的文件、算大小，删掉不该留的。一个 static range 目录一个目录地做，几个
+//! 目录可以同时做。
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, DirEntry, File};
+use std::io::{self, Read};
+use std::path::Path;
+use std::thread;
+use std::time::SystemTime;
+
+use hath_protocol::hvfile::HvFile;
+use hath_protocol::settings::Settings;
+use parking_lot::Mutex;
+use sha1::{Digest, Sha1};
+use tracing::{debug, info, warn};
+
+use super::{Cache, LRU_WINDOW, read_dir};
+
+/// 清点时每处理这么多个文件报告一次进度。
+const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
+
+impl Cache {
+    /// 把还没有清点的目录都清点完，同时做 workers 个目录。
+    pub fn scan(&self, settings: &Settings, workers: usize) -> io::Result<()> {
+        let queue: VecDeque<u16> = self.state.lock().unscanned.iter().copied().collect();
+        let queue = Mutex::new(queue);
+        let failure = Mutex::new(None);
+        let work = || {
+            loop {
+                let Some(range) = queue.lock().pop_front() else {
+                    return;
+                };
+                if let Err(error) = self.scan_range(range, settings) {
+                    // 余下的目录也不必再看了
+                    queue.lock().clear();
+                    failure.lock().get_or_insert(error);
+                }
+            }
+        };
+        thread::scope(|scope| {
+            // 调用的这个线程自己也算一个
+            for _ in 1..workers {
+                scope.spawn(work);
+            }
+            work();
+        });
+        if let Some(error) = failure.into_inner() {
+            return Err(error);
+        }
+        let mut state = self.state.lock();
+        // 清单上还剩下的，是目录已经不在了的 static range
+        state.remembered = HashMap::new();
+        info!(
+            "Cache: finished loading ({} files, {} bytes, {} static ranges with files)",
+            state.count,
+            state.size,
+            state.ranges.len()
+        );
+        Ok(())
+    }
+
+    /// 清点下一个还没有清点的 static range 目录；已经没有剩下的了就返回 false。
+    ///
+    /// 残缺的、放错位置的、以及不在已分配 static range 里的文件会被删除，所以只能在登录
+    /// 成功、settings 里已经有服务器下发的 static range 之后调用。
+    pub fn scan_next(&self, settings: &Settings) -> io::Result<bool> {
+        let Some(range) = self.state.lock().unscanned.first().copied() else {
+            return Ok(false);
+        };
+        self.scan_range(range, settings)?;
+        Ok(true)
+    }
+
+    /// 清点 range 的目录；它已经清点过了的话什么也不做。
+    pub(super) fn scan_range(&self, range: u16, settings: &Settings) -> io::Result<()> {
+        let _exclusive = self.lock_dir(range);
+        if !self.state.lock().unscanned.contains(&range) {
+            return Ok(());
+        }
+        let dir = self.range_dir(range);
+        let entries: Vec<_> = read_dir(&dir)?.collect();
+        let remembered = self.state.lock().remembered.remove(&range);
+        // 目录里的东西和清单上的文件一样多，又还归本客户端负责：照清单算
+        let trusted = remembered.filter(|tally| {
+            tally.count > 0
+                && settings.has_static_range(range)
+                && u64::try_from(entries.len()) == Ok(tally.count)
+        });
+        if let Some(tally) = trusted {
+            let mut state = self.state.lock();
+            state.count += tally.count;
+            state.size += tally.size;
+            state.ranges.insert(range, tally);
+            state.unscanned.remove(&range);
+            return Ok(());
+        }
+
+        let recent = SystemTime::now() - LRU_WINDOW;
+        let mut empty = true;
+        for entry in entries {
+            let (file, modified) = match self.examine(entry, settings) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!("Cache: skipped an entry of {}: {error}", dir.display());
+                    continue;
+                }
+            };
+            empty = false;
+            let mut state = self.state.lock();
+            state.add(&file, modified);
+            if modified > recent {
+                state.mark(&file);
+            }
+            if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
+                info!("Cache: loaded {} files so far...", state.count);
+            }
+        }
+        if empty {
+            // 目录里还有不属于缓存的东西时删不掉，那就留着
+            if let Err(error) = fs::remove_dir(&dir) {
+                debug!("Cache: kept {}: {error}", dir.display());
+            }
+        }
+        self.state.lock().unscanned.remove(&range);
+        Ok(())
+    }
+
+    /// 检查 static range 目录里的一项。完好的缓存文件返回它的身份和 mtime；
+    /// 残缺的或不再归本客户端负责的文件会被删掉。
+    fn examine(
+        &self,
+        entry: io::Result<DirEntry>,
+        settings: &Settings,
+    ) -> io::Result<Option<(HvFile, SystemTime)>> {
+        let path = entry?.path();
+        let metadata = fs::metadata(&path)?;
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        match self.intact(&path, metadata.len(), settings)? {
+            Some(file) => Ok(Some((file, metadata.modified()?))),
+            None => {
+                debug!("Cache: removing {}", path.display());
+                fs::remove_file(&path)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// path 上长度为 len 的文件如果是完好的、仍归本客户端负责的缓存文件，返回它的身份。
+    fn intact(&self, path: &Path, len: u64, settings: &Settings) -> io::Result<Option<HvFile>> {
+        let Some(file) = self.file_at(path) else {
+            return Ok(None);
+        };
+        let intact = u64::from(file.size()) == len
+            && settings.is_static_range(&file)
+            && (!settings.verify_cache || sha1_file(path)? == *file.hash());
+        Ok(intact.then_some(file))
+    }
+}
+
+/// 文件内容的 SHA-1。
+fn sha1_file(path: &Path) -> io::Result<[u8; 20]> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha1::new();
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
