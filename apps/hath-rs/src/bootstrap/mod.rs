@@ -240,7 +240,7 @@ struct Client {
     server: Server,
     /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
     mapping: Option<Mapping>,
-    /// 路由器替本机转发着监听的端口；没有要求转发时是 None。
+    /// 请路由器转发监听的端口的那份差事；没有要求转发时是 None。
     forward: Option<Forward>,
     /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
@@ -311,11 +311,12 @@ impl Client {
             mapping.check()?;
         }
         // 有人在听了才请路由器放行；服务器的回连测试紧跟在后面
-        let forward = if options.nat_forward {
-            Some(nat::forward(server.local_addr().port()).await?)
+        let (forward, forwarded) = if options.nat_forward {
+            Some(nat::forward(server.local_addr().port()).await)
         } else {
             None
-        };
+        }
+        .unzip();
         let mut client = Self {
             options,
             credentials,
@@ -340,7 +341,7 @@ impl Client {
             warn!(
                 "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
             );
-        } else if !client.registered && client.forward.is_some() {
+        } else if !client.registered && forwarded == Some(true) {
             warn!(
                 "With --nat-forward, a failed connectivity test usually means that the router is itself behind another NAT, such as a carrier's; in that case add --nat-punch."
             );
@@ -443,7 +444,6 @@ impl Client {
     /// 请路由器撤掉转发。
     async fn withdraw_forward(&mut self) {
         if let Some(forward) = self.forward.take() {
-            info!("Withdrawing the port forwarding from the router...");
             forward.close().await;
         }
     }

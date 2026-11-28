@@ -105,16 +105,18 @@ impl Mapping {
     }
 }
 
-/// 请路由器把它 WAN 口上的 port 转给本机的同一个端口。
-pub async fn forward(port: u16) -> Result<Forward, Box<dyn Error>> {
+/// 请路由器把它 WAN 口上的 port 转给本机的同一个端口；返回的第二项说这一回做成了没有。
+/// 做不成只告警，不拦着启动：端口也可能是用户自己在路由器上转好的。后台隔一阵再试。
+pub async fn forward(port: u16) -> (Forward, bool) {
     info!("Asking the router to forward TCP port {port} to this machine...");
     let config = ForwardConfig { port, ..ForwardConfig::default() };
-    Forward::open(config).await.map_err(|error| {
-        format!(
-            "Could not have the router forward port {port} ({error}). Check that NAT-PMP or UPnP is turned on in the router; with Docker, the container has to use the host network."
-        )
-        .into()
-    })
+    let (forward, outcome) = Forward::open(config).await;
+    if let Err(error) = &outcome {
+        warn!(
+            "Could not have the router forward port {port} ({error}); will keep trying. Check that NAT-PMP or UPnP is turned on in the router; with Docker, the container has to use the host network."
+        );
+    }
+    (forward, outcome.is_ok())
 }
 
 /// 执行用户给的程序，参数是公网 IP 和端口。它失败了只告警：端口对不上的话，后面还会拦住。

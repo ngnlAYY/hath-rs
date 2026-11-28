@@ -237,6 +237,13 @@ fn config(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration)
     }
 }
 
+/// 请路由器转发，而且头一回就得做成。
+async fn established(config: ForwardConfig) -> Forward {
+    let (forward, outcome) = Forward::open(config).await;
+    outcome.unwrap();
+    forward
+}
+
 /// 等到 check 成立。
 async fn eventually(check: impl Fn() -> bool) {
     let checked = async {
@@ -252,7 +259,7 @@ async fn the_gateway_is_asked_first_and_the_forwarding_is_withdrawn_on_close() {
     let gateway = gateway(0).await;
     let router = router(false).await;
 
-    let forward = Forward::open(config(gateway.address, router.search, SLOW)).await.unwrap();
+    let forward = established(config(gateway.address, router.search, SLOW)).await;
     assert_eq!(gateway.requests(), [(PORT, PORT, 10_800)]);
 
     forward.close().await;
@@ -265,7 +272,7 @@ async fn the_forwarding_is_renewed_for_as_long_as_it_is_held() {
     let gateway = gateway(0).await;
     let (_socket, search) = nobody().await;
 
-    let forward = Forward::open(config(gateway.address, search, FAST)).await.unwrap();
+    let forward = established(config(gateway.address, search, FAST)).await;
     eventually(|| gateway.requests().len() >= 4).await;
     forward.close().await;
 
@@ -280,7 +287,7 @@ async fn dropping_the_forward_withdraws_it_in_the_background() {
     let gateway = gateway(0).await;
     let (_socket, search) = nobody().await;
 
-    drop(Forward::open(config(gateway.address, search, SLOW)).await.unwrap());
+    drop(established(config(gateway.address, search, SLOW)).await);
     eventually(|| gateway.requests().last() == Some(&(PORT, 0, 0))).await;
 }
 
@@ -289,13 +296,15 @@ async fn a_gateway_that_offers_another_port_is_turned_down() {
     let gateway = gateway(1).await;
     let (_socket, search) = nobody().await;
 
-    let Err(error) = Forward::open(config(gateway.address, search, SLOW)).await else {
-        panic!("nothing should have been forwarded");
-    };
-    let error = error.to_string();
+    let (forward, outcome) = Forward::open(config(gateway.address, search, SLOW)).await;
+    let error = outcome.unwrap_err().to_string();
     assert!(error.contains("NAT-PMP: the gateway offered port 4444 instead"), "{error}");
     // 改派的那个端口退掉了
     assert_eq!(gateway.requests(), [(PORT, PORT, 10_800), (PORT, 0, 0)]);
+
+    // 没有做成的转发，也就没有什么可撤的
+    forward.close().await;
+    assert_eq!(gateway.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -304,7 +313,7 @@ async fn a_router_is_found_over_upnp_when_the_gateway_refuses() {
     gateway.result.store(2, Ordering::Relaxed);
     let router = router(false).await;
 
-    let forward = Forward::open(config(gateway.address, router.search, SLOW)).await.unwrap();
+    let forward = established(config(gateway.address, router.search, SLOW)).await;
     let calls = router.calls();
     let [(action, body)] = calls.as_slice() else {
         panic!("one call was expected: {calls:?}");
@@ -343,7 +352,7 @@ async fn a_router_that_only_keeps_permanent_mappings_is_given_one() {
     gateway.result.store(2, Ordering::Relaxed);
     let router = router(true).await;
 
-    let forward = Forward::open(config(gateway.address, router.search, FAST)).await.unwrap();
+    let forward = established(config(gateway.address, router.search, FAST)).await;
     eventually(|| router.leases().len() >= 4).await;
     forward.close().await;
 
@@ -359,7 +368,7 @@ async fn when_the_gateway_stops_cooperating_the_router_is_looked_for_again() {
     let gateway = gateway(0).await;
     let router = router(false).await;
 
-    let forward = Forward::open(config(gateway.address, router.search, FAST)).await.unwrap();
+    let forward = established(config(gateway.address, router.search, FAST)).await;
     assert_eq!(router.calls(), []);
 
     gateway.result.store(3, Ordering::Relaxed);
@@ -370,14 +379,31 @@ async fn when_the_gateway_stops_cooperating_the_router_is_looked_for_again() {
 }
 
 #[tokio::test]
+async fn a_router_that_refuses_at_first_is_asked_again_until_it_agrees() {
+    let gateway = gateway(0).await;
+    gateway.result.store(2, Ordering::Relaxed);
+    let (_socket, search) = nobody().await;
+
+    let (forward, outcome) = Forward::open(config(gateway.address, search, FAST)).await;
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("NAT-PMP: the gateway refused: not authorized"), "{error}");
+
+    gateway.result.store(0, Ordering::Relaxed);
+    // 改口之后的头一个请求得到了照办的答复，才会有下一个
+    let asked = gateway.requests().len();
+    eventually(|| gateway.requests().len() >= asked + 2).await;
+    forward.close().await;
+    // 这回有转发可撤了
+    assert_eq!(gateway.requests().last(), Some(&(PORT, 0, 0)));
+}
+
+#[tokio::test]
 async fn without_a_router_that_cooperates_both_reasons_are_given() {
     let (gateway_socket, gateway) = nobody().await;
     let (_socket, search) = nobody().await;
 
-    let Err(error) = Forward::open(config(gateway, search, SLOW)).await else {
-        panic!("nothing should have been forwarded");
-    };
-    let error = error.to_string();
+    let (_forward, outcome) = Forward::open(config(gateway, search, SLOW)).await;
+    let error = outcome.unwrap_err().to_string();
     assert!(error.contains(&format!("NAT-PMP: no answer from {gateway}")), "{error}");
     assert!(error.contains("UPnP: no router answered the search"), "{error}");
 

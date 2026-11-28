@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::gateway;
 use crate::natpmp;
@@ -68,20 +68,27 @@ impl fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-/// 一条做成了的转发。丢掉它，后台任务就去请路由器撤销。
+/// 请路由器转发一个端口的这份差事：做成了就一直续着，没做成就隔一阵再试。丢掉它，后台任务
+/// 就去请路由器撤销。
 pub struct Forward {
     stop: oneshot::Sender<Infallible>,
     keeper: JoinHandle<()>,
 }
 
 impl Forward {
-    /// 请路由器建立转发。须在 runtime 里调用。
-    pub async fn open(config: ForwardConfig) -> Result<Self, ForwardError> {
-        let route = Route::open(&config).await?;
-        info!("The router at {route} forwards TCP port {} to this machine", config.port);
+    /// 请路由器建立转发。返回的第二项是这一回的结果：做不成也照样有 Forward，后台每到该续租
+    /// 的时候再试一次。须在 runtime 里调用。
+    pub async fn open(config: ForwardConfig) -> (Self, Result<(), ForwardError>) {
+        let (route, outcome) = match Route::open(&config).await {
+            Ok(route) => {
+                info!("The router at {route} forwards TCP port {} to this machine", config.port);
+                (Some(route), Ok(()))
+            }
+            Err(error) => (None, Err(error)),
+        };
         let (stop, stopped) = oneshot::channel();
-        let keeper = tokio::spawn(Keeper { config, route, failing: false }.run(stopped));
-        Ok(Self { stop, keeper })
+        let keeper = Keeper { config, failing: route.is_none(), route };
+        (Self { stop, keeper: tokio::spawn(keeper.run(stopped)) }, outcome)
     }
 
     /// 撤销转发，等路由器答复了才返回。
@@ -158,8 +165,10 @@ fn search_targets(search: Option<SocketAddrV4>, gateway: Option<Ipv4Addr>) -> Ve
 /// 给转发续租的后台任务。
 struct Keeper {
     config: ForwardConfig,
-    route: Route,
-    /// 上一次续租没有成，已经告过警了。
+    /// 转发是经它做成的；None 表示一直还没有做成。续不上的时候它留着不动：退出时还得
+    /// 照着它去撤销。
+    route: Option<Route>,
+    /// 眼下转发是断着的，而且已经有人说过了。
     failing: bool,
 }
 
@@ -176,34 +185,40 @@ impl Keeper {
                 _ = due.tick() => self.renew().await,
             }
         }
-        let port = self.config.port;
-        if let Err(error) = self.route.close(port).await {
+        let (port, Some(route)) = (self.config.port, &self.route) else {
+            return;
+        };
+        info!("Withdrawing the forwarding of port {port} from the router at {route}...");
+        if let Err(error) = route.close(port).await {
             warn!("Could not withdraw the forwarding of port {port} from the router: {error}");
         }
     }
 
+    /// 手上有转发就续期；没有，或者续不上，就从头再找一遍路由器。
     async fn renew(&mut self) {
         let port = self.config.port;
-        let Err(error) = self.route.renew(&self.config).await else {
-            if mem::take(&mut self.failing) {
-                info!("The router forwards port {port} again");
+        if let Some(route) = &mut self.route {
+            match route.renew(&self.config).await {
+                Ok(()) => {
+                    if mem::take(&mut self.failing) {
+                        info!("The router forwards port {port} again");
+                    }
+                    return;
+                }
+                // 路由器重启过、换了一台、或者关掉了原先那种协议
+                Err(error) => debug!("Could not renew the forwarding at {route}: {error}"),
             }
-            return;
-        };
-        // 路由器重启过、换了一台、或者关掉了原先那种协议：从头再找一遍
+        }
         match Route::open(&self.config).await {
             Ok(route) => {
                 info!("The router at {route} now forwards TCP port {port} to this machine");
-                self.route = route;
+                self.route = Some(route);
                 self.failing = false;
             }
-            Err(again) => {
-                if !self.failing {
-                    warn!(
-                        "Could not renew the forwarding of port {port} ({error}), nor set it up again ({again}); will keep trying"
-                    );
+            Err(error) => {
+                if !mem::replace(&mut self.failing, true) {
+                    warn!("The router no longer forwards port {port} ({error}); will keep trying");
                 }
-                self.failing = true;
             }
         }
     }
