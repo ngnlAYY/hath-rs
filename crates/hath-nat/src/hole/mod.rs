@@ -195,6 +195,11 @@ impl Keeper {
         None
     }
 
+    /// 换一台服务器再问一次，两台都说地址是 address 才算数：单独一台答错了，不该让客户端下线。
+    async fn confirm(&mut self, address: SocketAddrV4) -> bool {
+        self.observe().await == Some(address)
+    }
+
     async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
         let mut beat = interval_at(Instant::now() + self.interval, self.interval);
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -203,17 +208,24 @@ impl Keeper {
         let mut check_due = false;
         loop {
             beat.tick().await;
-            if let Err(error) = self.keepalive.beat().await {
-                if !broken {
-                    warn!("The keep-alive connection that holds the NAT mapping broke: {error}");
+            match self.keepalive.beat().await {
+                Ok(reconnected) => {
+                    if mem::take(&mut broken) {
+                        info!("The keep-alive connection is back");
+                    }
+                    // 连接换过一条，映射可能已经不是原来的了
+                    check_due |= reconnected;
                 }
-                broken = true;
-                continue;
-            }
-            if mem::take(&mut broken) {
-                info!("The keep-alive connection is back");
-                // 连接断过，映射可能已经换了
-                check_due = true;
+                Err(error) => {
+                    if !broken {
+                        warn!(
+                            "The keep-alive connection that holds the NAT mapping broke: {error}"
+                        );
+                    }
+                    broken = true;
+                    check_due = true;
+                    continue;
+                }
             }
             beats = (beats + 1) % BEATS_PER_CHECK;
             check_due |= beats == 0;
@@ -224,6 +236,10 @@ impl Keeper {
                 warn!("None of the STUN servers answered; the public address was not checked");
                 continue;
             };
+            if address != *announce.borrow() && !self.confirm(address).await {
+                warn!("The STUN servers disagree about the public address; checking again shortly");
+                continue;
+            }
             check_due = false;
             if announce.send_if_modified(|public| mem::replace(public, address) != address) {
                 warn!("The NAT now maps this client to {address}");

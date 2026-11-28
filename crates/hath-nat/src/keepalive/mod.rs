@@ -38,22 +38,30 @@ impl KeepAlive {
         }
     }
 
-    /// 发一个请求并等到答复；连接不在就先连上。
-    pub(crate) async fn beat(&mut self) -> io::Result<()> {
-        // 出错时连接就丢在这里，下一次重新连
-        let mut stream = match self.stream.take() {
-            Some(stream) => stream,
-            None => shared_port::connect(self.port, &self.host, DEFAULT_PORT).await?,
-        };
-        timeout(REPLY_LIMIT, exchange(&mut stream, &self.request))
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))?;
+    /// 发一个请求并等到答复。返回这次是不是换了一条新的连接。
+    pub(crate) async fn beat(&mut self) -> io::Result<bool> {
+        if let Some(mut stream) = self.stream.take() {
+            if exchange(&mut stream, &self.request).await.is_ok() {
+                self.stream = Some(stream);
+                return Ok(false);
+            }
+            // 服务器把连接关掉是常有的事。马上重新连，别让映射空着没有连接撑着
+        }
+        let mut stream = shared_port::connect(self.port, &self.host, DEFAULT_PORT).await?;
+        exchange(&mut stream, &self.request).await?;
         self.stream = Some(stream);
-        Ok(())
+        Ok(true)
     }
 }
 
+/// 发出请求，在时限内等到答复。
 async fn exchange(stream: &mut TcpStream, request: &[u8]) -> io::Result<()> {
+    timeout(REPLY_LIMIT, converse(stream, request))
+        .await
+        .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+async fn converse(stream: &mut TcpStream, request: &[u8]) -> io::Result<()> {
     stream.write_all(request).await?;
     // HEAD 的答复只有头部：读到空行就是读完了
     let mut reply = Vec::new();
