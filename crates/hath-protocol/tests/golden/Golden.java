@@ -27,9 +27,7 @@ import java.util.regex.Pattern;
 // 用官方 Java 客户端 1.6.6 的真实代码生成 vectors.tsv，供 tests/golden.rs 对照。
 // 接受与否的判定全部来自官方的 HTTPResponse.parseRequest，而不是这里重写的逻辑。
 //
-// 在一个空目录里运行（官方代码会在当前目录创建 data、log、cache 等目录）：
-//   javac -nowarn -d classes <官方源码>/src/hath/base/*.java <本仓库>/crates/hath-protocol/tests/golden/Golden.java
-//   java -cp classes Golden <本仓库>/crates/hath-protocol/tests/golden/vectors.tsv
+// 运行：mise run golden <官方源码目录>。任务写在仓库根的 mise.toml 里，JDK 也由它安装。
 public class Golden {
 	static final int CID = 12345;
 	static final String KEY = "abcdefghij0123456789";
