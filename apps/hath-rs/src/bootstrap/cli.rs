@@ -29,11 +29,19 @@ Network:
   --image-proxy-type=TYPE    socks (default) or http
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
 
-NAT traversal, for a full cone NAT (NAT1) on which no port can be forwarded:
-  --nat-punch                Keep a port open through the NAT and listen on it.
-                             The NAT picks the public port: it is logged at
-                             startup and has to be set on the H@H settings page.
-                             --port then names the local port (default: any)
+NAT traversal:
+  --nat-forward              Have the router forward the port the client listens
+                             on to this machine, over NAT-PMP or UPnP, for as
+                             long as the client runs. With Docker this needs
+                             --network host
+  --nat-punch                For a full cone NAT (NAT1) on which no port can be
+                             forwarded, such as a carrier's: keep a port open
+                             through the NAT and listen on it. The NAT picks the
+                             public port: it is logged at startup and has to be
+                             set on the H@H settings page. --port then names the
+                             local port (default: any). With a router of your
+                             own between this machine and that NAT, add
+                             --nat-forward so that it lets the connections in
   --nat-notify-command=PATH  Run PATH <public-ip> <public-port> once the port is
                              open and wait for it to finish, so that a script
                              can update the settings page
@@ -83,6 +91,8 @@ pub struct Options {
     image_proxy_host: Option<String>,
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
+    /// 请路由器把监听的端口转进来。
+    pub nat_forward: bool,
     /// 用内置的打洞穿过 NAT。
     nat_punch: bool,
     /// 打洞用的本地端口；0 表示由系统挑一个。
@@ -104,6 +114,7 @@ impl Default for Options {
             image_proxy_host: None,
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
+            nat_forward: false,
             nat_punch: false,
             nat_local_port: 0,
             nat_stun_servers: Vec::new(),
@@ -132,6 +143,7 @@ impl Options {
             "image_proxy_port" => {
                 self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
             }
+            "nat_forward" => self.nat_forward = value == "true",
             "nat_punch" => self.nat_punch = value == "true",
             "nat_stun_servers" => {
                 self.nat_stun_servers = value
@@ -278,6 +290,18 @@ mod tests {
         let (options, settings) = parse(["--port=4443".to_owned()]);
         assert!(options.nat().is_none());
         assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn port_forwarding_is_asked_for_on_its_own_or_together_with_punching() {
+        let asked = |args: &[&str]| {
+            let (options, _) = parse(args.iter().map(|&arg| arg.to_owned()));
+            (options.nat_forward, options.nat().is_some())
+        };
+        assert_eq!(asked(&[]), (false, false));
+        assert_eq!(asked(&["--nat-forward"]), (true, false));
+        assert_eq!(asked(&["--nat_forward=false"]), (false, false));
+        assert_eq!(asked(&["--nat-punch", "--nat-forward"]), (true, true));
     }
 
     #[test]

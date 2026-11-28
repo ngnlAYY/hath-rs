@@ -16,6 +16,7 @@ use hath_cache::Cache;
 use hath_fetch::Fetcher;
 use hath_gallery::Downloader;
 use hath_http::{Context, Server};
+use hath_nat::Forward;
 use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
@@ -239,6 +240,8 @@ struct Client {
     server: Server,
     /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
     mapping: Option<Mapping>,
+    /// 路由器替本机转发着监听的端口；没有要求转发时是 None。
+    forward: Option<Forward>,
     /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
     /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
@@ -307,13 +310,13 @@ impl Client {
         if let Some(mapping) = &mapping {
             mapping.check()?;
         }
-        let registered = register(&rpc, &settings).await?;
-        if !registered && mapping.is_some() {
-            warn!(
-                "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
-            );
-        }
-        let client = Self {
+        // 有人在听了才请路由器放行；服务器的回连测试紧跟在后面
+        let forward = if options.nat_forward {
+            Some(nat::forward(server.local_addr().port()).await?)
+        } else {
+            None
+        };
+        let mut client = Self {
             options,
             credentials,
             settings,
@@ -322,17 +325,35 @@ impl Client {
             fetcher,
             server,
             mapping,
+            forward,
             start_downloader,
-            registered,
+            registered: false,
         };
+        client.registered = match register(&client.rpc, &client.settings).await {
+            Ok(registered) => registered,
+            Err(error) => {
+                client.withdraw_forward().await;
+                return Err(error);
+            }
+        };
+        if !client.registered && client.mapping.is_some() {
+            warn!(
+                "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
+            );
+        } else if !client.registered && client.forward.is_some() {
+            warn!(
+                "With --nat-forward, a failed connectivity test usually means that the router is itself behind another NAT, such as a carrier's; in that case add --nat-punch."
+            );
+        }
         Ok((client, scanning))
     }
 
     /// 运行到被要求退出，或者出了没法继续的错为止，然后收尾。
-    async fn serve(self, scanning: Scan) -> Result<(), Box<dyn Error>> {
+    async fn serve(mut self, scanning: Scan) -> Result<(), Box<dyn Error>> {
         if !self.registered {
             // 留着不退：服务器的测试连接仍然进得来，用户可以边改转发边看日志
             exit_requested().await;
+            self.withdraw_forward().await;
             return Ok(());
         }
         let fatal = tokio::select! {
@@ -419,8 +440,16 @@ impl Client {
         }
     }
 
+    /// 请路由器撤掉转发。
+    async fn withdraw_forward(&mut self) {
+        if let Some(forward) = self.forward.take() {
+            info!("Withdrawing the port forwarding from the router...");
+            forward.close().await;
+        }
+    }
+
     /// 告诉服务器要下线了，再给已经在路上的请求一点时间。
-    async fn shut_down(&self) {
+    async fn shut_down(&mut self) {
         if let Err(error) = self.rpc.stop().await {
             warn!("Could not notify the server of the shutdown: {error}");
         }
@@ -440,5 +469,6 @@ impl Client {
                 );
             }
         }
+        self.withdraw_forward().await;
     }
 }

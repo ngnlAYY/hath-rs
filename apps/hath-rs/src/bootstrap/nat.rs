@@ -1,12 +1,12 @@
-//! 内置的 NAT 打洞在启动流程里的那一段：打洞，把公网地址告诉用户或者用户的脚本，
-//! 再等服务器那边登记的端口与公网端口对上。
+//! 内置的 NAT 穿透在启动流程里的那一段：打洞，把公网地址告诉用户或者用户的脚本，
+//! 再等服务器那边登记的端口与公网端口对上；以及请路由器转发端口。
 
 use std::error::Error;
 use std::net::{IpAddr, SocketAddrV4};
 use std::path::Path;
 use std::process::Stdio;
 
-use hath_nat::{Config, Hole};
+use hath_nat::{Config, Forward, ForwardConfig, Hole};
 use hath_protocol::settings::Settings;
 use hath_rpc::RpcClient;
 use parking_lot::RwLock;
@@ -103,6 +103,18 @@ impl Mapping {
             self.public
         )
     }
+}
+
+/// 请路由器把它 WAN 口上的 port 转给本机的同一个端口。
+pub async fn forward(port: u16) -> Result<Forward, Box<dyn Error>> {
+    info!("Asking the router to forward TCP port {port} to this machine...");
+    let config = ForwardConfig { port, ..ForwardConfig::default() };
+    Forward::open(config).await.map_err(|error| {
+        format!(
+            "Could not have the router forward port {port} ({error}). Check that NAT-PMP or UPnP is turned on in the router; with Docker, the container has to use the host network."
+        )
+        .into()
+    })
 }
 
 /// 执行用户给的程序，参数是公网 IP 和端口。它失败了只告警：端口对不上的话，后面还会拦住。
