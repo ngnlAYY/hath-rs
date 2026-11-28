@@ -35,26 +35,33 @@ hvfile	0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-100-jpg\n	null
 hvfile	 0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-100-jpg	null
 hvfile		null
 probe	0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg	0a1c2c3d4e5f60718293a4b5c6d7e8f901234567-123456-1280-1810-jpg
-settings_default	0|0|0|0|20|0|false|false||16/rpc?
-setting	throttle_bytes	0	true	0|0|0|0|20|0|false|false||16/rpc?
-setting	throttle_bytes	123456	true	0|123456|0|0|32|0|false|false||16/rpc?
-setting	Throttle-Bytes	9999999	true	0|9999999|0|0|500|0|false|false||16/rpc?
-setting	max_connections	77	true	0|9999999|0|0|77|0|false|false||16/rpc?
-setting	max_connections	0	true	0|9999999|0|0|500|0|false|false||16/rpc?
-setting	port	443	true	443|9999999|0|0|500|0|false|false||16/rpc?
-setting	port	8443	true	443|9999999|0|0|500|0|false|false||16/rpc?
-setting	disklimit_bytes	1000	true	443|9999999|1000|0|500|0|false|false||16/rpc?
-setting	disklimit_bytes	500	true	443|9999999|1000|0|500|0|false|false||16/rpc?
-setting	disklimit_bytes	2000	true	443|9999999|2000|0|500|0|false|false||16/rpc?
-setting	diskremaining_bytes	12345	true	443|9999999|2000|12345|500|0|false|false||16/rpc?
-setting	static_ranges	0a1b;ffff;abc;;0a1b;12345	true	443|9999999|2000|12345|500|3|true|false||16/rpc?
-setting	static_range_count	42	true	443|9999999|2000|12345|500|42|true|false||16/rpc?
-setting	static_ranges	0a1c	true	443|9999999|2000|12345|500|1|false|true||16/rpc?
-setting	static_ranges		true	443|9999999|2000|12345|500|0|false|false||16/rpc?
-setting	host	::ffff:1.2.3.4	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|16/rpc?
-setting	rpc_path	17/rpc?	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?
-setting	throttle_bytes	abc	false	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?
-setting	no_such_setting	1	false	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?
+settings_default	0|0|0|0|20|0|false|false||16/rpc?|false|4096
+setting	throttle_bytes	0	true	0|0|0|0|20|0|false|false||16/rpc?|false|4096
+setting	throttle_bytes	123456	true	0|123456|0|0|32|0|false|false||16/rpc?|false|4096
+setting	Throttle-Bytes	9999999	true	0|9999999|0|0|500|0|false|false||16/rpc?|false|4096
+setting	max_connections	77	true	0|9999999|0|0|77|0|false|false||16/rpc?|false|4096
+setting	max_connections	0	true	0|9999999|0|0|500|0|false|false||16/rpc?|false|4096
+setting	port	443	true	443|9999999|0|0|500|0|false|false||16/rpc?|false|4096
+setting	port	8443	true	443|9999999|0|0|500|0|false|false||16/rpc?|false|4096
+setting	disklimit_bytes	1000	true	443|9999999|1000|0|500|0|false|false||16/rpc?|false|4096
+setting	disklimit_bytes	500	true	443|9999999|1000|0|500|0|false|false||16/rpc?|false|4096
+setting	disklimit_bytes	2000	true	443|9999999|2000|0|500|0|false|false||16/rpc?|false|4096
+setting	diskremaining_bytes	12345	true	443|9999999|2000|12345|500|0|false|false||16/rpc?|false|4096
+setting	static_ranges	0a1b;ffff;abc;;0a1b;12345	true	443|9999999|2000|12345|500|3|true|false||16/rpc?|false|4096
+setting	static_range_count	42	true	443|9999999|2000|12345|500|42|true|false||16/rpc?|false|4096
+setting	static_ranges	0a1c	true	443|9999999|2000|12345|500|1|false|true||16/rpc?|false|4096
+setting	static_ranges		true	443|9999999|2000|12345|500|0|false|false||16/rpc?|false|4096
+setting	host	::ffff:1.2.3.4	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|16/rpc?|false|4096
+setting	rpc_path	17/rpc?	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|4096
+setting	throttle_bytes	abc	false	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|4096
+setting	no_such_setting	1	false	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|4096
+setting	verify_cache	true	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|true|4096
+setting	verify_cache	TRUE	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|4096
+setting	verify_cache	true	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|true|4096
+setting	verify_cache	false	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|4096
+setting	filesystem_blocksize	512	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|512
+setting	filesystem_blocksize	0	true	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|0
+setting	filesystem_blocksize	abc	false	443|9999999|2000|12345|500|0|false|false|::ffff:1.2.3.4|17/rpc?|false|0
 query	server_stat		1700000000	clientbuild=181&act=server_stat&add=&cid=12345&acttime=1700000000&actkey=10eef51737ae3e72af2c186e1650e8f854742369
 query	client_login		1700001000	clientbuild=181&act=client_login&add=&cid=12345&acttime=1700001000&actkey=d84e1dd87b1afb88a602ed4625a4ddc9c53485ea
 query	still_alive	resume	1700002000	clientbuild=181&act=still_alive&add=resume&cid=12345&acttime=1700002000&actkey=8507decfcf8f7b21d8131783761063f87ea09e6e

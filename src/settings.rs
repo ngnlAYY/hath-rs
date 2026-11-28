@@ -8,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hvfile::{HvFile, is_lower_hex};
 
+/// 官方客户端认为合理的文件系统块大小上限。
+const MAX_FILESYSTEM_BLOCKSIZE: u64 = 65536;
+
 /// 一条设置没有被应用的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyError {
@@ -56,6 +59,10 @@ pub struct Settings {
     static_ranges: HashSet<u16>,
     /// 手动指定的连接数上限；0 表示按限速推算。
     max_connections: u64,
+    /// 启动清点缓存时是否逐个文件校验 SHA-1。
+    pub verify_cache: bool,
+    /// 估算缓存的磁盘占用时假定的文件系统块大小。
+    pub filesystem_blocksize: u64,
 }
 
 impl Default for Settings {
@@ -75,6 +82,8 @@ impl Default for Settings {
             static_range_count: 0,
             static_ranges: HashSet::new(),
             max_connections: 0,
+            verify_cache: false,
+            filesystem_blocksize: 4096,
         }
     }
 }
@@ -117,6 +126,14 @@ impl Settings {
             }
             "static_range_count" => self.static_range_count = parse(value)?,
             "max_connections" => self.max_connections = parse(value)?,
+            "verify_cache" => self.verify_cache = value == "true",
+            "filesystem_blocksize" => {
+                let size = parse(value)?;
+                if size > MAX_FILESYSTEM_BLOCKSIZE {
+                    return Err(ApplyError::Invalid);
+                }
+                self.filesystem_blocksize = size;
+            }
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
@@ -211,6 +228,18 @@ mod tests {
             .map(|s| s.parse().unwrap())
             .collect();
         assert_eq!(settings.rpc_servers, expected);
+    }
+
+    #[test]
+    fn filesystem_blocksize_must_be_sane() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.filesystem_blocksize, 4096);
+        assert_eq!(settings.apply("filesystem_blocksize", "65536"), Ok(()));
+        assert_eq!(
+            settings.apply("filesystem_blocksize", "65537"),
+            Err(ApplyError::Invalid)
+        );
+        assert_eq!(settings.filesystem_blocksize, 65536);
     }
 
     #[test]

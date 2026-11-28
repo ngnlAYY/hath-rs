@@ -133,7 +133,7 @@ public class Golden {
 	}
 
 	static String snapshot() {
-		return Settings.getClientPort() + "|" + Settings.getThrottleBytesPerSec() + "|" + Settings.getDiskLimitBytes() + "|" + Settings.getDiskMinRemainingBytes() + "|" + Settings.getMaxConnections() + "|" + Settings.getStaticRangeCount() + "|" + Settings.isStaticRange(FILE) + "|" + Settings.isStaticRange(OTHER_RANGE_FILE) + "|" + Settings.getClientHost() + "|" + Settings.getRPCPath();
+		return Settings.getClientPort() + "|" + Settings.getThrottleBytesPerSec() + "|" + Settings.getDiskLimitBytes() + "|" + Settings.getDiskMinRemainingBytes() + "|" + Settings.getMaxConnections() + "|" + Settings.getStaticRangeCount() + "|" + Settings.isStaticRange(FILE) + "|" + Settings.isStaticRange(OTHER_RANGE_FILE) + "|" + Settings.getClientHost() + "|" + Settings.getRPCPath() + "|" + Settings.isVerifyCache() + "|" + Settings.getFileSystemBlockSize();
 	}
 
 	// Settings 是全局静态状态，所以这是一条累积的序列：每应用一条就记录一次完整快照
@@ -158,6 +158,13 @@ public class Golden {
 			{"rpc_path", "17/rpc?"},
 			{"throttle_bytes", "abc"},
 			{"no_such_setting", "1"},
+			{"verify_cache", "true"},
+			{"verify_cache", "TRUE"},
+			{"verify_cache", "true"},
+			{"verify_cache", "false"},
+			{"filesystem_blocksize", "512"},
+			{"filesystem_blocksize", "0"},
+			{"filesystem_blocksize", "abc"},
 		};
 		emit("probe", FILE, OTHER_RANGE_FILE);
 		emit("settings_default", snapshot());

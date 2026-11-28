@@ -133,7 +133,7 @@ fn settings_match_java() {
     let snapshot = |settings: &Settings| {
         let in_range = |fileid: &str| settings.is_static_range(&HvFile::parse(fileid).unwrap());
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             settings.port,
             settings.throttle_bytes,
             settings.disk_limit_bytes,
@@ -143,7 +143,9 @@ fn settings_match_java() {
             in_range(probes[0]),
             in_range(probes[1]),
             settings.host,
-            settings.rpc_path
+            settings.rpc_path,
+            settings.verify_cache,
+            settings.filesystem_blocksize
         )
     };
 
