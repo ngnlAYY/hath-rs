@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use hath_fetch::Fetcher;
 use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::{Settings, unix_now};
 use hath_protocol::sign::{Credentials, sha1_hex};
@@ -58,7 +59,8 @@ fn client(server: SocketAddr) -> (RpcClient, Arc<RwLock<Settings>>) {
     settings.apply("rpc_server_port", &server.port().to_string()).unwrap();
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    (RpcClient::new(credentials, settings.clone()).unwrap(), settings)
+    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
+    (RpcClient::new(credentials, settings.clone(), fetcher), settings)
 }
 
 /// 请求的查询串里的一个参数。
@@ -101,7 +103,7 @@ async fn server_stat_signs_the_request_and_applies_the_reply() {
         sha1_hex(&format!("hentai@home-server_stat--{ID}-{acttime}-{KEY}"))
     );
     assert!(acttime.parse::<i64>().unwrap().abs_diff(unix_now()) <= 2);
-    assert!(head.to_ascii_lowercase().contains("\r\nuser-agent: hentai@home 1.6.6 (hath-rs "));
+    assert!(head.contains("\r\nUser-Agent: Hentai@Home 1.6.6\r\n"));
 }
 
 #[tokio::test]

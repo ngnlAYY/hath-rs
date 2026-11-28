@@ -114,7 +114,8 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
     let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
-    let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone()).unwrap());
+    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
+    let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
 
     let (certificate, p12) = issue();
     let temp = tempfile::tempdir().unwrap();
@@ -125,7 +126,7 @@ async fn bind(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
         settings,
         cache,
         rpc,
-        fetcher: Arc::new(Fetcher::new(None).unwrap()),
+        fetcher,
         temp_dir: temp.path().to_owned(),
         start_downloader: start_downloader.clone(),
     };

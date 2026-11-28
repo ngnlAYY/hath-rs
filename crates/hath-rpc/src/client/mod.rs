@@ -1,18 +1,15 @@
 //! 与 H@H 服务器之间的 RPC：选择服务器、发出带签名的请求、校验带签名的响应。
 
-use std::error::Error;
 use std::fmt;
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hath_protocol::CLIENT_VERSION;
+use hath_fetch::{FetchError, Fetcher, Limits};
 use hath_protocol::rpc::{RpcError, parse_response};
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use parking_lot::{Mutex, RwLock};
-use rustls::{ClientConfig, RootCertStore};
 use tracing::warn;
 
 /// 服务器还没有下发 RPC 服务器列表时使用的域名。
@@ -24,11 +21,12 @@ const FETCH_ATTEMPTS: u32 = 3;
 /// 响应体的大小上限，与官方客户端一致。RPC 走明文 HTTP，不能让中间人撑爆内存。
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// 服务器处理 client_start 时要先回连本客户端做测试，应答会很慢。
 /// 官方客户端为此等待一小时，这里取 hath-rust 使用的十分钟。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// 等多久都算在总时限里：服务器迟迟不出声是常事。
+const LIMITS: Limits = Limits { stall: REQUEST_TIMEOUT, total: REQUEST_TIMEOUT };
 
 /// RPC 服务器的选择：一直用同一台，直到它失败。
 #[derive(Default)]
@@ -66,65 +64,43 @@ impl ServerPick {
     }
 }
 
-/// 一次 HTTP 请求失败的原因，只用于日志。
-enum FetchError {
-    Http(reqwest::Error),
+/// 一次 HTTP 请求没有拿到答复的原因，只用于日志。
+enum Failure {
+    Fetch(FetchError),
     TooLarge,
 }
 
-impl fmt::Display for FetchError {
+impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let error = match self {
-            Self::Http(error) => error,
-            Self::TooLarge => return f.write_str("the response is too large"),
-        };
-        // reqwest 自己只说到最外层，连不上之类的真正原因在 source 链里
-        write!(f, "{error}")?;
-        let mut source = error.source();
-        while let Some(cause) = source {
-            write!(f, ": {cause}")?;
-            source = cause.source();
+        match self {
+            Self::Fetch(error) => write!(f, "{error}"),
+            Self::TooLarge => f.write_str("the response is too large"),
         }
-        Ok(())
     }
 }
 
-impl From<reqwest::Error> for FetchError {
-    fn from(error: reqwest::Error) -> Self {
-        // reqwest 的错误带着完整的 URL，其中有 actkey，不能让它进日志
-        Self::Http(error.without_url())
+impl From<FetchError> for Failure {
+    fn from(error: FetchError) -> Self {
+        Self::Fetch(error)
     }
 }
 
 pub struct RpcClient {
-    http: reqwest::Client,
+    fetcher: Arc<Fetcher>,
     credentials: Credentials,
     settings: Arc<RwLock<Settings>>,
     servers: Mutex<ServerPick>,
 }
 
 impl RpcClient {
-    pub fn new(credentials: Credentials, settings: Arc<RwLock<Settings>>) -> io::Result<Self> {
-        // RPC 只走明文 HTTP：TLS 这边一个根证书也不信任，被引到 https 上也不会跟过去
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(io::Error::other)?
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        let version = env!("CARGO_PKG_VERSION");
-        let http = reqwest::Client::builder()
-            .user_agent(format!("Hentai@Home {CLIENT_VERSION} (hath-rs {version})"))
-            .tls_backend_preconfigured(tls)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            // 服务器把请求的来源地址当作本客户端的公网地址，所以 RPC 不能经过代理
-            .no_proxy()
-            // 与官方客户端一样，每个请求用一条新连接
-            .pool_max_idle_per_host(0)
-            .build()
-            .map_err(io::Error::other)?;
-        Ok(Self { http, credentials, settings, servers: Mutex::default() })
+    /// fetcher 是出门的 HTTP 客户端。服务器把请求的来源地址当作本客户端的公网地址，所以
+    /// RPC 从不走它的图片代理。
+    pub fn new(
+        credentials: Credentials,
+        settings: Arc<RwLock<Settings>>,
+        fetcher: Arc<Fetcher>,
+    ) -> Self {
+        Self { fetcher, credentials, settings, servers: Mutex::default() }
     }
 
     /// 向服务器同步时钟，并取得它要求的最低 build 和当前的官方 build。
@@ -299,12 +275,12 @@ impl RpcClient {
         None
     }
 
-    async fn fetch_once(&self, url: &str) -> Result<Vec<u8>, FetchError> {
-        let mut response = self.http.get(url).send().await?.error_for_status()?;
+    async fn fetch_once(&self, url: &str) -> Result<Vec<u8>, Failure> {
+        let mut incoming = self.fetcher.get(url, &[], LIMITS, false).await?;
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = incoming.chunk().await? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(FetchError::TooLarge);
+                return Err(Failure::TooLarge);
             }
             body.extend_from_slice(&chunk);
         }

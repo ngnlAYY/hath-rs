@@ -66,11 +66,12 @@ fn downloader(server: SocketAddr, download_dir: &std::path::Path) -> Downloader 
     settings.apply("skip_free_space_check", "true").unwrap();
     let settings = Arc::new(RwLock::new(settings));
     let credentials = Credentials::new(ID, KEY).unwrap();
+    let fetcher = Arc::new(Fetcher::new(None, 0).unwrap());
     Downloader {
         credentials: credentials.clone(),
         settings: settings.clone(),
-        rpc: Arc::new(RpcClient::new(credentials, settings).unwrap()),
-        fetcher: Arc::new(Fetcher::new(None).unwrap()),
+        rpc: Arc::new(RpcClient::new(credentials, settings, fetcher.clone())),
+        fetcher,
         download_dir: download_dir.to_owned(),
     }
 }

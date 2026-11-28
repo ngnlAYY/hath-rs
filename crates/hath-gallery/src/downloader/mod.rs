@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hath_fetch::{FetchError, Fetcher};
+use hath_fetch::{FetchError, Fetcher, Limits};
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_rpc::RpcClient;
@@ -17,8 +17,8 @@ use tracing::{debug, info, warn};
 
 use crate::meta::{self, Gallery, GalleryFile};
 
-/// 一个文件一次下载的时限，与官方客户端一致。
-const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
+/// 一个文件一次下载的时限：总共五分钟，其间对方最多可以沉默 10 秒，与官方客户端一致。
+const LIMITS: Limits = Limits { stall: Duration::from_secs(10), total: Duration::from_secs(300) };
 
 /// 同一个来源最多试这么多次。
 const FETCH_ATTEMPTS: u32 = 3;
@@ -257,7 +257,7 @@ impl Downloader {
             let rate = if settings.disable_download_bwm { 0 } else { settings.throttle_bytes };
             (settings.max_allowed_filesize, rate)
         };
-        let mut incoming = self.fetcher.get(source, &[], DOWNLOAD_LIMIT, via_proxy).await?;
+        let mut incoming = self.fetcher.get(source, &[], LIMITS, via_proxy).await?;
         if incoming.length() > limit {
             return Err(Failure::TooLarge(incoming.length()));
         }

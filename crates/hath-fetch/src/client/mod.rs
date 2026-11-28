@@ -1,21 +1,41 @@
-//! 出站的 HTTP 客户端。RPC 不走这里：它有自己的重试和换服务器的规矩。
+//! 出站的 HTTP 客户端。连接是自己建的，所以出门的包从握手起就能带上标记；与官方客户端
+//! 一样，每个请求用一条新连接。
+
+mod dial;
+mod proxy;
 
 use std::error::Error;
 use std::fmt;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use hath_protocol::CLIENT_VERSION;
+use hyper::body::Body;
+use hyper::client::conn::http1;
+use hyper::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, LOCATION, USER_AGENT};
+use hyper::{Request, Response, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::task::AbortHandle;
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_rustls::TlsConnector;
 
-/// 与官方客户端相同的连接时限。
+use self::proxy::Proxy;
+
+/// 与官方客户端相同的连接时限。连上、过代理、TLS 握手都算在里面。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 对方这么久不发来任何数据就放弃。
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// 对方让去别处取的话，最多跟这么多次；官方客户端用的是 Java 的默认值，也是这个数。
+const MAX_REDIRECTS: usize = 20;
 
-/// 一次下载没有成功的原因。
+/// 一次请求没有成功的原因。地址里往往带着签名，所以这里面从不写地址。
 #[derive(Debug)]
 pub struct FetchError {
     reason: String,
@@ -23,7 +43,11 @@ pub struct FetchError {
 }
 
 impl FetchError {
-    /// 对方答复的 HTTP 状态码；请求根本没有得到答复时是 None。
+    fn new(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), status: None }
+    }
+
+    /// 对方用来拒绝这次请求的 HTTP 状态码；因为别的缘故没成时是 None。
     pub fn status(&self) -> Option<u16> {
         self.status
     }
@@ -37,96 +61,288 @@ impl fmt::Display for FetchError {
 
 impl Error for FetchError {}
 
-impl From<reqwest::Error> for FetchError {
-    fn from(error: reqwest::Error) -> Self {
-        // 地址里往往带着签名，不让它进日志
-        let error = error.without_url();
-        // reqwest 自己的说明往往只有“请求失败”，真正的原因在更里面
+impl From<io::Error> for FetchError {
+    fn from(error: io::Error) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<hyper::Error> for FetchError {
+    fn from(error: hyper::Error) -> Self {
+        // hyper 自己的说明往往只有“读正文时出错”这一句，真正的原因在更里面
         let mut reason = error.to_string();
         let mut source = error.source();
         while let Some(cause) = source {
             reason.push_str(&format!(": {cause}"));
             source = cause.source();
         }
-        Self { reason, status: error.status().map(|status| status.as_u16()) }
+        Self::new(reason)
+    }
+}
+
+impl From<hyper::http::Error> for FetchError {
+    fn from(error: hyper::http::Error) -> Self {
+        Self::new(error.to_string())
     }
 }
 
 impl From<rustls::Error> for FetchError {
     fn from(error: rustls::Error) -> Self {
-        Self { reason: error.to_string(), status: None }
+        Self::new(error.to_string())
+    }
+}
+
+/// 一次请求的两个时限。官方客户端的 FileDownloader 也是分开给的。
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// 对方这么久不发来任何数据就放弃。
+    pub stall: Duration,
+    /// 从发起请求到读完正文，总共最多这么久。
+    pub total: Duration,
+}
+
+/// 一个请求要去的地方。
+struct Target {
+    uri: Uri,
+    secure: bool,
+    /// 主机，不带 IPv6 地址外面的方括号。
+    host: String,
+    port: u16,
+}
+
+impl Target {
+    fn parse(url: &str) -> Result<Self, FetchError> {
+        let uri = url.parse().map_err(|_| FetchError::new("the address is not a valid URL"))?;
+        Self::at(uri).ok_or_else(|| FetchError::new("only http and https addresses can be fetched"))
+    }
+
+    fn at(uri: Uri) -> Option<Self> {
+        let secure = match uri.scheme_str()? {
+            "http" => false,
+            "https" => true,
+            _ => return None,
+        };
+        let host = uri.host()?.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let port = uri.port_u16().unwrap_or(default_port(secure));
+        Some(Self { uri, secure, host, port })
+    }
+
+    /// 到这里去取的请求。absolute 表示请求行里写完整的地址：经 HTTP 代理取明文地址时要这样。
+    fn request(
+        &self,
+        headers: &[(&str, &str)],
+        absolute: bool,
+    ) -> Result<Request<String>, FetchError> {
+        // 端口是这种协议惯用的那个时不写，与官方客户端一样
+        let host = match (self.uri.host().unwrap_or_default(), self.uri.port_u16()) {
+            (host, Some(port)) if port != default_port(self.secure) => format!("{host}:{port}"),
+            (host, _) => host.to_owned(),
+        };
+        let target = match self.uri.path_and_query() {
+            _ if absolute => self.uri.to_string(),
+            Some(path) => path.as_str().to_owned(),
+            None => "/".to_owned(),
+        };
+        let mut request = Request::get(target)
+            .header(HOST, host)
+            .header(USER_AGENT, format!("Hentai@Home {CLIENT_VERSION}"))
+            .header(ACCEPT, "*/*")
+            .header(CONNECTION, "close");
+        for &(name, value) in headers {
+            request = request.header(name, value);
+        }
+        Ok(request.body(String::new())?)
+    }
+
+    /// 对方要是让去别处取，返回那个地方。与官方客户端一样，换了协议的不跟。
+    fn redirected<B>(&self, response: &Response<B>) -> Option<Self> {
+        let moved = matches!(
+            response.status(),
+            StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT
+        );
+        if !moved {
+            return None;
+        }
+        let location = response.headers().get(LOCATION)?.to_str().ok()?;
+        let next = if location.starts_with('/') {
+            // 同一台主机上的另一个路径
+            let mut parts = self.uri.clone().into_parts();
+            parts.path_and_query = Some(location.parse().ok()?);
+            Uri::from_parts(parts).ok()?
+        } else {
+            location.parse().ok()?
+        };
+        Self::at(next).filter(|next| next.secure == self.secure)
+    }
+}
+
+fn default_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
+}
+
+/// 驱动一条连接的后台任务。没有人等它的结果了，它也该停。
+struct Driver(AbortHandle);
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 pub struct Fetcher {
-    direct: reqwest::Client,
-    /// 设置了图片代理时，经它出去的客户端。
-    proxied: Option<reqwest::Client>,
+    tls: TlsConnector,
+    /// 图片代理；没有设置时是 None。
+    proxy: Option<Proxy>,
+    /// 给出门的包打的 DSCP 标记；0 是不打。
+    dscp: u8,
 }
 
 impl Fetcher {
-    /// proxy 是图片代理的地址，例如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:8080。
-    pub fn new(proxy: Option<&str>) -> Result<Self, FetchError> {
-        let proxied = match proxy {
-            Some(proxy) => Some(client(Some(reqwest::Proxy::all(proxy)?))?),
+    /// proxy 是图片代理的地址，例如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:8080；
+    /// dscp 是给出门的包打的标记，0 是不打。
+    pub fn new(proxy: Option<&str>, dscp: u8) -> Result<Self, FetchError> {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Self::trusting(roots, proxy, dscp)
+    }
+
+    /// 同上，但 HTTPS 的对端要由 roots 里的证书签发。
+    fn trusting(roots: RootCertStore, proxy: Option<&str>, dscp: u8) -> Result<Self, FetchError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let proxy = match proxy {
+            Some(url) => Some(
+                Proxy::parse(url)
+                    .ok_or_else(|| FetchError::new("the proxy address is not understood"))?,
+            ),
             None => None,
         };
-        Ok(Self { direct: client(None)?, proxied })
+        Ok(Self { tls: TlsConnector::from(Arc::new(tls)), proxy, dscp })
     }
 
     /// 发起一次 GET，对方的响应头回来后返回。与官方客户端一样，不声明正文长度的响应不收。
     ///
-    /// limit 是整个请求的时限，读正文的时间也算在内。via_proxy 表示有图片代理时走代理。
+    /// via_proxy 表示有图片代理时走代理。
     pub async fn get(
         &self,
         url: &str,
         headers: &[(&str, &str)],
-        limit: Duration,
+        limits: Limits,
         via_proxy: bool,
     ) -> Result<Incoming, FetchError> {
-        let client = match &self.proxied {
-            Some(proxied) if via_proxy => proxied,
-            _ => &self.direct,
-        };
-        let mut request = client.get(url).timeout(limit);
-        for &(name, value) in headers {
-            request = request.header(name, value);
+        let deadline = Instant::now() + limits.total;
+        let proxy = self.proxy.as_ref().filter(|_| via_proxy);
+        let mut target = Target::parse(url)?;
+        for _ in 0..=MAX_REDIRECTS {
+            let exchange = self.exchange(&target, headers, proxy, limits.stall);
+            let (response, driver) = timeout_at(deadline, exchange)
+                .await
+                .map_err(|_| FetchError::new("the request took too long"))??;
+            if let Some(next) = target.redirected(&response) {
+                target = next;
+                continue;
+            }
+            let status = response.status();
+            if !status.is_success() {
+                let reason = format!("the remote host answered {status}");
+                return Err(FetchError { reason, status: Some(status.as_u16()) });
+            }
+            let length = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|length| length.to_str().ok()?.parse().ok())
+                .ok_or_else(|| FetchError::new("the remote host did not send Content-Length"))?;
+            let body = response.into_body();
+            return Ok(Incoming { body, length, deadline, stall: limits.stall, _driver: driver });
         }
-        let response = request.send().await?.error_for_status()?;
-        let length = response.content_length().ok_or_else(|| FetchError {
-            reason: "the remote host did not send Content-Length".to_owned(),
-            status: None,
-        })?;
-        Ok(Incoming { response, length })
+        Err(FetchError::new("the remote host redirected too many times"))
+    }
+
+    /// 建一条连接，发出请求，等对方的响应头。
+    async fn exchange(
+        &self,
+        target: &Target,
+        headers: &[(&str, &str)],
+        proxy: Option<&Proxy>,
+        stall: Duration,
+    ) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError> {
+        let absolute = !target.secure && matches!(proxy, Some(Proxy::Http(..)));
+        let request = target.request(headers, absolute)?;
+        if !target.secure {
+            let stream = within(CONNECT_TIMEOUT, self.reach(target, proxy)).await?;
+            return converse(stream, request, stall).await;
+        }
+        let secured = async {
+            let stream = self.reach(target, proxy).await?;
+            let name = ServerName::try_from(target.host.clone()).map_err(io::Error::other)?;
+            self.tls.connect(name, stream).await
+        };
+        converse(within(CONNECT_TIMEOUT, secured).await?, request, stall).await
+    }
+
+    /// 连到目标：直连，或者经图片代理。
+    async fn reach(&self, target: &Target, proxy: Option<&Proxy>) -> io::Result<TcpStream> {
+        let (host, port) = (target.host.as_str(), target.port);
+        match proxy {
+            None => dial::dial(host, port, self.dscp).await,
+            Some(Proxy::Socks(proxy_host, proxy_port)) => {
+                let mut stream = dial::dial(proxy_host, *proxy_port, self.dscp).await?;
+                proxy::socks5(&mut stream, host, port).await?;
+                Ok(stream)
+            }
+            Some(Proxy::Http(proxy_host, proxy_port)) => {
+                let mut stream = dial::dial(proxy_host, *proxy_port, self.dscp).await?;
+                // 明文的请求直接交给代理转发，用不着隧道
+                if target.secure {
+                    proxy::tunnel(&mut stream, host, port).await?;
+                }
+                Ok(stream)
+            }
+        }
     }
 }
 
-fn client(proxy: Option<reqwest::Proxy>) -> Result<reqwest::Client, FetchError> {
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let builder = reqwest::Client::builder()
-        .user_agent(format!("Hentai@Home {CLIENT_VERSION}"))
-        .tls_backend_preconfigured(tls)
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        // 与官方客户端一样，每个请求用一条新连接
-        .pool_max_idle_per_host(0);
-    let builder = match proxy {
-        Some(proxy) => builder.proxy(proxy),
-        // 不理会环境变量里的代理：只有明确设置的图片代理才算数
-        None => builder.no_proxy(),
-    };
-    Ok(builder.build()?)
+/// 连接要在 limit 之内建好。
+async fn within<T>(limit: Duration, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    let late = || io::Error::new(io::ErrorKind::TimedOut, "connecting took too long");
+    timeout(limit, work).await.unwrap_or_else(|_| Err(late()))
+}
+
+/// 在一条连好的连接上发出请求，等对方的响应头。
+async fn converse<S>(
+    stream: S,
+    request: Request<String>,
+    stall: Duration,
+) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) =
+        http1::Builder::new().title_case_headers(true).handshake(TokioIo::new(stream)).await?;
+    let driving = tokio::spawn(async move {
+        // 连接上出的错，等着响应的那一边也会看到
+        let _ = connection.await;
+    });
+    let driver = Driver(driving.abort_handle());
+    let response = timeout(stall, sender.send_request(request))
+        .await
+        .map_err(|_| FetchError::new("the remote host did not answer in time"))??;
+    Ok((response, driver))
 }
 
 /// 一个正在到来的响应。
 pub struct Incoming {
-    response: reqwest::Response,
+    body: hyper::body::Incoming,
     length: u64,
+    deadline: Instant,
+    stall: Duration,
+    _driver: Driver,
 }
 
 impl Incoming {
@@ -137,6 +353,187 @@ impl Incoming {
 
     /// 正文的下一块；None 表示正文结束。
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
-        Ok(self.response.chunk().await?)
+        loop {
+            let patience = Instant::now() + self.stall;
+            let (wait, reason) = if patience < self.deadline {
+                (patience, "the remote host stopped sending")
+            } else {
+                (self.deadline, "the download took too long")
+            };
+            let frame = poll_fn(|context| Pin::new(&mut self.body).poll_frame(context));
+            let frame = timeout_at(wait, frame).await.map_err(|_| FetchError::new(reason))?;
+            let Some(frame) = frame else {
+                return Ok(None);
+            };
+            // 正文后面要是还跟着头部，用不着
+            if let Ok(data) = frame?.into_data() {
+                return Ok(Some(data));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rustls::ServerConfig;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpSocket};
+    use tokio_rustls::TlsAcceptor;
+
+    use super::*;
+
+    const LIMITS: Limits = Limits { stall: Duration::from_secs(5), total: Duration::from_secs(5) };
+
+    /// 假服务器收到的各个头部，按到达的先后排列。
+    type Heads = Arc<Mutex<Vec<String>>>;
+
+    /// 给 localhost 签一张证书，得到信任它的根，和出示它的 TLS 服务端。
+    fn identity() -> (RootCertStore, TlsAcceptor) {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let certificate = issued.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .unwrap();
+        (roots, TlsAcceptor::from(Arc::new(config)))
+    }
+
+    /// 读到头部结束为止。
+    async fn head(stream: &mut (impl AsyncRead + Unpin)) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    /// 一台 TLS 假服务器，不管要什么都给 "secret"。tunnelled 时它先扮演 HTTP 代理，答应打
+    /// 隧道，再充当隧道那一头的主机。返回它的端口和收到的各个头部。
+    async fn serve(acceptor: TlsAcceptor, tunnelled: bool) -> (u16, Heads) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Heads::default();
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if tunnelled {
+                    let asked = head(&mut socket).await;
+                    seen.lock().unwrap().push(asked);
+                    socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+                }
+                // 不信任这张证书的客户端握手到一半就走了
+                let Ok(mut secured) = acceptor.accept(socket).await else {
+                    continue;
+                };
+                let asked = head(&mut secured).await;
+                seen.lock().unwrap().push(asked);
+                secured
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
+                    .await
+                    .unwrap();
+                secured.shutdown().await.unwrap();
+            }
+        });
+        (port, heads)
+    }
+
+    /// 取 url，把正文读完。
+    async fn fetch(fetcher: &Fetcher, url: &str) -> Result<Vec<u8>, FetchError> {
+        let mut incoming = fetcher.get(url, &[], LIMITS, true).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = incoming.chunk().await? {
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    /// 一条连好的连接上，TOS 那个字节现在的值。
+    fn tos(stream: TcpStream) -> u32 {
+        TcpSocket::from_std_stream(stream.into_std().unwrap()).tos_v4().unwrap()
+    }
+
+    #[test]
+    fn the_usual_port_is_left_out_of_the_host_header() {
+        for (url, host) in [
+            ("http://files.example/x", "files.example"),
+            ("http://files.example:80/x", "files.example"),
+            ("https://files.example:443/x", "files.example"),
+            ("http://files.example:443/x", "files.example:443"),
+            ("https://[::1]:8443/x", "[::1]:8443"),
+        ] {
+            let request = Target::parse(url).unwrap().request(&[], false).unwrap();
+            assert_eq!(request.headers()[HOST], host, "{url}");
+        }
+    }
+
+    #[test]
+    fn only_http_and_https_addresses_are_understood() {
+        for odd in ["ftp://files.example/x", "files.example/x", "/x", "http://"] {
+            assert!(Target::parse(odd).is_err(), "{odd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_address_is_fetched_over_tls() {
+        let (roots, acceptor) = identity();
+        let (port, heads) = serve(acceptor, false).await;
+        let fetcher = Fetcher::trusting(roots, None, 0).unwrap();
+
+        let body = fetch(&fetcher, &format!("https://localhost:{port}/x")).await.unwrap();
+
+        assert_eq!(body, b"secret");
+        let heads = heads.lock().unwrap();
+        assert!(heads[0].starts_with(&format!("GET /x HTTP/1.1\r\nHost: localhost:{port}\r\n")));
+    }
+
+    #[tokio::test]
+    async fn an_https_address_is_reached_through_a_tunnel_of_the_http_proxy() {
+        let (roots, acceptor) = identity();
+        let (port, heads) = serve(acceptor, true).await;
+        let proxy = format!("http://127.0.0.1:{port}");
+        let fetcher = Fetcher::trusting(roots, Some(&proxy), 0).unwrap();
+
+        let body = fetch(&fetcher, "https://localhost:8443/x").await.unwrap();
+
+        assert_eq!(body, b"secret");
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads[0], "CONNECT localhost:8443 HTTP/1.1\r\nHost: localhost:8443\r\n\r\n");
+        assert!(heads[1].starts_with("GET /x HTTP/1.1\r\nHost: localhost:8443\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_nobody_vouches_for_is_refused() {
+        let (_, acceptor) = identity();
+        let (port, heads) = serve(acceptor, false).await;
+        let fetcher = Fetcher::new(None, 0).unwrap();
+
+        let error = fetch(&fetcher, &format!("https://localhost:{port}/x")).await.unwrap_err();
+
+        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+        assert!(heads.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_mark_is_on_the_connection_whether_it_goes_to_the_host_or_to_the_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fetcher = Fetcher::new(Some(&format!("http://127.0.0.1:{port}")), 12).unwrap();
+
+        let here = Target::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        assert_eq!(tos(fetcher.reach(&here, None).await.unwrap()), 48);
+
+        let elsewhere = Target::parse("http://files.example/x").unwrap();
+        let proxy = fetcher.proxy.as_ref();
+        assert_eq!(tos(fetcher.reach(&elsewhere, proxy).await.unwrap()), 48);
     }
 }

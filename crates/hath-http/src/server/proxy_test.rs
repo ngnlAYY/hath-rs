@@ -3,15 +3,15 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hath_fetch::{FetchError, Fetcher};
+use hath_fetch::{FetchError, Fetcher, Limits};
 use hath_protocol::request::ProxyTest;
 use tracing::debug;
 
 /// 每一份数据最多试这么多次，与官方客户端一致。
 const ATTEMPTS: u32 = 3;
 
-/// 每一次尝试的时限。
-const DOWNLOAD_LIMIT: Duration = Duration::from_secs(60);
+/// 每一次尝试的时限：总共一分钟，其间对方最多可以沉默 10 秒，与官方客户端一致。
+const LIMITS: Limits = Limits { stall: Duration::from_secs(10), total: Duration::from_secs(60) };
 
 /// 做完整个测试，得到给服务器的答复。
 pub(crate) async fn run(fetcher: &Arc<Fetcher>, test: &ProxyTest) -> String {
@@ -70,7 +70,7 @@ async fn download(fetcher: &Fetcher, url: &str) -> Option<(u64, Duration)> {
 
 async fn attempt_download(fetcher: &Fetcher, url: &str) -> Result<(u64, Duration), FetchError> {
     // 测的是到对方的直连速度，不走图片代理
-    let mut incoming = fetcher.get(url, &[], DOWNLOAD_LIMIT, false).await?;
+    let mut incoming = fetcher.get(url, &[], LIMITS, false).await?;
     let mut first_chunk_at = None;
     while incoming.chunk().await?.is_some() {
         first_chunk_at.get_or_insert_with(Instant::now);

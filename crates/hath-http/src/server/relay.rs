@@ -7,7 +7,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hath_fetch::{FetchError, Incoming};
+use hath_fetch::{FetchError, Incoming, Limits};
 use hath_protocol::hvfile::HvFile;
 use hyper::StatusCode;
 use sha1::{Digest, Sha1};
@@ -23,6 +23,9 @@ pub const TEMP_FILE_PREFIX: &str = "proxyfile_";
 
 /// 整个下载的时限，与官方客户端一致。
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(300);
+
+/// 向上游要一次的时限：上游最多可以沉默 30 秒，与官方客户端一致。
+const LIMITS: Limits = Limits { stall: Duration::from_secs(30), total: DOWNLOAD_LIMIT };
 
 /// 中途断了的话，总共最多向上游要这么多次。
 const ATTEMPTS: usize = 3;
@@ -135,7 +138,7 @@ impl Job {
     async fn request(&self, index: usize) -> Result<Incoming, Failure> {
         let headers = [("Hath-Request", self.signature.as_str())];
         let incoming =
-            self.shared.fetcher.get(&self.sources[index], &headers, DOWNLOAD_LIMIT, true).await?;
+            self.shared.fetcher.get(&self.sources[index], &headers, LIMITS, true).await?;
         let length = incoming.length();
         if length > self.shared.settings.read().max_allowed_filesize {
             return Err(Failure::TooLarge(length));

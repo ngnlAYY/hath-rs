@@ -29,8 +29,6 @@ hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 p12 = "0.6.3"
 parking_lot = "0.12.5"
-# TLS 配置由用到它的 crate 自己给：不依赖进程里有没有装默认的加密后端
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha1 = "0.11.0"
 tempfile = "3.27.0"

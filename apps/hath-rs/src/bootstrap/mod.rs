@@ -256,7 +256,8 @@ impl Client {
         let credentials = login::load(&options.data_dir)?;
 
         let settings = Arc::new(RwLock::new(settings));
-        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone())?);
+        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), 0)?);
+        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
         info!(
             "Connecting to the Hentai@Home Server to register client with ID {}...",
             credentials.id()
@@ -275,7 +276,6 @@ impl Client {
         }
 
         let (cache, scanning) = storage::open_cache(&options, &settings, credentials.id()).await?;
-        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref())?);
 
         info!("Requesting certificate from server...");
         let p12 = rpc
