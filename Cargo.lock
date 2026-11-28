@@ -385,6 +385,7 @@ dependencies = [
  "hath-metrics",
  "hath-protocol",
  "hath-rpc",
+ "hath-throttle",
  "hyper",
  "hyper-util",
  "p12",
@@ -453,6 +454,14 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hath-throttle"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "tokio",
 ]
 
 [[package]]

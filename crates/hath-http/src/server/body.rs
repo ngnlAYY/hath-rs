@@ -7,11 +7,12 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use hath_metrics::Metrics;
+use hath_throttle::Throttle;
 use hyper::body::{Bytes, Frame, SizeHint};
 use tokio::sync::mpsc;
 
 use super::Session;
-use crate::throttle::{MAX_CHUNK, Throttle};
+use crate::throttle::{self, MAX_CHUNK};
 
 /// 一块数据这么久还送不出去，就认定对端不再读了。
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -123,7 +124,7 @@ pub(crate) struct Sink {
 impl Sink {
     /// 每一块数据该有多大。
     pub(crate) fn chunk_size(&self) -> usize {
-        self.throttle.as_ref().map_or(MAX_CHUNK, |throttle| throttle.chunk_size())
+        self.throttle.as_deref().map_or(MAX_CHUNK, throttle::chunk_size)
     }
 
     /// 送出一块数据。返回 false 表示连接已经没了，或者对端太久不读，不用再送。

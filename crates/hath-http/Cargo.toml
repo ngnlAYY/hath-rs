@@ -12,6 +12,7 @@ hath-fetch.workspace = true
 hath-metrics.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true
+hath-throttle.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 p12.workspace = true

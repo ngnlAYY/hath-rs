@@ -21,6 +21,7 @@ hath-metrics = { path = "crates/hath-metrics" }
 hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
+hath-throttle = { path = "crates/hath-throttle" }
 
 base64 = "0.23.1"
 bytes = "1"

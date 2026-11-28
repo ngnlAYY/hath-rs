@@ -23,6 +23,7 @@ use hath_protocol::CLIENT_VERSION;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_rpc::RpcClient;
+use hath_throttle::Throttle;
 use hyper::header::HeaderValue;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -39,7 +40,7 @@ pub use self::relay::TEMP_FILE_PREFIX;
 use self::tls::Tls;
 use crate::admission::{Gate, Peer, Refusal, Ticket};
 use crate::cert::{self, Identity};
-use crate::throttle::{Cooldown, Throttle};
+use crate::throttle::Cooldown;
 
 /// 对端迟迟不把 TLS 握手做完、或者不把请求头发完时，等这么久就断开。
 const READ_TIMEOUT: Duration = Duration::from_secs(10);

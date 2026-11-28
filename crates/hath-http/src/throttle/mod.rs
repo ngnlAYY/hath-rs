@@ -1,7 +1,8 @@
-//! 限速：所有连接共用的上行漏桶，以及给事件限频的冷却时间。
+//! 上行限速时一份数据该有多大，以及给事件限频的冷却时间。
 
 use std::time::Duration;
 
+use hath_throttle::Throttle;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -14,36 +15,11 @@ const MIN_CHUNK: usize = 1460;
 /// 官方客户端把每秒分成这么多个时间片来限速。
 const SLICES_PER_SECOND: u64 = 50;
 
-/// 上行限速。不攒额度：闲了多久都不能突发，发出去的字节在时间上均匀排开。
-pub(crate) struct Throttle {
-    bytes_per_second: u64,
-    /// 下一份数据最早可以发出的时刻。
-    next: Mutex<Instant>,
-}
-
-impl Throttle {
-    /// bytes_per_second 为 0 表示不限速。
-    pub(crate) fn new(bytes_per_second: u64) -> Option<Self> {
-        (bytes_per_second > 0).then(|| Self { bytes_per_second, next: Mutex::new(Instant::now()) })
-    }
-
-    /// 限速时一份数据该有多大：大约是一个时间片的额度。
-    pub(crate) fn chunk_size(&self) -> usize {
-        usize::try_from(self.bytes_per_second / SLICES_PER_SECOND)
-            .unwrap_or(MAX_CHUNK)
-            .clamp(MIN_CHUNK, MAX_CHUNK)
-    }
-
-    /// 等到轮到这 bytes 个字节发出。
-    pub(crate) async fn acquire(&self, bytes: usize) {
-        let turn = {
-            let mut next = self.next.lock();
-            let turn = (*next).max(Instant::now());
-            *next = turn + Duration::from_secs_f64(bytes as f64 / self.bytes_per_second as f64);
-            turn
-        };
-        tokio::time::sleep_until(turn).await;
-    }
+/// 限速时一份数据该有多大：大约是一个时间片的额度。
+pub(crate) fn chunk_size(throttle: &Throttle) -> usize {
+    usize::try_from(throttle.bytes_per_second() / SLICES_PER_SECOND)
+        .unwrap_or(MAX_CHUNK)
+        .clamp(MIN_CHUNK, MAX_CHUNK)
 }
 
 /// 给事件限频：每隔 interval 最多放行一次。
@@ -74,34 +50,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_means_unlimited() {
-        assert!(Throttle::new(0).is_none());
-    }
-
-    #[test]
     fn a_chunk_is_worth_one_slice_of_time() {
-        let chunk_size = |rate| Throttle::new(rate).unwrap().chunk_size();
-        assert_eq!(chunk_size(250_000), 5000);
-        assert_eq!(chunk_size(1000), MIN_CHUNK);
-        assert_eq!(chunk_size(u64::MAX), MAX_CHUNK);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn bytes_are_spread_evenly_and_never_burst() {
-        let throttle = Throttle::new(1000).unwrap();
-        let start = Instant::now();
-        throttle.acquire(500).await;
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        throttle.acquire(500).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(500));
-
-        // 闲了十秒也没有攒下额度：紧跟在一整秒的量后面的那个字节照样要等一秒
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let resumed = Instant::now();
-        throttle.acquire(1000).await;
-        assert_eq!(resumed.elapsed(), Duration::ZERO);
-        throttle.acquire(1).await;
-        assert_eq!(resumed.elapsed(), Duration::from_secs(1));
+        let at = |rate| chunk_size(&Throttle::new(rate).unwrap());
+        assert_eq!(at(250_000), 5000);
+        assert_eq!(at(1000), MIN_CHUNK);
+        assert_eq!(at(u64::MAX), MAX_CHUNK);
     }
 
     #[tokio::test(start_paused = true)]
