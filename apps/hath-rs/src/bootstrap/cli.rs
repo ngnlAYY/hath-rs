@@ -44,7 +44,8 @@ NAT traversal, for a full cone NAT (NAT1) on which no port can be forwarded:
                              (default: www.baidu.com)
 
 Cache:
-  --verify-cache             Check the SHA-1 of every cached file at startup
+  --verify-cache             Check the SHA-1 of every cached file while the cache
+                             is loaded, which goes on in the background
   --disable-file-verification
                              Do not check cached files while they are served
   --skip-free-space-check    Do not check the free disk space

@@ -28,6 +28,7 @@ use tracing::{error, info, warn};
 
 use self::cli::Options;
 use self::nat::Mapping;
+use self::storage::Scan;
 use crate::upkeep::{self, Upkeep};
 
 /// 启动完成后回看这么久的黑名单，与官方客户端一致。
@@ -58,14 +59,14 @@ pub async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     );
 
     // 启动阶段被打断就直接退出：还没有登记到网络里，没有什么要收尾的
-    let client = tokio::select! {
-        client = Client::start(args) => client?,
+    let (client, scanning) = tokio::select! {
+        started = Client::start(args) => started?,
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
             return Ok(());
         }
     };
-    client.serve().await
+    client.serve(scanning).await
 }
 
 /// 等到有人要求退出：Ctrl+C，或者容器停止时发来的 SIGTERM。
@@ -245,7 +246,8 @@ struct Client {
 }
 
 impl Client {
-    async fn start(args: Vec<String>) -> Result<Self, Box<dyn Error>> {
+    /// 走完启动流程。返回的第二项是缓存还在后台进行的清点。
+    async fn start(args: Vec<String>) -> Result<(Self, Scan), Box<dyn Error>> {
         let (options, settings) = cli::parse(args);
         storage::create_directories(&options)?;
         let credentials = login::load(&options.data_dir)?;
@@ -269,7 +271,7 @@ impl Client {
             mapping.settle(&rpc, &settings).await?;
         }
 
-        let cache = storage::open_cache(&options, &settings, credentials.id()).await?;
+        let (cache, scanning) = storage::open_cache(&options, &settings, credentials.id()).await?;
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref())?);
 
         info!("Requesting certificate from server...");
@@ -311,7 +313,7 @@ impl Client {
                 "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
             );
         }
-        Ok(Self {
+        let client = Self {
             options,
             credentials,
             settings,
@@ -322,18 +324,19 @@ impl Client {
             mapping,
             start_downloader,
             registered,
-        })
+        };
+        Ok((client, scanning))
     }
 
     /// 运行到被要求退出，或者出了没法继续的错为止，然后收尾。
-    async fn serve(self) -> Result<(), Box<dyn Error>> {
+    async fn serve(self, scanning: Scan) -> Result<(), Box<dyn Error>> {
         if !self.registered {
             // 留着不退：服务器的测试连接仍然进得来，用户可以边改转发边看日志
             exit_requested().await;
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = self.operate() => Some(reason),
+            reason = self.operate(scanning) => Some(reason),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
@@ -353,7 +356,7 @@ impl Client {
     }
 
     /// 正常运行；只有出了没法继续的错才返回，返回值是原因。
-    async fn operate(&self) -> String {
+    async fn operate(&self, scanning: Scan) -> String {
         self.server.allow_normal_connections();
         if self.cache.count() < 1 {
             info!(
@@ -378,9 +381,17 @@ impl Client {
         };
         upkeep.process_blacklist(STARTUP_BLACKLIST_WINDOW).await;
         info!("Startup completed successfully. Starting normal operation");
+        let scanned = storage::watch_scan(
+            scanning,
+            &self.options.cache_dir,
+            &self.cache,
+            &self.settings,
+            self.credentials.id(),
+        );
         tokio::select! {
             reason = upkeep.run() => reason,
             reason = self.mapping_lost() => reason,
+            reason = scanned => reason,
             never = self.download_galleries() => match never {},
         }
     }

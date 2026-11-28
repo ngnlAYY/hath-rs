@@ -2,8 +2,10 @@
 //!
 //! 布局是 {cache}/{aa}/{bb}/{fileid}，aabb 是文件所属的 static range。文件的 mtime 充当
 //! “最近访问时间”，淘汰时据此找出最久没有人要的文件。
+//!
+//! 缓存一打开就能用，清点（数文件、算大小、删掉不该留的）可以一个目录一个目录地在后台做。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, DirEntry, File};
 use std::io::{self, Read};
@@ -37,6 +39,9 @@ pub struct Cache {
     dir: PathBuf,
     /// 估算磁盘占用时假定的文件系统块大小。
     block_size: u64,
+    /// 清点一个目录、收进一个文件、删掉一个文件，同一时刻只做一样：不然清点到一半时动过的
+    /// 文件算没算进去就说不清了。要同时拿 state 的话，先拿这一把。
+    dir_lock: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -51,6 +56,8 @@ struct State {
     lru_cursor: usize,
     /// 每个有文件的 static range 里最旧的 mtime。
     oldest: HashMap<u16, SystemTime>,
+    /// 还没有清点的 static range 目录。里面的文件还不算在 count 和 size 里，清点到时一起算。
+    unscanned: BTreeSet<u16>,
 }
 
 impl State {
@@ -77,27 +84,9 @@ fn lru_slot(file: &HvFile) -> (usize, u16) {
 }
 
 impl Cache {
-    /// 打开缓存目录并清点其中的文件。
-    ///
-    /// 残缺的、放错位置的、以及不在已分配 static range 里的文件会被删除，所以只能在登录
-    /// 成功、settings 里已经有服务器下发的 static range 之后调用。
-    pub fn open(dir: &Path, settings: &Settings) -> io::Result<Self> {
-        let cache = Self {
-            dir: dir.to_owned(),
-            block_size: settings.filesystem_blocksize,
-            state: Mutex::new(State {
-                count: 0,
-                size: 0,
-                lru: vec![0; LRU_SLOTS].into_boxed_slice(),
-                lru_cursor: 0,
-                oldest: HashMap::new(),
-            }),
-        };
-        cache.scan(settings)?;
-        Ok(cache)
-    }
-
-    fn scan(&self, settings: &Settings) -> io::Result<()> {
+    /// 打开缓存目录，记下里面有哪些 static range 目录等着清点。这时缓存已经能用，只是
+    /// 文件数和大小要等清点过才齐。
+    pub fn new(dir: &Path, settings: &Settings) -> io::Result<Self> {
         if settings.verify_cache {
             info!(
                 "Cache: loading with full file verification. Depending on the size of your cache, this can take a long time."
@@ -105,46 +94,38 @@ impl Cache {
         } else {
             info!("Cache: loading...");
         }
-
-        let mut state = self.state.lock();
-        let recent = SystemTime::now() - LRU_WINDOW;
-        for (high, l1) in range_dirs(&self.dir)? {
-            for (low, l2) in range_dirs(&l1)? {
-                let mut oldest = None;
-                for entry in read_dir(&l2)? {
-                    let (file, modified) = match self.examine(entry, settings) {
-                        Ok(Some(found)) => found,
-                        Ok(None) => continue,
-                        Err(error) => {
-                            warn!("Cache: skipped an entry of {}: {error}", l2.display());
-                            continue;
-                        }
-                    };
-                    state.add(&file);
-                    if modified > recent {
-                        state.mark(&file);
-                    }
-                    oldest =
-                        Some(oldest.map_or(modified, |oldest: SystemTime| oldest.min(modified)));
-                    if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
-                        info!("Cache: loaded {} files so far...", state.count);
-                    }
-                }
-
-                match oldest {
-                    Some(oldest) => {
-                        state.oldest.insert(u16::from_be_bytes([high, low]), oldest);
-                    }
-                    // 目录里还有不属于缓存的东西时删不掉，那就留着
-                    None => {
-                        if let Err(error) = fs::remove_dir(&l2) {
-                            debug!("Cache: kept {}: {error}", l2.display());
-                        }
-                    }
-                }
+        let mut unscanned = BTreeSet::new();
+        for (high, l1) in range_dirs(dir)? {
+            for (low, _) in range_dirs(&l1)? {
+                unscanned.insert(u16::from_be_bytes([high, low]));
             }
         }
+        Ok(Self {
+            dir: dir.to_owned(),
+            block_size: settings.filesystem_blocksize,
+            dir_lock: Mutex::new(()),
+            state: Mutex::new(State {
+                count: 0,
+                size: 0,
+                lru: vec![0; LRU_SLOTS].into_boxed_slice(),
+                lru_cursor: 0,
+                oldest: HashMap::new(),
+                unscanned,
+            }),
+        })
+    }
 
+    /// 打开缓存目录，把其中的文件清点完才返回。
+    pub fn open(dir: &Path, settings: &Settings) -> io::Result<Self> {
+        let cache = Self::new(dir, settings)?;
+        cache.scan(settings)?;
+        Ok(cache)
+    }
+
+    /// 把还没有清点的目录都清点完。
+    pub fn scan(&self, settings: &Settings) -> io::Result<()> {
+        while self.scan_next(settings)? {}
+        let state = self.state.lock();
         info!(
             "Cache: finished loading ({} files, {} bytes, {} static ranges with files)",
             state.count,
@@ -152,6 +133,52 @@ impl Cache {
             state.oldest.len()
         );
         Ok(())
+    }
+
+    /// 清点下一个还没有清点的 static range 目录；已经没有剩下的了就返回 false。
+    ///
+    /// 残缺的、放错位置的、以及不在已分配 static range 里的文件会被删除，所以只能在登录
+    /// 成功、settings 里已经有服务器下发的 static range 之后调用。
+    pub fn scan_next(&self, settings: &Settings) -> io::Result<bool> {
+        let _exclusive = self.dir_lock.lock();
+        let Some(range) = self.state.lock().unscanned.first().copied() else {
+            return Ok(false);
+        };
+        let dir = self.range_dir(range);
+        let recent = SystemTime::now() - LRU_WINDOW;
+        let mut oldest = None;
+        for entry in read_dir(&dir)? {
+            let (file, modified) = match self.examine(entry, settings) {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!("Cache: skipped an entry of {}: {error}", dir.display());
+                    continue;
+                }
+            };
+            oldest = Some(oldest.map_or(modified, |oldest: SystemTime| oldest.min(modified)));
+            let mut state = self.state.lock();
+            state.add(&file);
+            if modified > recent {
+                state.mark(&file);
+            }
+            if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
+                info!("Cache: loaded {} files so far...", state.count);
+            }
+        }
+        if oldest.is_none() {
+            // 目录里还有不属于缓存的东西时删不掉，那就留着
+            if let Err(error) = fs::remove_dir(&dir) {
+                debug!("Cache: kept {}: {error}", dir.display());
+            }
+        }
+
+        let mut state = self.state.lock();
+        if let Some(oldest) = oldest {
+            state.oldest.insert(range, oldest);
+        }
+        state.unscanned.remove(&range);
+        Ok(true)
     }
 
     /// 检查 static range 目录里的一项。完好的缓存文件返回它的身份和 mtime；
@@ -213,6 +240,7 @@ impl Cache {
     /// 把一个校验过的临时文件收进缓存。
     pub fn import(&self, temp: &Path, file: &HvFile) -> io::Result<()> {
         let path = file.local_path(&self.dir);
+        let _exclusive = self.dir_lock.lock();
         let existed = path.exists();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -220,7 +248,8 @@ impl Cache {
         move_file(temp, &path)?;
 
         let mut state = self.state.lock();
-        if !existed {
+        // 所在的目录还没有清点的话，清点到时会把它算进去
+        if !existed && !state.unscanned.contains(&file.static_range()) {
             state.add(file);
         }
         state.mark(file);
@@ -230,11 +259,15 @@ impl Cache {
 
     /// 从缓存里删掉一个文件，返回是不是真的删了：它本来就不在时什么也不做。
     pub fn delete(&self, file: &HvFile) -> io::Result<bool> {
+        let _exclusive = self.dir_lock.lock();
         match fs::remove_file(file.local_path(&self.dir)) {
             Ok(()) => {
                 let mut state = self.state.lock();
-                state.count = state.count.saturating_sub(1);
-                state.size = state.size.saturating_sub(u64::from(file.size()));
+                // 所在的目录还没有清点的话，它本来就没有被算进去
+                if !state.unscanned.contains(&file.static_range()) {
+                    state.count = state.count.saturating_sub(1);
+                    state.size = state.size.saturating_sub(u64::from(file.size()));
+                }
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -286,6 +319,10 @@ impl Cache {
     /// 每删一个文件就调用一次 pause 让出磁盘；它返回 false 表示应当立刻停手，比如正在关闭。
     /// 返回值是过多久应当再来检查一次。
     pub fn prune(&self, limit: u64, mut pause: impl FnMut(Duration) -> bool) -> Duration {
+        // 清点完之前，既不知道缓存有多大，也不知道哪里的文件最旧
+        if !self.state.lock().unscanned.is_empty() {
+            return Duration::from_secs(60);
+        }
         let size = self.size_with_overhead();
         let headroom = limit.saturating_sub(size);
         if headroom > 10 * PRUNE_HEADROOM {
@@ -508,6 +545,98 @@ mod tests {
         let cache = Cache::open(dir.path(), &settings_for(&[a, b])).unwrap();
         assert_eq!(cache.count(), 2);
         assert_eq!(cache.size_with_overhead(), 1050 + 2 * 4096 / 2);
+    }
+
+    #[test]
+    fn scanning_goes_one_static_range_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = store_in(dir.path(), 0x0a1b, 1, DAY);
+        let b1 = store_in(dir.path(), 0xffff, 1, DAY);
+        let b2 = store_in(dir.path(), 0xffff, 2, DAY);
+        let settings = settings_for(&[a, b1, b2]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+        assert_eq!(cache.count(), 0);
+
+        assert!(cache.scan_next(&settings).unwrap());
+        assert_eq!(cache.count(), 1);
+        assert!(cache.scan_next(&settings).unwrap());
+        assert_eq!(cache.count(), 3);
+        assert!(!cache.scan_next(&settings).unwrap());
+    }
+
+    /// 一个编出来的 10 字节文件的身份，在指定的 static range 里。
+    fn made_up(range: u16, serial: u8) -> HvFile {
+        HvFile::parse(&format!("{range:04x}{serial:036x}-10-jpg")).unwrap()
+    }
+
+    /// 像刚从上游下载完那样，把一个 10 字节的文件收进缓存。
+    fn import_new(cache: &Cache, temp_dir: &Path, file: &HvFile) {
+        let temp = temp_dir.join(file.to_string());
+        fs::write(&temp, [0; 10]).unwrap();
+        cache.import(&temp, file).unwrap();
+    }
+
+    #[test]
+    fn changes_ahead_of_the_scan_are_counted_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let kept = store_in(dir.path(), 0x0a1b, 1, DAY);
+        let deleted = store_in(dir.path(), 0x0a1b, 2, DAY);
+        // 一个收进还没清点的目录，一个收进打开缓存时还不存在的目录
+        let (joining, elsewhere) = (made_up(0x0a1b, 3), made_up(0xffff, 1));
+        let settings = settings_for(&[kept, elsewhere]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+
+        import_new(&cache, temp_dir.path(), &joining);
+        import_new(&cache, temp_dir.path(), &elsewhere);
+        assert!(cache.delete(&deleted).unwrap());
+        // 0a1b 里的变动留给清点去算；ffff 不在等着清点的目录里，当场就算
+        assert_eq!(cache.count(), 1);
+
+        cache.scan(&settings).unwrap();
+        assert_eq!(cache.count(), 3);
+        assert_eq!(cache.size_with_overhead(), 30 + 3 * 4096 / 2);
+    }
+
+    #[test]
+    fn the_count_stays_exact_while_files_come_and_go_during_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ranges: Vec<u16> = (0x0a00..0x0a28).collect();
+        let mut stored = Vec::new();
+        for &range in &ranges {
+            stored.extend((0..20).map(|serial| store_in(dir.path(), range, serial, DAY)));
+        }
+        let settings = settings_for(&stored);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| cache.scan(&settings).unwrap());
+            scope.spawn(|| {
+                // 每个目录里收进两个新文件，删掉一个原有的
+                for &range in &ranges {
+                    import_new(&cache, temp_dir.path(), &made_up(range, 100));
+                    import_new(&cache, temp_dir.path(), &made_up(range, 101));
+                    assert!(cache.delete(&made_up(range, 0)).unwrap());
+                }
+            });
+        });
+
+        assert_eq!(cache.count(), 40 * 21);
+    }
+
+    #[test]
+    fn nothing_is_pruned_before_the_scan_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store_in(dir.path(), 0x0a1b, 1, 200 * DAY);
+        let settings = settings_for(&[file]);
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+
+        let never = |_| panic!("nothing should be pruned");
+        assert_eq!(cache.prune(0, never), Duration::from_secs(60));
+        cache.scan(&settings).unwrap();
+        assert_eq!(cache.prune(0, |_| true), Duration::from_secs(1));
+        assert_eq!(cache.count(), 0);
     }
 
     #[test]

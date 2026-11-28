@@ -11,6 +11,7 @@ use hath_cache::Cache;
 use hath_http::TEMP_FILE_PREFIX;
 use hath_protocol::settings::Settings;
 use parking_lot::RwLock;
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use super::cli::Options;
@@ -22,6 +23,9 @@ const PERSISTENT_CACHE_FILES: [&str; 3] = ["pcache_info", "pcache_ages", "pcache
 const UNEXPECTED_CACHE_GRACE: Duration = Duration::from_secs(30);
 
 const GIB: u64 = 1 << 30;
+
+/// 缓存在后台进行的那部分清点。
+pub type Scan = JoinHandle<io::Result<()>>;
 
 /// 建好程序要用的几个目录。
 pub fn create_directories(options: &Options) -> Result<(), String> {
@@ -37,12 +41,14 @@ pub fn create_directories(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-/// 清点缓存，并确认磁盘放得下它。只能在登录之后调用：清点时要用服务器下发的 static range。
+/// 打开缓存，开始清点。只能在登录之后调用：清点时要用服务器下发的 static range。
+///
+/// 清点到见着第一个文件就返回，这时缓存已经能用；余下的在后台接着做，交给 watch_scan 去等。
 pub async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
     client_id: u32,
-) -> Result<Arc<Cache>, Box<dyn Error>> {
+) -> Result<(Arc<Cache>, Scan), Box<dyn Error>> {
     clear_leftovers(options);
 
     let snapshot = settings.read().clone();
@@ -58,13 +64,15 @@ pub async fn open_cache(
     }
 
     let dir = options.cache_dir.clone();
-    let cache = tokio::task::spawn_blocking(move || Cache::open(&dir, &snapshot)).await??;
-
-    let settings = settings.read();
-    if !settings.skip_free_space_check {
-        check_capacity(&options.cache_dir, &cache, &settings, client_id)?;
-    }
-    if cache.count() < 1 && settings.static_range_count > 20 {
+    // 缓存是不是空的，向服务器报到之前就得知道：带着一堆 static range 却拿不出文件，
+    // 会让服务器不再信任这个客户端
+    let (cache, snapshot) = tokio::task::spawn_blocking(move || {
+        let cache = Cache::new(&dir, &snapshot)?;
+        while cache.count() < 1 && cache.scan_next(&snapshot)? {}
+        io::Result::Ok((cache, snapshot))
+    })
+    .await??;
+    if cache.count() < 1 && snapshot.static_range_count > 20 {
         return Err(format!(
             "This client has static ranges assigned to it, but the cache is empty. Check file permissions and file system integrity.\n\
              If the cache has been deleted or is otherwise lost, you have to manually reset your static ranges from the H@H settings page.\n\
@@ -72,7 +80,39 @@ pub async fn open_cache(
         )
         .into());
     }
-    Ok(Arc::new(cache))
+    let cache = Arc::new(cache);
+    let scanning = {
+        let cache = cache.clone();
+        tokio::task::spawn_blocking(move || cache.scan(&snapshot))
+    };
+    Ok((cache, scanning))
+}
+
+/// 等后台的清点做完，再确认磁盘放得下缓存。一切正常就一直等下去；返回值是没法继续运行的原因。
+pub async fn watch_scan(
+    scanning: Scan,
+    cache_dir: &Path,
+    cache: &Cache,
+    settings: &RwLock<Settings>,
+    client_id: u32,
+) -> String {
+    match scanning.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return format!("Could not finish loading the cache: {error}"),
+        Err(error) => return format!("Loading the cache failed: {error}"),
+    }
+    let fits = {
+        let settings = settings.read();
+        if settings.skip_free_space_check {
+            Ok(())
+        } else {
+            check_capacity(cache_dir, cache, &settings, client_id)
+        }
+    };
+    match fits {
+        Ok(()) => std::future::pending().await,
+        Err(reason) => reason,
+    }
 }
 
 /// 清掉上次运行留下的、已经没有用的文件。
@@ -104,14 +144,19 @@ fn remove(path: &Path) {
     }
 }
 
-/// 缓存长到上限时，磁盘还放得下吗？
+/// 缓存长到上限时，磁盘还放得下吗？要等清点完、知道缓存现在有多大才答得出来。
 fn check_capacity(
     cache_dir: &Path,
     cache: &Cache,
     settings: &Settings,
     client_id: u32,
-) -> Result<(), Box<dyn Error>> {
-    let free = fs4::free_space(cache_dir)?;
+) -> Result<(), String> {
+    let measured = |space: io::Result<u64>| {
+        space.map_err(|error| {
+            format!("Could not measure the disk space at {}: {error}", cache_dir.display())
+        })
+    };
+    let free = measured(fs4::free_space(cache_dir))?;
     let used = cache.size_with_overhead();
     if free < settings.disk_limit_bytes.saturating_sub(used) {
         return Err(format!(
@@ -121,10 +166,9 @@ fn check_capacity(
              https://e-hentai.org/hentaiathome.php?cid={client_id}",
             settings.disk_limit_bytes.div_ceil(GIB),
             free.saturating_add(used) / GIB
-        )
-        .into());
+        ));
     }
-    if free < fs4::total_space(cache_dir)? / 10 {
+    if free < measured(fs4::total_space(cache_dir))? / 10 {
         info!(
             "WARNING: The storage device used for the cache has less than 10% free space. This is fine for SSDs, but if this is a HDD, 10-15% free space is necessary to avoid file fragmentation issues."
         );
@@ -134,7 +178,86 @@ fn check_capacity(
 
 #[cfg(test)]
 mod tests {
+    use hath_protocol::hvfile::HvFile;
+
     use super::*;
+
+    /// 把缓存放在 dir 里的选项。
+    fn options_in(dir: &Path) -> Options {
+        let mut options = Options::default();
+        options.data_dir = dir.join("data");
+        options.cache_dir = dir.join("cache");
+        options.temp_dir = dir.join("tmp");
+        options.download_dir = dir.join("download");
+        create_directories(&options).unwrap();
+        options
+    }
+
+    /// 在缓存里放 count 个 10 字节的文件，一个 static range 一个；返回分配了这些 range 的设置。
+    fn stocked(options: &Options, count: u16) -> Arc<RwLock<Settings>> {
+        let mut ranges = Vec::new();
+        for range in 0..count {
+            let file = HvFile::parse(&format!("{range:04x}{:036x}-10-jpg", 0)).unwrap();
+            let path = file.local_path(&options.cache_dir);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, [0; 10]).unwrap();
+            ranges.push(format!("{range:04x}"));
+        }
+        let mut settings = Settings::default();
+        settings.apply("static_ranges", &ranges.join(";")).unwrap();
+        Arc::new(RwLock::new(settings))
+    }
+
+    #[tokio::test]
+    async fn the_cache_is_handed_over_before_everything_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_in(dir.path());
+        let settings = stocked(&options, 300);
+
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        assert!(cache.count() >= 1);
+
+        scanning.await.unwrap().unwrap();
+        assert_eq!(cache.count(), 300);
+    }
+
+    #[tokio::test]
+    async fn an_empty_cache_with_many_static_ranges_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_in(dir.path());
+        let settings = stocked(&options, 21);
+        fs::remove_dir_all(&options.cache_dir).unwrap();
+        fs::create_dir(&options.cache_dir).unwrap();
+
+        let refusal = open_cache(&options, &settings, 12345).await.err().unwrap();
+        assert!(refusal.to_string().contains("the cache is empty"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_disk_too_small_for_the_cache_limit_stops_the_client_after_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_in(dir.path());
+        let settings = stocked(&options, 2);
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        // 没有哪块磁盘放得下这么大的缓存
+        settings.write().apply("disklimit_bytes", &(u64::MAX / 2).to_string()).unwrap();
+
+        let reason = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345).await;
+        assert!(reason.contains("does not have enough space"), "{reason}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disk_with_room_lets_the_client_carry_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = options_in(dir.path());
+        let settings = stocked(&options, 2);
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+
+        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
+        let hour = Duration::from_secs(3600);
+        assert!(tokio::time::timeout(hour, watching).await.is_err());
+        assert_eq!(cache.count(), 2);
+    }
 
     #[test]
     fn only_our_own_leftovers_are_cleared() {
