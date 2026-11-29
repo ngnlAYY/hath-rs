@@ -42,6 +42,8 @@ parking_lot = "0.12.5"
 prometheus-client = "0.26.0"
 # QUIC：只要 tokio 上的运行时、ring 做的 TLS，和记住发过哪些地址验证令牌的布隆过滤器。
 quinn = { version = "0.11.12", default-features = false, features = ["bloom", "runtime-tokio", "rustls-ring"] }
+# 只为了启动时提高能同时打开的描述符数的上限（setrlimit）。
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["brotli", "ring", "std", "tls12", "zlib"] }
 sha1 = "0.11.0"
 # 只为了在绑定地址之前把 UDP 套接字拴在网卡上：tokio 的 UdpSocket 开出来就已经绑定了。

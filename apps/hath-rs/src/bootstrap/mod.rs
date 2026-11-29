@@ -3,6 +3,8 @@
 
 pub(crate) mod cli;
 mod config;
+#[cfg(unix)]
+mod descriptors;
 mod handshake;
 mod listener;
 mod login;
@@ -121,6 +123,9 @@ async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>
     info!(
         "This software comes with ABSOLUTELY NO WARRANTY. This is free software, and you are welcome to modify and redistribute it under the GPL v3 license."
     );
+
+    #[cfg(unix)]
+    descriptors::raise_limit();
 
     // 启动阶段被打断就直接退出：还没有登记到网络里，没有什么要收尾的
     let (client, scanning) = tokio::select! {

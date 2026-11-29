@@ -677,6 +677,7 @@ dependencies = [
  "hath-protocol",
  "hath-rpc",
  "parking_lot",
+ "rustix",
  "socket2",
  "tempfile",
  "tokio",
