@@ -132,8 +132,8 @@ The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
 and a terminal is attached, they are asked for and saved to that file.
 
-The data, cache and temp directories are for one running client each: a client
-pointed at one that another running client is using does not start.
+Each of the five directories is for one running client: a client pointed at
+one that another running client is using does not start.
 
 An option that is not known, or a value that its option cannot take, keeps the
 client from starting, on the command line as well as in FILE. Switches take

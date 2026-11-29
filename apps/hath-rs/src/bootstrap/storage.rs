@@ -39,16 +39,20 @@ const BACKGROUND_SCAN_WORKERS: usize = 4;
 /// 缓存在后台进行的那部分清点。
 pub(super) type Scan = JoinHandle<io::Result<()>>;
 
-/// 建好程序要用的几个目录。
-pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>> {
-    let dirs = [
+/// 程序用的五个目录。
+fn directories(options: &Options) -> [&PathBuf; 5] {
+    [
         &options.data_dir,
         &options.cache_dir,
         &options.temp_dir,
         &options.download_dir,
         &options.log_dir,
-    ];
-    for dir in dirs {
+    ]
+}
+
+/// 建好程序要用的几个目录。
+pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>> {
+    for dir in directories(options) {
         fs::create_dir_all(dir).map_err(|error| {
             format!(
                 "Could not create the directory {}: {error}. Check file access permissions and free disk space.",
@@ -59,9 +63,13 @@ pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// 占住数据、缓存和临时文件这三个目录，直到返回的东西被丢弃。哪一个正被另一个运行着的客户端
-/// 占着，就不该启动：两个客户端共用其中一个，清点和收拾的时候删掉的是对方的文件。锁加在目录
-/// 本身上，目录里不多出东西；进程一没，锁也就没了。加不了锁的文件系统上只告警。
+/// 占住程序用的五个目录，直到返回的东西被丢弃。哪一个正被另一个运行着的客户端占着，或者
+/// 占不住，就不该启动：两个客户端共用数据、缓存或者临时文件的目录，清点和收拾的时候删掉的是
+/// 对方的文件；共用下载或者日志的目录，写的是同一批文件。锁加在目录本身上，目录里不多出东西；
+/// 进程一没，锁也就没了。
+///
+/// 只管同一个目录，不管一个套在另一个里面的：别人的目录落在自己的目录里时，清点和收拾都不
+/// 碰它。
 #[cfg(unix)]
 pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, String> {
     use std::fs::TryLockError;
@@ -69,7 +77,7 @@ pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, Str
 
     let mut occupied = Vec::new();
     let mut identities = Vec::new();
-    for dir in [&options.data_dir, &options.cache_dir, &options.temp_dir] {
+    for dir in directories(options) {
         let opened = fs::File::open(dir).and_then(|handle| {
             let metadata = handle.metadata()?;
             Ok((handle, (metadata.dev(), metadata.ino())))
@@ -87,14 +95,16 @@ pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, Str
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
                 return Err(format!(
-                    "The directory {} is in use by another running client; refusing to start, because two clients that share a directory delete each other's files.",
+                    "The directory {} is in use by another running client; refusing to start, because clients that share a directory delete or overwrite each other's files.",
                     dir.display()
                 ));
             }
-            Err(TryLockError::Error(error)) => warn!(
-                "Could not lock the directory {}, so nothing keeps a second client out of it: {error}",
-                dir.display()
-            ),
+            Err(TryLockError::Error(error)) => {
+                return Err(format!(
+                    "Could not lock the directory {} ({error}); refusing to start, because nothing would keep a second client out of it.",
+                    dir.display()
+                ));
+            }
         }
     }
     Ok(occupied)
@@ -276,6 +286,7 @@ mod tests {
         options.cache_dir = dir.join("cache");
         options.temp_dir = dir.join("tmp");
         options.download_dir = dir.join("download");
+        options.log_dir = dir.join("log");
         create_directories(&options).unwrap();
         options
     }
@@ -309,15 +320,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let first = options_in(&dir.path().join("first"));
         let occupied = occupy_directories(&first).unwrap();
-        assert_eq!(occupied.len(), 3);
+        assert_eq!(occupied.len(), 5);
 
         // 第二个客户端的目录有一个与第一个的重了：哪一个重了都不行
-        for shared in 0..3 {
+        for shared in 0..5 {
             let mut second = options_in(&dir.path().join("second"));
             let (theirs, ours) = [
                 (&first.data_dir, &mut second.data_dir),
                 (&first.cache_dir, &mut second.cache_dir),
                 (&first.temp_dir, &mut second.temp_dir),
+                (&first.download_dir, &mut second.download_dir),
+                (&first.log_dir, &mut second.log_dir),
             ]
             .into_iter()
             .nth(shared)
@@ -329,11 +342,11 @@ mod tests {
         }
         // 各用各的就没事；被挡回去的那几回，没有把别的目录占着不放
         let second = options_in(&dir.path().join("second"));
-        assert_eq!(occupy_directories(&second).unwrap().len(), 3);
+        assert_eq!(occupy_directories(&second).unwrap().len(), 5);
 
         // 第一个客户端退出之后，它的目录别人可以用
         drop(occupied);
-        assert_eq!(occupy_directories(&first).unwrap().len(), 3);
+        assert_eq!(occupy_directories(&first).unwrap().len(), 5);
     }
 
     #[cfg(unix)]
@@ -343,7 +356,7 @@ mod tests {
         let mut options = options_in(dir.path());
         options.temp_dir.clone_from(&options.data_dir);
         let occupied = occupy_directories(&options).unwrap();
-        assert_eq!(occupied.len(), 2);
+        assert_eq!(occupied.len(), 4);
 
         // 别人照样进不来
         assert!(occupy_directories(&options).is_err());
@@ -351,11 +364,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_directory_that_cannot_be_locked_does_not_keep_the_client_from_starting() {
+    fn a_directory_that_cannot_be_locked_keeps_the_client_from_starting() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = options_in(dir.path());
         options.temp_dir = dir.path().join("missing");
-        assert_eq!(occupy_directories(&options).unwrap().len(), 2);
+        let refusal = occupy_directories(&options).unwrap_err();
+        assert!(refusal.starts_with("Could not lock the directory"), "{refusal}");
+        assert!(refusal.contains(&options.temp_dir.display().to_string()), "{refusal}");
+
+        // 别的目录没有被它占着不放
+        options.temp_dir = dir.path().join("tmp");
+        assert_eq!(occupy_directories(&options).unwrap().len(), 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_inside_that_of_another_client_is_not_one_shared_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = options_in(dir.path());
+        let _occupied = occupy_directories(&outer).unwrap();
+
+        // 套在别人的缓存目录、临时目录里面，不算共用
+        for around in [&outer.cache_dir, &outer.temp_dir] {
+            let inner = options_in(&around.join("inner"));
+            assert_eq!(occupy_directories(&inner).unwrap().len(), 5);
+        }
     }
 
     #[tokio::test]

@@ -9,8 +9,8 @@
 # data-dir 下的 client_login。相对路径相对于启动时的工作目录，不是本文件所在的目录。
 #
 # 一台机器上跑几个客户端时，每个客户端一份配置，五个目录各用各的（可以都在同一块盘上）；
-# 要各走各的线路，再各写一个 interface。data-dir、cache-dir、temp-dir 正被另一个运行着的
-# 客户端用着时，客户端不启动。
+# 要各走各的线路，再各写一个 interface。五个目录里有哪一个正被另一个运行着的客户端用着，
+# 客户端就不启动。
 
 # ---- 目录 ----
 
@@ -20,7 +20,7 @@
 #cache-dir = "/srv/hath/1/cache"
 # 可选：从上游取来的文件收进缓存之前放在这里；默认 tmp。每个客户端各用各的，并且与 cache-dir 放在同一个文件系统上：收进缓存时只用改名，不用复制。
 #temp-dir = "/srv/hath/1/tmp"
-# 可选：下载的画廊放在这里；默认 download。
+# 可选：下载的画廊放在这里；默认 download。每个客户端各用各的。
 #download-dir = "/srv/hath/1/download"
 # 可选：日志文件 log_out 和 log_err 放在这里；默认 log。每个客户端各用各的。
 #log-dir = "/srv/hath/1/log"
