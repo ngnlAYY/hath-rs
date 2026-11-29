@@ -20,6 +20,7 @@ use super::cli::Options;
 use super::descriptors;
 use super::handshake::log_in;
 use super::notice;
+use super::signals::continue_requested;
 
 /// 穿过 NAT 的映射，和打洞时它的公网地址。
 pub(super) struct Mapping {
@@ -160,18 +161,4 @@ async fn run(command: &Path, public: SocketAddrV4) {
         Ok(status) => warn!("{command_line} failed: {status}"),
         Err(error) => warn!("Could not run {}: {error}", command.display()),
     }
-}
-
-/// 等用户发来 SIGUSR1，表示网站上的端口已经改好了。
-async fn continue_requested() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        if let Ok(mut requests) = signal(SignalKind::user_defined1()) {
-            requests.recv().await;
-            return;
-        }
-    }
-    std::future::pending::<()>().await;
 }

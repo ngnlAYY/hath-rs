@@ -9,6 +9,7 @@ mod handshake;
 mod listener;
 mod login;
 mod nat;
+mod signals;
 mod storage;
 mod survive;
 
@@ -34,6 +35,7 @@ use tracing::{error, info, warn};
 
 use self::cli::Options;
 use self::nat::Mapping;
+use self::signals::exit_requested;
 use self::storage::Scan;
 use self::survive::surviving;
 use crate::logging::Logs;
@@ -86,6 +88,7 @@ const SKULL: &str = r"
 
 /// 把客户端从头跑到尾；返回的是进程的退出码。
 pub(crate) async fn run(parsed: Result<(Options, Settings), String>, logs: &Logs) -> ExitCode {
+    signals::spare_continue_requests();
     let Err(failure) = run_client(parsed, logs).await else {
         return ExitCode::SUCCESS;
     };
@@ -141,26 +144,6 @@ async fn run_client(
         }
     };
     client.serve(scanning, logs).await
-}
-
-/// 等到有人要求退出：Ctrl+C，或者容器停止时发来的 SIGTERM。
-async fn exit_requested() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
-            return;
-        }
-    }
-    if tokio::signal::ctrl_c().await.is_err() {
-        // 收不到信号时不能当成有人要求退出
-        std::future::pending::<()>().await;
-    }
 }
 
 /// 把一段说明醒目地打出来。
