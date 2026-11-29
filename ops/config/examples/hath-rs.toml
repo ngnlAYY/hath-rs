@@ -62,9 +62,9 @@
 #proxy = "socks5://127.0.0.1:1080"
 # 可选：同一个代理，官方客户端的写法；写了 proxy 就听 proxy 的。
 #image-proxy-host = "127.0.0.1"
-# 可选：image-proxy-host 那个代理的类型，socks 或者 http；默认 socks。
+# 可选：image-proxy-host 那个代理的类型，socks 或者 http；默认 socks。只写它、不写代理（image-proxy-host 或者 proxy），客户端不启动。
 #image-proxy-type = "socks"
-# 可选：image-proxy-host 那个代理的端口；默认 socks 是 1080，http 是 8080。
+# 可选：image-proxy-host 那个代理的端口；默认 socks 是 1080，http 是 8080。只写它、不写代理，客户端不启动。
 #image-proxy-port = 1080
 # 可选：给本客户端发出去的和接进来的每一条连接的包打上 DSCP 标记（1-63），好让路由器或者代理认出这些流量；默认 0，不打。
 #dscp = 10

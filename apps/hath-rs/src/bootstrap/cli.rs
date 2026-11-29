@@ -74,7 +74,9 @@ Network:
   --image-proxy-host=HOST    The same proxy, the way the official client names
                              it; --proxy takes precedence
   --image-proxy-type=TYPE    socks (default) or http
-  --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http
+  --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http. The client
+                             does not start when a type or a port is given
+                             but no proxy to go with it
   --dscp=N                   Mark the packets of every connection that leaves
                              this machine or is accepted on it with DSCP N
                              (1-63), for a router or a proxy to tell this
@@ -161,7 +163,8 @@ pub(super) struct Options {
     /// --proxy 给的图片代理的地址。
     proxy: Option<String>,
     image_proxy_host: Option<String>,
-    image_proxy_kind: ProxyKind,
+    /// None 是没有写：有主机的话，当作 socks。
+    image_proxy_kind: Option<ProxyKind>,
     image_proxy_port: Option<u16>,
     /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
     pub host: Option<Ipv4Addr>,
@@ -205,7 +208,7 @@ impl Default for Options {
             quiet: 0,
             proxy: None,
             image_proxy_host: None,
-            image_proxy_kind: ProxyKind::Socks,
+            image_proxy_kind: None,
             image_proxy_port: None,
             host: None,
             interface: None,
@@ -241,11 +244,11 @@ impl Options {
             "proxy" => self.proxy = Some(value.to_owned()),
             "image_proxy_host" => self.image_proxy_host = Some(value.to_ascii_lowercase()),
             "image_proxy_type" => {
-                self.image_proxy_kind = match value.to_ascii_lowercase().as_str() {
+                self.image_proxy_kind = Some(match value.to_ascii_lowercase().as_str() {
                     "socks" => ProxyKind::Socks,
                     "http" => ProxyKind::Http,
                     _ => return Err(ApplyError::Invalid),
-                };
+                });
             }
             "image_proxy_port" => self.image_proxy_port = Some(typed(value)?),
             "host" => self.host = Some(typed(value)?),
@@ -291,13 +294,23 @@ impl Options {
             return self.proxy.clone();
         }
         let host = self.image_proxy_host.as_deref()?;
-        let (scheme, default_port) = match self.image_proxy_kind {
+        let (scheme, default_port) = match self.image_proxy_kind.unwrap_or(ProxyKind::Socks) {
             // 域名交给代理去解析：要靠代理才连得上的地方，本地的解析结果多半也靠不住
             ProxyKind::Socks => ("socks5h", 1080),
             ProxyKind::Http => ("http", 8080),
         };
         let port = self.image_proxy_port.unwrap_or(default_port);
         Some(format!("{scheme}://{host}:{port}"))
+    }
+
+    /// 写了代理的类型或者端口、却没有写它的主机时，落了单的是哪个选项。
+    fn stranded_proxy_option(&self) -> Option<&'static str> {
+        match (self.image_proxy_kind, self.image_proxy_port) {
+            _ if self.proxy.is_some() || self.image_proxy_host.is_some() => None,
+            (Some(_), _) => Some("--image-proxy-type"),
+            (None, Some(_)) => Some("--image-proxy-port"),
+            (None, None) => None,
+        }
     }
 
     /// 监听的套接字和向外的连接在本机的这一头。
@@ -463,6 +476,10 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
         let value = value.or(apart.as_deref()).unwrap_or("true");
         apply(&mut options, &mut settings, key, value)
             .map_err(|error| refusal(&arg, &error.to_string()))?;
+    }
+    // 当作没有代理的话，本该走代理的连接就直接连出去了
+    if let Some(stranded) = options.stranded_proxy_option() {
+        return Err(refusal(stranded, "it needs --image-proxy-host as well"));
     }
     if settings.port == 0 {
         settings.port = configured_port;
@@ -691,6 +708,10 @@ mod tests {
             ("--throttle-bytes=abc", "--throttle-bytes=abc cannot be used (invalid value)"),
             ("--quiet=loud", "--quiet=loud cannot be used (invalid value)"),
             ("--image-proxy-type=ftp", "--image-proxy-type=ftp cannot be used (invalid value)"),
+            (
+                "--rpc-server-ip=example.org",
+                "--rpc-server-ip=example.org cannot be used (invalid value)",
+            ),
         ];
         for (written, said) in mistakes {
             // 写对了的排在它前面还是后面都一样
@@ -737,7 +758,6 @@ mod tests {
     fn the_image_proxy_defaults_to_socks_on_its_usual_port() {
         let proxy = |args: &[&str]| parsed(args).0.image_proxy();
         assert_eq!(proxy(&[]), None);
-        assert_eq!(proxy(&["--image-proxy-port=9050"]), None);
         assert_eq!(
             proxy(&["--image-proxy-host=Proxy.Local"]).as_deref(),
             Some("socks5h://proxy.local:1080")
@@ -761,6 +781,25 @@ mod tests {
                 .as_deref(),
             Some("socks5://User:Pass@Proxy.Local:1080")
         );
+    }
+
+    #[test]
+    fn a_proxy_type_or_port_without_a_proxy_is_not_passed_over() {
+        // 当作没有代理的话，本该走代理的连接就直接连出去了
+        let stranded = [
+            ("--image-proxy-type", "--image-proxy-type=socks", "image-proxy-type = \"socks\""),
+            ("--image-proxy-port", "--image-proxy-port=9050", "image-proxy-port = 9050"),
+        ];
+        for (option, argument, line) in stranded {
+            let said = format!("{option} cannot be used (it needs --image-proxy-host as well)");
+            assert!(refused(&[argument]).starts_with(&said), "{argument}");
+            assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(&said), "{line}");
+
+            // 主机写在哪里都算数；--proxy 给的是整个地址，有它也算有代理
+            parsed_with_config(line, &["--image-proxy-host=10.0.0.1"]).unwrap();
+            parsed(&[argument, "--image-proxy-host=10.0.0.1"]);
+            parsed(&[argument, "--proxy=socks5://127.0.0.1:1080"]);
+        }
     }
 
     #[test]

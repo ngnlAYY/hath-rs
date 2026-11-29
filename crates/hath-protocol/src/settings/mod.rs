@@ -123,25 +123,21 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 应用服务器下发的一条设置。键不区分大小写，连字符与下划线等价。开关与官方客户端一样，
-    /// 不是 true 就算 false。
+    /// 应用服务器下发的一条设置。键不区分大小写，连字符与下划线等价。与官方客户端一样，开关
+    /// 不是 true 就算 false，RPC 服务器的地址里读不懂的跳过。
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
-        self.set(key, value, |value| Ok(value == "true"))
+        self.set(key, value, false)
     }
 
-    /// 应用人写下的一条设置，命令行上的或者配置文件里的。与 apply 只差在开关上：只认 true 和
-    /// false，写成别的多半是写错了。
+    /// 应用人写下的一条设置，命令行上的或者配置文件里的。与 apply 不同的是写错了的不收：开关
+    /// 只认 true 和 false，RPC 服务器的地址个个都得读得懂。
     pub fn apply_strict(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
-        self.set(key, value, parse)
+        self.set(key, value, true)
     }
 
-    /// 应用一条设置；开关的值交给 flag 去读。
-    fn set(
-        &mut self,
-        key: &str,
-        value: &str,
-        flag: fn(&str) -> Result<bool, ApplyError>,
-    ) -> Result<(), ApplyError> {
+    /// 应用一条设置；strict 是说写错了的值不收。
+    fn set(&mut self, key: &str, value: &str, strict: bool) -> Result<(), ApplyError> {
+        let flag = |value: &str| if strict { parse(value) } else { Ok(value == "true") };
         match setting_key(key).as_str() {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
@@ -149,7 +145,15 @@ impl Settings {
                 self.server_time_delta = parse::<i64>(value)?.saturating_sub(unix_now());
             }
             "rpc_server_port" => self.rpc_port = parse(value)?,
-            "rpc_server_ip" => self.rpc_servers = value.split(';').filter_map(ipv4).collect(),
+            "rpc_server_ip" => {
+                let servers = value.split(';').map(ipv4);
+                self.rpc_servers = if strict {
+                    // 跳过写错的，剩下的不够用时客户端就改按域名去找服务器了
+                    servers.collect::<Option<_>>().ok_or(ApplyError::Invalid)?
+                } else {
+                    servers.flatten().collect()
+                };
+            }
             "rpc_path" => self.rpc_path = value.to_owned(),
             "host" => self.host = value.to_owned(),
             "port" => {
@@ -311,6 +315,21 @@ mod tests {
         let mut settings = Settings::default();
         settings.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
         assert_eq!(settings.rpc_servers, [Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)]);
+    }
+
+    #[test]
+    fn rpc_servers_written_by_hand_all_have_to_be_ipv4_addresses() {
+        let mut settings = Settings::default();
+        settings.apply_strict("rpc-server-ip", "1.2.3.4;::ffff:5.6.7.8").unwrap();
+        let written = [Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)];
+        assert_eq!(settings.rpc_servers, written);
+
+        for wrong in ["bogus", "", "1.2.3.4;bogus", "1.2.3.4;", "2001:db8::1", "rpc.example.org"] {
+            let refused = settings.apply_strict("rpc-server-ip", wrong);
+            assert_eq!(refused, Err(ApplyError::Invalid), "{wrong}");
+        }
+        // 写错的那几回什么也没有改
+        assert_eq!(settings.rpc_servers, written);
     }
 
     #[test]
