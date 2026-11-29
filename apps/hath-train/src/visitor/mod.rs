@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use h3::client::SendRequest;
 use h3_quinn::OpenStreams;
-use hath_http::X25519MlKem768;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::unix_now;
 use hath_protocol::sign::sha1_hex;
@@ -18,7 +17,7 @@ use hyper::{Request, StatusCode};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{Endpoint, VarInt};
 use rustls::client::Resumption;
-use rustls::crypto::ring::{cipher_suite, default_provider, kx_group};
+use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::version::{TLS12, TLS13};
@@ -72,13 +71,12 @@ struct Manner {
 /// 各种来法和各自的分量。绝大多数是浏览器：TLS 1.3、后量子的密钥交换、AES-GCM，一个页面上的
 /// 图一张接一张地取，头一张之后都续着会话。其余几种来得少，来几回只为了那几条路不被当成冷的。
 fn manners() -> [Manner; 5] {
-    let hybrid: &'static dyn SupportedKxGroup = &X25519MlKem768;
     let tls13 = Manner {
         name: "TLS 1.3, sessions resumed",
         rounds: 8,
         http3: false,
         version: &TLS13,
-        group: hybrid,
+        group: kx_group::X25519MLKEM768,
         suite: cipher_suite::TLS13_AES_128_GCM_SHA256,
         resumes: true,
     };

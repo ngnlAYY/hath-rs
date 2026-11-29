@@ -3,7 +3,6 @@
 
 mod body;
 mod conditional;
-mod kx;
 mod metrics_access;
 mod proxy_test;
 mod quic;
@@ -40,7 +39,6 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-pub use self::kx::X25519MlKem768;
 pub use self::metrics_access::MetricsAccess;
 use self::relay::Relays;
 pub use self::relay::TEMP_FILE_PREFIX;
@@ -134,7 +132,7 @@ impl Server {
             limits,
             quic,
         } = context;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let certificate = cert::parse(p12, &credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let identity = Arc::new(Identity::new(certificate, sni_strict));

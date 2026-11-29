@@ -38,16 +38,18 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 # 只为了不等磁盘地读页缓存里现成的数据（preadv2 加 RWF_NOWAIT），而且读进没有初始化的缓冲里：
 # rustix 的 preadv2 只收初始化过的。
 libc = "0.2.191"
-# 后量子的密钥交换里 ML-KEM 的那一半：随机数向系统要，用过的私钥抹掉。
-ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"] }
 p12 = "0.6.3"
 parking_lot = "0.12.5"
 prometheus-client = "0.26.0"
-# QUIC：只要 tokio 上的运行时、ring 做的 TLS，和记住发过哪些地址验证令牌的布隆过滤器。
-quinn = { version = "0.11.12", default-features = false, features = ["bloom", "runtime-tokio", "rustls-ring"] }
+# QUIC：只要 tokio 上的运行时、aws-lc 做的 TLS，和记住发过哪些地址验证令牌的布隆过滤器。
+quinn = { version = "0.11.12", default-features = false, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"] }
 # 只为了启动时提高能同时打开的描述符数的上限（setrlimit）。
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
-rustls = { version = "0.23", default-features = false, features = ["brotli", "ring", "std", "tls12", "zlib"] }
+# TLS 里的密码学由 aws-lc 来做：握手里的密钥交换（X25519，和后量子那一组里的 ML-KEM）比 ring 加纯
+# Rust 的 ml-kem 快一倍多。实测（量客户端自己花的 CPU）：续上回会话的小请求少两成，完整握手的少
+# 6%，发大文件不变；经 HTTP/3 发大文件贵 3% 到 8%；程序大 2.5 MB。后量子的 X25519MLKEM768 它
+# 自己就会，用不着 prefer-post-quantum：那只管这一头发起握手时把它排在前面。
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
 sha1 = "0.11.0"
 # 只为了在绑定地址之前把 UDP 套接字拴在网卡上：tokio 的 UdpSocket 开出来就已经绑定了。
 socket2 = { version = "0.6.5", features = ["all"] }
@@ -55,7 +57,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # 配置文件：只要读，用不着 serde 的派生，也用不着往回写。
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.44"
@@ -63,7 +65,7 @@ tracing-subscriber = "0.3.23"
 webpki-roots = "1.0.12"
 
 # 只在测试和训练程序（apps/hath-train）里用到
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.release]
 # 整个程序一起优化。实测（发缓存里的文件，量客户端自己花的 CPU）：小文件、每个请求一次握手，

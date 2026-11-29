@@ -17,7 +17,6 @@
 | `LocalLimits` | 本机自己定的限制：连接数（一共、每个地址）和上行（一共、每条连接）；0 是不限 |
 | `MetricsAccess` | `/metrics` 给谁看：谁也不给；本机和本地网络；出示了口令的请求 |
 | `TEMP_FILE_PREFIX` | 临时文件名的前缀 `proxyfile_`，与官方客户端一致 |
-| `X25519MlKem768` | 后量子的密钥交换组；训练程序扮访客时也要用 |
 
 ## 准入
 
@@ -38,7 +37,7 @@
 
 - 一条连接只答一个请求。对端 10 秒之内不把 TLS 握手做完、不把请求头发完就断开；一条连接最多存在 180 秒，执行 `servercmd` 的最多 1800 秒。
 - TLS 1.2 和 1.3。密码套件由这一头来挑：这台机器算 AES 有硬件帮忙就先 AES，没有就先 ChaCha20；对端最想用 ChaCha20 的话依它。
-- 密钥交换在 ring 会的那几组之外，再加后量子的 X25519MLKEM768（`src/server/kx.rs`，ML-KEM 的那一半用纯 Rust 的 `ml-kem`）。
+- 密钥交换是 aws-lc 会的那几组：X25519、P-256、P-384，和后量子的 X25519MLKEM768。用哪一组依对端的喜好。
 - 对端收得了压缩过的证书就压了再发（brotli、zlib）。
 - 证书是服务器签发的 PKCS#12，口令是客户端密钥。`sni_strict` 时只出示给要对了名字的对端，拿着地址挨个试的扫描器看不到它。
 - HTTP/3（`src/server/quic.rs`）照 hath-rust 的做法来，算是实验性的；开了之后 TCP 那边的响应带 `Alt-Svc` 头，告诉对端 UDP 的哪个端口上也能来要。
@@ -92,7 +91,7 @@
 | `src/limits/` | `LocalLimits` |
 | `src/throttle/` | 一份正文要过哪几道限速，一份数据该有多大 |
 | `src/server/mod.rs` | `Server` 与 `Context`：接受连接，服务一条连接 |
-| `src/server/tls.rs`、`kx.rs` | TLS 握手用的配置；X25519MLKEM768 |
+| `src/server/tls.rs` | TLS 握手用的配置 |
 | `src/server/quic.rs`、`udp.rs` | HTTP/3；发出去的包留得住 DSCP 标记的 UDP 套接字 |
 | `src/server/response.rs`、`conditional.rs` | 一个请求该得到什么响应；条件请求与范围请求 |
 | `src/server/body.rs`、`source.rs` | 响应的正文；流式正文的来源（缓存里的文件、正在下载的文件、随机数据） |

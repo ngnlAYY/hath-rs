@@ -1,5 +1,5 @@
 //! 训练时客户端出示的证书。真的服务器发下来的证书是 RSA-2048 的密钥，握手里最费工夫的就是拿它
-//! 签名，所以训练也得用 RSA 的。ring 不会生成 RSA 密钥，这里就带着一把现成的。
+//! 签名，所以训练也得用 RSA 的。这里带着一把现成的，不必每回训练都现生成一把。
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -58,7 +58,7 @@ pub(crate) fn issue(password: &str) -> Result<Identity, Failure> {
 #[cfg(test)]
 mod tests {
     use rustls::SignatureAlgorithm;
-    use rustls::crypto::ring::sign::any_supported_type;
+    use rustls::crypto::aws_lc_rs::sign::any_supported_type;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     use super::*;

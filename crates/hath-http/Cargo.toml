@@ -20,7 +20,6 @@ hath-throttle.workspace = true
 httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-ml-kem.workspace = true
 p12.workspace = true
 parking_lot.workspace = true
 quinn.workspace = true

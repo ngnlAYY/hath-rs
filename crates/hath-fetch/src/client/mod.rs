@@ -19,6 +19,8 @@ use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, LOCATION, USER_AGENT};
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -223,8 +225,13 @@ impl Fetcher {
         proxy: Option<&str>,
         local: Local,
     ) -> Result<Self, FetchError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ClientConfig::builder_with_provider(provider)
+        // 密钥交换只报这三组。aws-lc 还会后量子的 X25519MLKEM768，这里不报：报了它、头一个包里
+        // 又不带它的那一份，偏好它的服务器会叫这边重新来过，握手多一个来回
+        let provider = CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1, SECP384R1],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let tls = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
@@ -426,7 +433,7 @@ mod tests {
         let key = PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der());
         let mut roots = RootCertStore::empty();
         roots.add(certificate.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

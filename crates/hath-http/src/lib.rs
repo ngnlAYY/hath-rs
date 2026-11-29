@@ -10,4 +10,4 @@ mod server;
 mod throttle;
 
 pub use limits::LocalLimits;
-pub use server::{Context, MetricsAccess, Server, TEMP_FILE_PREFIX, X25519MlKem768};
+pub use server::{Context, MetricsAccess, Server, TEMP_FILE_PREFIX};

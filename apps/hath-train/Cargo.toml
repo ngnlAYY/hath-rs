@@ -12,7 +12,6 @@ base64.workspace = true
 fastrand.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
-hath-http.workspace = true
 hath-protocol.workspace = true
 hyper.workspace = true
 p12.workspace = true

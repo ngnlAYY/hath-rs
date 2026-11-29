@@ -8,7 +8,7 @@ use std::io;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
-use rustls::crypto::ring::cipher_suite::{
+use rustls::crypto::aws_lc_rs::cipher_suite::{
     TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
@@ -21,8 +21,6 @@ use rustls::{CipherSuite, ServerConfig, SupportedCipherSuite};
 use tokio::net::TcpStream;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
-
-use super::kx::X25519MlKem768;
 
 /// 用 ChaCha20 的密码套件。
 const CHACHA: [CipherSuite; 3] = [
@@ -72,12 +70,10 @@ pub(super) fn hardware_aes() -> bool {
     false
 }
 
-/// 握手用的各样算法：密码套件照 cipher_suites 的先后；密钥交换在 ring 会的那几组之外，再加上
-/// 后量子的一组。用哪一组依对端的喜好，这边的先后不起作用。
+/// 握手用的各样算法：密码套件照 cipher_suites 的先后；密钥交换是 aws-lc 会的那几组，后量子的
+/// X25519MLKEM768 在里面。用哪一组依对端的喜好，这边的先后不起作用。
 fn provider(cipher_suites: Vec<SupportedCipherSuite>) -> CryptoProvider {
-    let mut provider = CryptoProvider { cipher_suites, ..rustls::crypto::ring::default_provider() };
-    provider.kx_groups.insert(0, &X25519MlKem768);
-    provider
+    CryptoProvider { cipher_suites, ..rustls::crypto::aws_lc_rs::default_provider() }
 }
 
 /// QUIC 握手时，服务这边替回头客存着这么多个会话，与 hath-rust 一样。
@@ -121,7 +117,7 @@ impl Tls {
     ) -> io::Result<Self> {
         // 会话靠票据恢复，状态由客户端带着，服务这边一个也不存：存的话只记得住最近的几百个，
         // 来的人一多，回头客就都得从头握手。两份配置共用一个发票据的，哪一份发的票据都认
-        let ticketer = rustls::crypto::ring::Ticketer::new().map_err(io::Error::other)?;
+        let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(io::Error::other)?;
         let config = |cipher_suites| -> io::Result<Arc<ServerConfig>> {
             let mut config = ServerConfig::builder_with_provider(Arc::new(provider(cipher_suites)))
                 .with_safe_default_protocol_versions()
@@ -161,6 +157,7 @@ impl Tls {
 
 #[cfg(test)]
 mod tests {
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
     use rustls::sign::CertifiedKey;
     use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConnection};
@@ -172,7 +169,7 @@ mod tests {
     fn identity() -> (Arc<Identity>, CertificateDer<'static>) {
         let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
         let key = PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let certificate = issued.cert.der().clone();
         let key = CertifiedKey::from_der(vec![certificate.clone()], key, &provider).unwrap();
         let identity = Identity::new(Issued { key: Arc::new(key), not_after: 0 }, false);
@@ -192,8 +189,8 @@ mod tests {
         let mut roots = RootCertStore::empty();
         roots.add(trusted).unwrap();
         let provider = CryptoProvider {
-            kx_groups: vec![&X25519MlKem768],
-            ..rustls::crypto::ring::default_provider()
+            kx_groups: vec![X25519MLKEM768],
+            ..rustls::crypto::aws_lc_rs::default_provider()
         };
         let client = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
@@ -220,7 +217,7 @@ mod tests {
     fn agreed(tls: &Tls, offered: &[SupportedCipherSuite]) -> CipherSuite {
         let provider = CryptoProvider {
             cipher_suites: offered.to_vec(),
-            ..rustls::crypto::ring::default_provider()
+            ..rustls::crypto::aws_lc_rs::default_provider()
         };
         let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()

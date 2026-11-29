@@ -140,7 +140,7 @@ fn covers(pattern: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use rustls::crypto::ring::default_provider;
+    use rustls::crypto::aws_lc_rs::default_provider;
 
     use super::*;
 
