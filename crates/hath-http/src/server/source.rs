@@ -40,6 +40,9 @@ pub(crate) async fn send_file(
     let mut remaining = span.end - span.start;
     while remaining > 0 {
         let length = next_length(remaining, sink.chunk_size());
+        let Some(turn) = sink.turn(length).await else {
+            return;
+        };
         let chunk = match read_chunk(handle, span.end - remaining, length).await {
             Ok((returned, chunk)) => {
                 handle = returned;
@@ -54,9 +57,7 @@ pub(crate) async fn send_file(
             digest.update(&chunk);
         }
         remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
-        if !sink.send(chunk.into()).await {
-            return;
-        }
+        turn.send(chunk.into());
     }
     if digest.is_some_and(|digest| digest.finalize()[..] != file.hash()[..]) {
         warn!(
@@ -93,15 +94,17 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
             _ => return,
         };
         while sent < available {
-            let mut chunk = vec![0; next_length(available - sent, sink.chunk_size())];
+            let size = next_length(available - sent, sink.chunk_size());
+            let Some(turn) = sink.turn(size).await else {
+                return;
+            };
+            let mut chunk = vec![0; size];
             if let Err(error) = read_at(&handle, sent, &mut chunk).await {
                 warn!("Could not read back a file that is being fetched from upstream: {error}");
                 return;
             }
             sent += u64::try_from(chunk.len()).unwrap_or(length);
-            if !sink.send(chunk.into()).await {
-                return;
-            }
+            turn.send(chunk.into());
         }
     }
 }
@@ -126,16 +129,18 @@ pub(crate) async fn send_random(sink: Sink, length: u64) {
     let mut remaining = length;
     while remaining > 0 {
         let chunk = noise.slice(..next_length(remaining, sink.chunk_size()));
-        remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
-        if !sink.send(chunk).await {
+        let Some(turn) = sink.turn(chunk.len()).await else {
             return;
-        }
+        };
+        remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
+        turn.send(chunk);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
 
     use hath_protocol::settings::Settings;
     use hath_protocol::sign::sha1_hex;
@@ -206,6 +211,34 @@ mod tests {
         let (dir, cache, file) = cache_with(&claimed, &actual);
         assert_eq!(deliver(&cache, file, true, 1).await.len(), MAX_CHUNK);
         assert!(file.local_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn a_chunk_is_not_read_before_its_turn_has_come() {
+        let content = "a".repeat(2 * MAX_CHUNK);
+        let (dir, cache, file) = cache_with(&content, &content);
+        let (handle, _) = cache.open_file(&file).unwrap().unwrap();
+        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let span = 0..u64::from(file.size());
+        let sending = tokio::spawn(send_file(sink, handle, file, span, false, cache.clone()));
+
+        // 对端先不收：第一块进了通道就没有地方了，第二块还轮不上
+        while receiver.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 这时候把文件的后一半换掉：第二块要是已经读在手里了，送出去的就还是原来的内容
+        let mut on_disk =
+            fs::OpenOptions::new().write(true).open(file.local_path(dir.path())).unwrap();
+        on_disk.seek(SeekFrom::Start(u64::try_from(MAX_CHUNK).unwrap())).unwrap();
+        on_disk.write_all("b".repeat(MAX_CHUNK).as_bytes()).unwrap();
+
+        let mut received = Vec::new();
+        while let Some(chunk) = receiver.recv().await {
+            received.extend_from_slice(&chunk);
+        }
+        sending.await.unwrap();
+        assert_eq!(received, ["a".repeat(MAX_CHUNK), "b".repeat(MAX_CHUNK)].concat().as_bytes());
     }
 
     #[tokio::test]

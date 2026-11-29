@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use super::Session;
 use crate::throttle::{self, MAX_CHUNK};
 
-/// 一块数据这么久还送不出去，就认定对端不再读了。
+/// 一块数据这么久还轮不上送，就认定对端不再读了。
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) enum Body {
@@ -127,19 +127,20 @@ impl Sink {
         self.throttle.as_deref().map_or(MAX_CHUNK, throttle::chunk_size)
     }
 
-    /// 送出一块数据。返回 false 表示连接已经没了，或者对端太久不读，不用再送。
-    pub(crate) async fn send(&self, chunk: Bytes) -> bool {
-        let delivery = async {
+    /// 等到轮得上送 length 个字节的一块数据：限速放行了，连接那边也腾出了地方。数据等轮到了再去
+    /// 读，等着的时候手里就不必攥着它。返回 None 表示连接已经没了，或者对端太久不读，不用再送。
+    pub(crate) async fn turn(&self, length: usize) -> Option<mpsc::Permit<'_, Bytes>> {
+        let waiting = async {
             if let Some(throttle) = &self.throttle {
-                throttle.acquire(chunk.len()).await;
+                throttle.acquire(length).await;
             }
-            self.chunks.send(chunk).await.is_ok()
+            self.chunks.reserve().await.ok()
         };
-        match tokio::time::timeout(STALL_TIMEOUT, delivery).await {
-            Ok(delivered) => delivered,
+        match tokio::time::timeout(STALL_TIMEOUT, waiting).await {
+            Ok(turn) => turn,
             Err(_) => {
                 self.session.stalled.notify_one();
-                false
+                None
             }
         }
     }
@@ -186,7 +187,7 @@ mod tests {
         let mut body = Accounted::new(Body::Stream(chunks), since, metrics.clone());
 
         for chunk in ["first", "second"] {
-            assert!(sink.send(Bytes::from_static(chunk.as_bytes())).await);
+            sink.turn(chunk.len()).await.unwrap().send(Bytes::from_static(chunk.as_bytes()));
             let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
             assert_eq!(frame.unwrap().unwrap().into_data().unwrap(), chunk);
         }
@@ -203,8 +204,8 @@ mod tests {
         let (sink, _unread) = channel(None, session.clone());
         let start = Instant::now();
 
-        assert!(sink.send(Bytes::from_static(b"buffered")).await);
-        assert!(!sink.send(Bytes::from_static(b"stuck")).await);
+        sink.turn(8).await.unwrap().send(Bytes::from_static(b"buffered"));
+        assert!(sink.turn(5).await.is_none());
         assert_eq!(start.elapsed(), STALL_TIMEOUT);
         session.stalled.notified().await;
     }
@@ -215,7 +216,7 @@ mod tests {
         drop(receiver);
         let start = Instant::now();
 
-        assert!(!sink.send(Bytes::from_static(b"late")).await);
+        assert!(sink.turn(4).await.is_none());
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
@@ -227,9 +228,9 @@ mod tests {
         tokio::spawn(async move { while receiver.recv().await.is_some() {} });
         let start = Instant::now();
 
-        assert!(sink.send(Bytes::from(vec![0; 2000])).await);
+        sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
         assert_eq!(start.elapsed(), Duration::ZERO);
-        assert!(sink.send(Bytes::from(vec![0; 2000])).await);
+        sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
         assert_eq!(start.elapsed(), Duration::from_millis(20));
     }
 }
