@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use hath_fetch::{FetchError, Fetcher, Limits};
 use hath_metrics::Metrics;
 use hath_protocol::settings::Settings;
 use hath_throttle::Throttle;
 use parking_lot::RwLock;
-use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
@@ -166,7 +166,7 @@ impl Transfers {
             return Err(Failure::TooLarge(incoming.length()));
         }
         let mut output = tokio::fs::File::create(path).await?;
-        let mut digest = Sha1::new();
+        let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         while let Some(chunk) = incoming.chunk().await? {
             output.write_all(&chunk).await?;
             digest.update(&chunk);
@@ -179,7 +179,7 @@ impl Transfers {
         // 内容先落盘，调用的那一边才把它改成正式的名字：不然断电之后，画廊里会留下一个名字对、
         // 内容却没写全的文件
         output.sync_all().await?;
-        Ok(hex::encode(digest.finalize()))
+        Ok(hex::encode(digest.finish()))
     }
 }
 
@@ -207,7 +207,7 @@ pub(super) async fn on_disk(dir: &Path, file: &GalleryFile) -> bool {
 async fn sha1_of(path: PathBuf) -> io::Result<String> {
     let hashing = tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::open(path)?;
-        let mut digest = Sha1::new();
+        let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         let mut buffer = vec![0; 64 * 1024];
         loop {
             let read = file.read(&mut buffer)?;
@@ -216,7 +216,7 @@ async fn sha1_of(path: PathBuf) -> io::Result<String> {
             }
             digest.update(&buffer[..read]);
         }
-        Ok(hex::encode(digest.finalize()))
+        Ok(hex::encode(digest.finish()))
     });
     hashing.await.unwrap_or_else(|error| Err(io::Error::other(error)))
 }

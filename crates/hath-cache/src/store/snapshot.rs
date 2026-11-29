@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use sha1::{Digest, Sha1};
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
 use super::{LRU_SLOTS, Tally};
 
@@ -38,8 +38,8 @@ impl Snapshot {
         for slot in &self.lru {
             bytes.extend(slot.to_le_bytes());
         }
-        let digest = Sha1::digest(&bytes);
-        bytes.extend(digest);
+        let digest = digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes);
+        bytes.extend_from_slice(digest.as_ref());
         // 先写在旁边、落了盘再改名：写到一半断了电的话，原来那一份还在
         let partial = path.with_extension("part");
         let mut file = File::create(&partial)?;
@@ -60,8 +60,8 @@ impl Snapshot {
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
-        let (body, digest) = bytes.split_at_checked(bytes.len().checked_sub(DIGEST_LENGTH)?)?;
-        if Sha1::digest(body)[..] != *digest {
+        let (body, expected) = bytes.split_at_checked(bytes.len().checked_sub(DIGEST_LENGTH)?)?;
+        if digest(&SHA1_FOR_LEGACY_USE_ONLY, body).as_ref() != expected {
             return None;
         }
         let mut rest = body.strip_prefix(MAGIC)?;

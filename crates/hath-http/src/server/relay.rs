@@ -7,12 +7,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use hath_fetch::{FetchError, Incoming, Limits};
 use hath_metrics::Metrics;
 use hath_protocol::hvfile::HvFile;
 use hyper::StatusCode;
 use parking_lot::Mutex;
-use sha1::{Digest, Sha1};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -267,7 +267,7 @@ impl Job {
         let (progress, watching) = watch::channel(0);
         let transfer = Transfer {
             writer: tokio::fs::File::from_std(writer),
-            digest: Sha1::new(),
+            digest: Context::new(&SHA1_FOR_LEGACY_USE_ONLY),
             written: 0,
             progress,
         };
@@ -296,7 +296,7 @@ impl Job {
             );
             return;
         }
-        if digest.finalize()[..] != file.hash()[..] {
+        if digest.finish().as_ref() != file.hash() {
             debug!("Proxy-downloaded file {file} is corrupt, and will not be stored.");
             return;
         }
@@ -338,7 +338,7 @@ impl Job {
 /// 下载的进展：写到哪里了，写下的内容的摘要是多少。
 struct Transfer {
     writer: tokio::fs::File,
-    digest: Sha1,
+    digest: Context,
     written: u64,
     progress: watch::Sender<u64>,
 }
@@ -367,7 +367,7 @@ impl Transfer {
     }
 
     /// 结束下载，得到写下的字节数和内容的摘要。进度通道随之关闭，读的那一边不会再空等。
-    fn finish(self) -> (u64, Sha1) {
+    fn finish(self) -> (u64, Context) {
         (self.written, self.digest)
     }
 }

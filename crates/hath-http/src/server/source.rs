@@ -6,11 +6,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
 use hyper::body::Bytes;
 use parking_lot::Mutex;
-use sha1::{Digest, Sha1};
 use tracing::warn;
 
 use super::blocking;
@@ -36,7 +36,7 @@ pub(crate) async fn send_file(
     verify: bool,
     cache: Arc<Cache>,
 ) {
-    let mut digest = verify.then(Sha1::new);
+    let mut digest = verify.then(|| Context::new(&SHA1_FOR_LEGACY_USE_ONLY));
     let mut remaining = span.end - span.start;
     while remaining > 0 {
         let length = next_length(remaining, sink.chunk_size());
@@ -59,7 +59,7 @@ pub(crate) async fn send_file(
         remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
         turn.send(chunk.into());
     }
-    if digest.is_some_and(|digest| digest.finalize()[..] != file.hash()[..]) {
+    if digest.is_some_and(|digest| digest.finish().as_ref() != file.hash()) {
         warn!(
             "{file} turned out to be corrupt while it was being sent; deleting it from the cache."
         );

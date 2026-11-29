@@ -8,10 +8,10 @@ use std::path::Path;
 use std::thread;
 use std::time::SystemTime;
 
+use aws_lc_rs::digest::{Context, Digest, SHA1_FOR_LEGACY_USE_ONLY};
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::Settings;
 use parking_lot::Mutex;
-use sha1::{Digest, Sha1};
 use tracing::{debug, info, warn};
 
 use super::{Cache, LRU_WINDOW, read_dir};
@@ -155,20 +155,20 @@ impl Cache {
         };
         let intact = u64::from(file.size()) == len
             && settings.is_static_range(&file)
-            && (!settings.verify_cache || sha1_file(path)? == *file.hash());
+            && (!settings.verify_cache || sha1_file(path)?.as_ref() == file.hash());
         Ok(intact.then_some(file))
     }
 }
 
 /// 文件内容的 SHA-1。
-fn sha1_file(path: &Path) -> io::Result<[u8; 20]> {
+fn sha1_file(path: &Path) -> io::Result<Digest> {
     let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
+    let mut hasher = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
-            return Ok(hasher.finalize().into());
+            return Ok(hasher.finish());
         }
         hasher.update(&buffer[..read]);
     }

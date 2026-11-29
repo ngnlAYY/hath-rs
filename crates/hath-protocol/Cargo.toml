@@ -8,8 +8,8 @@ license.workspace = true
 description = "The parts of the Hentai@Home protocol that involve no I/O"
 
 [dependencies]
+aws-lc-rs.workspace = true
 hex.workspace = true
-sha1.workspace = true
 subtle.workspace = true
 
 [lints]

@@ -380,7 +380,7 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
 mod tests {
     use std::io::Read;
 
-    use sha1::{Digest, Sha1};
+    use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
     use super::prune::{DAY, PRUNE_HEADROOM, prune_window};
     use super::*;
@@ -398,7 +398,7 @@ mod tests {
 
     /// 在缓存目录里按规范的位置写一个内容为 content 的文件，mtime 设为 age 之前。
     fn store(dir: &Path, content: &[u8], age: Duration) -> HvFile {
-        let hash = hex::encode(Sha1::digest(content));
+        let hash = hex::encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, content));
         let file = HvFile::parse(&format!("{hash}-{}-jpg", content.len())).unwrap();
         let path = file.local_path(dir);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -861,7 +861,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let temp_dir = tempfile::tempdir().unwrap();
         let content = b"downloaded";
-        let hash = hex::encode(Sha1::digest(content));
+        let hash = hex::encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, content));
         let file = HvFile::parse(&format!("{hash}-{}-png", content.len())).unwrap();
         let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
 

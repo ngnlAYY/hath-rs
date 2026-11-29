@@ -8,6 +8,7 @@ license.workspace = true
 description = "Gallery downloader of the Hentai@Home client"
 
 [dependencies]
+aws-lc-rs.workspace = true
 fs4.workspace = true
 hath-fetch.workspace = true
 hath-metrics.workspace = true
@@ -16,7 +17,6 @@ hath-rpc.workspace = true
 hath-throttle.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
-sha1.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 tracing.workspace = true
 

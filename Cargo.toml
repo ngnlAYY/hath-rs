@@ -25,6 +25,10 @@ hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
 hath-throttle = { path = "crates/hath-throttle" }
 
+# 只用它算 SHA-1；TLS 那边的密码学也是它（见 rustls）。在没有 SHA 指令的 CPU 上它比纯 Rust 的 sha1
+# 快，实测：带 --verify-cache 启动时核对整个缓存，CPU 和时间都少 45%；向上游取文件 CPU 少 13%。
+# 有 SHA 指令的 CPU 上没有量过。
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 bytes = "1"
 fastrand = "2.5.0"
@@ -50,7 +54,6 @@ rustix = { version = "1.1.6", default-features = false, features = ["process", "
 # 6%，发大文件不变；经 HTTP/3 发大文件贵 3% 到 8%；程序大 2.5 MB。后量子的 X25519MLKEM768 它
 # 自己就会，用不着 prefer-post-quantum：那只管这一头发起握手时把它排在前面。
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
-sha1 = "0.11.0"
 # 只为了在绑定地址之前把 UDP 套接字拴在网卡上：tokio 的 UdpSocket 开出来就已经绑定了。
 socket2 = { version = "0.6.5", features = ["all"] }
 # 比较口令：花的时间不随对上了几个字符而变。

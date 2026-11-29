@@ -1,6 +1,6 @@
 //! 客户端密钥参与的 SHA-1 签名。每一种格式都必须与官方客户端逐字节一致。
 
-use sha1::{Digest, Sha1};
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use subtle::ConstantTimeEq;
 
 use crate::CLIENT_BUILD;
@@ -19,7 +19,7 @@ pub(crate) fn same_signature(presented: &str, expected: &str) -> bool {
 
 /// 小写十六进制的 SHA-1。
 pub fn sha1_hex(data: &str) -> String {
-    hex::encode(Sha1::digest(data.as_bytes()))
+    hex::encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, data.as_bytes()))
 }
 
 /// 客户端身份：ID 和 20 位字母数字密钥。

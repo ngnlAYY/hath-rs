@@ -8,9 +8,9 @@ license.workspace = true
 description = "On-disk file cache of the Hentai@Home client"
 
 [dependencies]
+aws-lc-rs.workspace = true
 hath-protocol.workspace = true
 parking_lot.workspace = true
-sha1.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
