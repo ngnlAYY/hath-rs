@@ -9,8 +9,8 @@ use std::time::Duration;
 use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
 use hyper::body::Bytes;
+use parking_lot::Mutex;
 use sha1::{Digest, Sha1};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::warn;
 
 use super::blocking;
@@ -69,17 +69,27 @@ pub(crate) async fn send_file(
     }
 }
 
-/// 在阻塞线程池里从 handle 的 offset 处读出 length 个字节，直接读进要送出去的那一块里，读完把
-/// 句柄交回来。经 tokio 的文件来读的话，每条连接打开的文件自己还要留一份同样大的缓冲，数据
-/// 也要多拷一遍。
+/// 在阻塞线程池里从 handle 的 offset 处读出 length 个字节，读完把句柄交回来。
 async fn read_chunk(mut handle: File, offset: u64, length: usize) -> io::Result<(File, Vec<u8>)> {
     blocking(move || {
-        let mut chunk = vec![0; length];
-        handle.seek(SeekFrom::Start(offset))?;
-        handle.read_exact(&mut chunk)?;
+        let chunk = read_at(&mut handle, offset, length)?;
         Ok((handle, chunk))
     })
     .await
+}
+
+/// 从 handle 的 offset 处读出 length 个字节，直接读进要送出去的那一块里。经 tokio 的文件来读
+/// 的话，每个打开的文件自己还要留一份同样大的缓冲，数据多拷一遍，定位和读也各要进一趟阻塞
+/// 线程池。
+fn read_at(handle: &mut File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    // 读进还没有初始化的容量里：先清零再盖掉是白花一遍工夫
+    let mut chunk = Vec::with_capacity(length);
+    handle.seek(SeekFrom::Start(offset))?;
+    let wanted = u64::try_from(length).unwrap_or(u64::MAX);
+    if handle.by_ref().take(wanted).read_to_end(&mut chunk)? != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(chunk)
 }
 
 /// 把正在从上游下载的文件转给请求方：下载任务写到哪里，就送到哪里。
@@ -98,27 +108,26 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
             let Some(turn) = sink.turn(size).await else {
                 return;
             };
-            let mut chunk = vec![0; size];
-            if let Err(error) = read_at(&handle, sent, &mut chunk).await {
-                warn!("Could not read back a file that is being fetched from upstream: {error}");
-                return;
-            }
+            let chunk = match read_shared(&handle, sent, size).await {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    warn!(
+                        "Could not read back a file that is being fetched from upstream: {error}"
+                    );
+                    return;
+                }
+            };
             sent += u64::try_from(chunk.len()).unwrap_or(length);
             turn.send(chunk.into());
         }
     }
 }
 
-/// 从文件的 offset 处起把 chunk 读满。句柄是几个请求共用的，谁读都得先定位。
-async fn read_at(
-    handle: &tokio::sync::Mutex<tokio::fs::File>,
-    offset: u64,
-    chunk: &mut [u8],
-) -> io::Result<()> {
-    let mut handle = handle.lock().await;
-    handle.seek(SeekFrom::Start(offset)).await?;
-    handle.read_exact(chunk).await?;
-    Ok(())
+/// 在阻塞线程池里从几个请求共用的 handle 的 offset 处读出 length 个字节。定位和读之间不能让
+/// 别的请求插进来，所以拿着锁做。
+async fn read_shared(handle: &Arc<Mutex<File>>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    let handle = handle.clone();
+    blocking(move || read_at(&mut handle.lock(), offset, length)).await
 }
 
 /// 送出 length 个字节的随机数据。
@@ -181,6 +190,21 @@ mod tests {
         drop(receiver);
         sending.await.unwrap();
         received
+    }
+
+    #[test]
+    fn a_span_is_read_from_where_it_starts_and_a_file_that_ends_early_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "0123456789").unwrap();
+        let mut handle = File::open(&path).unwrap();
+
+        assert_eq!(read_at(&mut handle, 3, 4).unwrap(), b"3456");
+        // 不是接着上一回读到的地方：每一回都从说的那个位置起
+        assert_eq!(read_at(&mut handle, 0, 10).unwrap(), b"0123456789");
+        assert_eq!(read_at(&mut handle, 10, 0).unwrap(), b"");
+        let error = read_at(&mut handle, 8, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]

@@ -36,8 +36,8 @@ const ATTEMPTS: usize = 3;
 #[derive(Clone)]
 pub(crate) struct Relayed {
     /// 下载任务正在写的那个临时文件。要这个文件的各个请求共用这一个句柄，所以谁读都得
-    /// 先定位。
-    pub(crate) handle: Arc<tokio::sync::Mutex<tokio::fs::File>>,
+    /// 拿着锁、先定位。
+    pub(crate) handle: Arc<Mutex<std::fs::File>>,
     /// 已经写进临时文件的字节数。下载任务结束时通道关闭：那时还没收全，就是下载失败了。
     pub(crate) progress: watch::Receiver<u64>,
 }
@@ -271,7 +271,7 @@ impl Job {
             written: 0,
             progress,
         };
-        let handle = Arc::new(tokio::sync::Mutex::new(tokio::fs::File::from_std(reader)));
+        let handle = Arc::new(Mutex::new(reader));
         Ok((Relayed { handle, progress: watching }, temp, transfer))
     }
 
