@@ -31,8 +31,6 @@ pub(crate) struct Service {
     endpoint: Endpoint,
     /// 跟它说话时本机的这一头。
     origin: Origin,
-    /// 本机跟路由器说话用的地址：端口就转给它。
-    client: Ipv4Addr,
     /// 这台路由器只肯做不过期的映射。
     permanent: bool,
 }
@@ -83,12 +81,9 @@ async fn open_at(
         }
         Err(error) => return Err(format!("could not read the description of {host}: {error}")),
     };
-    let client = local_address(origin, host)
-        .await
-        .map_err(|error| format!("no route to {host}: {error}"))?;
     let mut failure = format!("the device at {} does not map ports", host.ip());
     for endpoint in description::endpoints(&description, host, path) {
-        let mut service = Service { endpoint, origin, client, permanent: false };
+        let mut service = Service { endpoint, origin, permanent: false };
         match service.map(protocol, port, lifetime).await {
             Ok(()) => return Ok(service),
             Err(reason) => failure = reason,
@@ -114,22 +109,27 @@ impl Service {
         *self.endpoint.host.ip()
     }
 
-    /// 建立转发；已经有了就是续期。
+    /// 建立转发；已经有了就是续期。端口转给本机此刻跟路由器说话用的地址：每一回都现问，续期的
+    /// 时候它可能已经不是建立时的那一个了（比如 DHCP 另给了一个）。
     pub(crate) async fn map(
         &mut self,
         protocol: Protocol,
         port: u16,
         lifetime: u32,
     ) -> Result<(), String> {
+        let host = self.endpoint.host;
+        let client = local_address(self.origin, host)
+            .await
+            .map_err(|error| format!("no route to {host}: {error}"))?;
         let lease = if self.permanent { 0 } else { lifetime };
-        let added = match self.add(protocol, port, lease).await {
+        let added = match self.add(protocol, port, lease, client).await {
             Err(Fault { code: Some(ONLY_PERMANENT), .. }) if !self.permanent => {
                 info!(
                     "The router at {} only keeps port mappings that never expire; this one stays behind if the client is killed",
                     self.router()
                 );
                 self.permanent = true;
-                self.add(protocol, port, 0).await
+                self.add(protocol, port, 0, client).await
             }
             added => added,
         };
@@ -144,11 +144,16 @@ impl Service {
         self.invoke("DeletePortMapping", &arguments).await.map_err(|fault| fault.reason)
     }
 
-    /// 请路由器记下这条转发；lease 是租期的秒数，0 表示不过期。
-    async fn add(&self, protocol: Protocol, port: u16, lease: u32) -> Result<(), Fault> {
+    /// 请路由器记下这条转发，转给本机的地址 client；lease 是租期的秒数，0 表示不过期。
+    async fn add(
+        &self,
+        protocol: Protocol,
+        port: u16,
+        lease: u32,
+        client: Ipv4Addr,
+    ) -> Result<(), Fault> {
         let arguments = format!(
-            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
-            self.client
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>"
         );
         self.invoke("AddPortMapping", &arguments).await
     }
