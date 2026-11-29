@@ -62,7 +62,7 @@ impl Seats {
         if taken.total >= self.total {
             if let Some(unsaid) = self.full.lock().due(now) {
                 warn!(
-                    "Refusing a connection from {ip}: {} are open, as many as --limit-connections allows.{}",
+                    "Refusing a connection from {ip}: --limit-connections={} is reached.{}",
                     self.total,
                     more(unsaid)
                 );
@@ -73,7 +73,7 @@ impl Seats {
         if held >= self.per_address {
             if let Some(unsaid) = self.greedy.lock().due(now) {
                 warn!(
-                    "Refusing a connection from {ip}: it has {} open, as many as --limit-connections-per-address allows.{}",
+                    "Refusing a connection from {ip}: --limit-connections-per-address={} is reached for it.{}",
                     self.per_address,
                     more(unsaid)
                 );

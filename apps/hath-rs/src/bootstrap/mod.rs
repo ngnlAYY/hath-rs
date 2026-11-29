@@ -23,7 +23,7 @@ use std::time::Duration;
 use hath_cache::Cache;
 use hath_fetch::Fetcher;
 use hath_gallery::Downloader;
-use hath_http::{Context, LocalLimits, Server};
+use hath_http::{Context, Server};
 use hath_metrics::Metrics;
 use hath_nat::Forward;
 use hath_protocol::settings::Settings;
@@ -272,7 +272,7 @@ impl Client {
             sni_strict: options.sni_strict,
             metrics: metrics.clone(),
             metrics_access: options.metrics_access(),
-            limits: LocalLimits::default(),
+            limits: options.limits,
             quic,
         };
         let server = Server::start(listener, &p12, context)
@@ -290,6 +290,12 @@ impl Client {
                 None => "this machine and private addresses",
             };
             info!("Metrics endpoint enabled at '/metrics' for {readers}");
+        }
+        let limits = options.limits_set();
+        if !limits.is_empty() {
+            let limits: Vec<_> =
+                limits.iter().map(|(name, limit)| format!("{name}={limit}")).collect();
+            info!("Limits of this machine's own, besides the server's: {}", limits.join(", "));
         }
 
         if let Some(mapping) = &mapping {

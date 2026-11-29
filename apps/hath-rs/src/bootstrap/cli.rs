@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use super::config;
 use hath_fetch::Local;
-use hath_http::MetricsAccess;
+use hath_http::{LocalLimits, MetricsAccess};
 use hath_nat::{ForwardConfig, HoleConfig, Protocol};
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 
@@ -64,6 +64,8 @@ pub(crate) struct Options {
     pub metrics_token: Option<String>,
     /// 在同号的 UDP 端口上也用 HTTP/3 答复。
     pub enable_h3: bool,
+    /// 本机自己定的连接数和上行速度的限制。
+    pub limits: LocalLimits,
     /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
     pub rescan_cache: bool,
     /// 要核对缓存文件的内容时也不等，放到后台去做。
@@ -104,6 +106,7 @@ impl Default for Options {
             enable_metrics: false,
             metrics_token: None,
             enable_h3: false,
+            limits: LocalLimits::default(),
             rescan_cache: false,
             force_background_scan: false,
             nat_forward: false,
@@ -150,6 +153,12 @@ impl Options {
             "enable_metrics" => self.enable_metrics = typed(value)?,
             "metrics_token" => self.metrics_token = Some(value.to_owned()),
             "enable_h3" => self.enable_h3 = typed(value)?,
+            "limit_connections" => self.limits.connections = typed(value)?,
+            "limit_connections_per_address" => {
+                self.limits.connections_per_address = typed(value)?;
+            }
+            "limit_upload" => self.limits.upload = typed(value)?,
+            "limit_upload_per_connection" => self.limits.upload_per_connection = typed(value)?,
             "rescan_cache" => self.rescan_cache = typed(value)?,
             "force_background_scan" => self.force_background_scan = typed(value)?,
             "dscp" => {
@@ -237,6 +246,17 @@ impl Options {
                 "it has to be at least {MIN_METRICS_TOKEN_LENGTH} characters, all of them visible ASCII"
             )
         })
+    }
+
+    /// 本机的几项限制里定了的那些：命令行上叫什么，定的是多少。
+    pub(super) fn limits_set(&self) -> Vec<(&'static str, u64)> {
+        let limits = [
+            ("--limit-connections", self.limits.connections),
+            ("--limit-connections-per-address", self.limits.connections_per_address),
+            ("--limit-upload", self.limits.upload),
+            ("--limit-upload-per-connection", self.limits.upload_per_connection),
+        ];
+        limits.into_iter().filter(|&(_, limit)| limit > 0).collect()
     }
 
     /// 监听的套接字和向外的连接在本机的这一头。
@@ -411,6 +431,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
     if let Some(reason) = options.unusable_metrics_token() {
         return Err(refusal("--metrics-token", &reason));
     }
+    // 不查来路的话每个地址都当作服务器，而服务器不受本机这几项限制：定了也管不着谁
+    if settings.disable_ip_origin_check
+        && let Some(&(limit, _)) = options.limits_set().first()
+    {
+        let reason = "with --disable-ip-origin-check every address counts as the H@H server, which the limit leaves alone";
+        return Err(refusal(limit, reason));
+    }
     if settings.port == 0 {
         settings.port = configured_port;
     }
@@ -539,9 +566,14 @@ mod tests {
         assert_eq!(settings.port, 0);
         assert_eq!(settings.max_connections(), Settings::default().max_connections());
 
-        // 把注释掉的选项全都打开
-        let enabled: String = example_options().flat_map(|option| [option, "\n"]).collect();
+        // 把注释掉的选项全都打开。不查来路的那一个另算：它与本机的几项限制不能同用
+        let (unchecked, together): (Vec<&str>, Vec<&str>) =
+            example_options().partition(|option| option.starts_with("disable-ip-origin-check"));
+        let (_, settings) = parsed_with_config(unchecked[0], &[]).unwrap();
+        assert!(settings.disable_ip_origin_check);
+        let enabled: String = together.iter().flat_map(|&option| [option, "\n"]).collect();
         let (options, settings) = parsed_with_config(&enabled, &[]).unwrap();
+        assert_eq!(options.limits_set().len(), 4);
         assert_eq!(options.interface, Some("eth1"));
         assert_eq!(options.image_proxy().as_deref(), Some("socks5://127.0.0.1:1080"));
         assert!(settings.disable_bwm && settings.verify_cache);
@@ -712,6 +744,64 @@ mod tests {
                 .as_deref(),
             Some("socks5://User:Pass@Proxy.Local:1080")
         );
+    }
+
+    #[test]
+    fn the_limits_of_this_machine_are_read_and_nothing_else_is_changed_by_them() {
+        let args = [
+            "--limit-connections=200",
+            "--Limit_Connections_Per_Address=8",
+            "--limit-upload=5000000",
+            "--limit-upload-per-connection=1000000",
+        ];
+        let (options, settings) = parsed(&args);
+        let limits = LocalLimits {
+            connections: 200,
+            connections_per_address: 8,
+            upload: 5_000_000,
+            upload_per_connection: 1_000_000,
+        };
+        assert_eq!(options.limits, limits);
+        // 服务器那一套照旧
+        let untouched = Settings::default();
+        assert_eq!(settings.max_connections(), untouched.max_connections());
+        assert_eq!(settings.throttle_bytes, untouched.throttle_bytes);
+        assert!(!settings.disable_bwm && !settings.disable_flood_control);
+
+        let lines = "limit-connections = 200\nlimit-upload = 5000000\n";
+        let (options, _) = parsed_with_config(lines, &["--limit-upload=0"]).unwrap();
+        assert_eq!(options.limits, LocalLimits { connections: 200, ..LocalLimits::default() });
+        assert_eq!(options.limits_set(), [("--limit-connections", 200)]);
+        assert!(parsed(&[]).0.limits_set().is_empty());
+
+        // 没有写值的读成 true，不是个数
+        for wrong in ["--limit-connections", "--limit-upload=5M", "--limit-upload=-1"] {
+            assert!(refused(&[wrong]).contains("(invalid value)"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_limit_of_this_machine_is_not_passed_over_where_it_would_hold_nobody() {
+        // 不查来路的话每个地址都当作服务器，而服务器不受这几项限制
+        let unchecked = "--disable-ip-origin-check";
+        let limits = [
+            "limit-connections",
+            "limit-connections-per-address",
+            "limit-upload",
+            "limit-upload-per-connection",
+        ];
+        for limit in limits {
+            let said = format!("--{limit} cannot be used (with {unchecked} every address counts");
+            let argument = format!("--{limit}=100");
+            assert!(refused(&[&argument, unchecked]).starts_with(&said), "{limit}");
+            assert!(refused(&[unchecked, &argument]).starts_with(&said), "{limit}");
+            let line = format!("{limit} = 100");
+            assert!(parsed_with_config(&line, &[unchecked]).unwrap_err().starts_with(&said));
+
+            // 0 是不限：没有什么会落空
+            parsed(&[&format!("--{limit}=0"), unchecked]);
+            parsed_with_config(&line, &[&format!("--{limit}=0"), unchecked]).unwrap();
+        }
     }
 
     #[test]

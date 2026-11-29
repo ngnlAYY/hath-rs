@@ -82,6 +82,18 @@ Network:
                              (1-63), for a router or a proxy to tell this
                              client's traffic by; 0 (default) leaves them alone
 
+Limits of your own:
+  --limit-connections=N      Serve at most N connections at a time; one that
+                             comes while they are all taken is turned away
+  --limit-connections-per-address=N
+                             Serve at most N connections from one address at
+                             a time
+  --limit-upload=N           Send at most N bytes per second, all connections
+                             together; 5000000 is 5 MB/s
+  --limit-upload-per-connection=N
+                             Send at most N bytes per second on any one
+                             connection
+
 NAT traversal:
   --nat-forward              Have the router forward the port the client listens
                              on to this machine, over NAT-PMP or UPnP, for as
@@ -133,6 +145,13 @@ and a terminal is attached, they are asked for and saved to that file.
 
 Each of the five directories is for one running client: a client pointed at
 one that another running client is using does not start.
+
+The --limit options are limits of this machine's own, kept apart from those the
+H@H server sets for the client, which hold as before: a connection has to pass
+both. 0, the default, is no limit. The H@H server and the local network are not
+limited. Over HTTP/3 each request counts as a connection. With
+--disable-ip-origin-check every address counts as the H@H server, so the client
+does not start when a limit is given along with it.
 
 An option that is not known, or a value that its option cannot take, keeps the
 client from starting, on the command line as well as in FILE. Switches take
