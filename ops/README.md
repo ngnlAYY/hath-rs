@@ -1,5 +1,7 @@
 # 运维
 
+[README.md](../README.md) · [apps/hath-rs/README.md](../apps/hath-rs/README.md)
+
 配置的示例见 [ops/config/examples/hath-rs.toml](config/examples/hath-rs.toml)。
 
 ## 停止客户端要给够时间
