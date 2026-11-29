@@ -90,7 +90,7 @@ mise run build                    # 发布构建，产物是 target/release/hath
 cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 ```
 
-发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要两倍半的时间，中间的产物都在 `target/pgo` 里。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。
+发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要将近三倍的时间，中间的产物都在 `target/pgo` 里。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。
 
 ## 开发约定
 
