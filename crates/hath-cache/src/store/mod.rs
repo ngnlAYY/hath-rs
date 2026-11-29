@@ -361,12 +361,14 @@ fn touch_if_stale(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// 把文件移到 to。跨文件系统时没法改名，就先复制到目标旁边再改名，保证 to 一出现就是完整的。
+/// 把文件移到 to。跨文件系统时没法改名，就先复制到目标旁边、等它落盘了再改名，保证 to 一出现
+/// 就是完整的，断电之后也是。
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
             let partial = to.with_extension("part");
             fs::copy(from, &partial)?;
+            File::open(&partial)?.sync_all()?;
             fs::rename(&partial, to)?;
             fs::remove_file(from)
         }
