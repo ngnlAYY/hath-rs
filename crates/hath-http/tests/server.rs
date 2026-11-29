@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use h3::error::{Code, StreamError};
 use hath_cache::Cache;
 use hath_fetch::{Fetcher, Local};
-use hath_http::{Context, Server};
+use hath_http::{Context, MetricsAccess, Server};
 use hath_metrics::Metrics;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
@@ -122,8 +122,8 @@ struct Setup {
     server_header: bool,
     /// 图片代理的地址。
     proxy: Option<String>,
-    /// 读数给不给人看。
-    metrics_endpoint: bool,
+    /// 读数给谁看。
+    metrics_access: MetricsAccess,
     /// 证书是不是只出示给要对了名字的访客。
     sni_strict: bool,
     /// 也答不答 HTTP/3。
@@ -137,7 +137,7 @@ impl Default for Setup {
         Self {
             server_header: true,
             proxy: None,
-            metrics_endpoint: false,
+            metrics_access: MetricsAccess::Nobody,
             sni_strict: false,
             http3: false,
             http3_tos: 0,
@@ -187,7 +187,7 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
         server_header: setup.server_header,
         sni_strict: setup.sni_strict,
         metrics: Arc::new(Metrics::new()),
-        metrics_endpoint: setup.metrics_endpoint,
+        metrics_access: setup.metrics_access,
         quic,
     };
     let server = Server::start(listener, &p12, context).unwrap();
@@ -367,7 +367,7 @@ async fn the_metrics_are_handed_out_only_when_that_was_asked_for() {
     let fixture = start(dir.path(), &[file], rpc_elsewhere().await).await;
     assert_eq!(get(&fixture, "/metrics").await.status, "HTTP/1.1 404 Not Found");
 
-    let setup = Setup { metrics_endpoint: true, ..Setup::default() };
+    let setup = Setup { metrics_access: MetricsAccess::OwnNetwork, ..Setup::default() };
     let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
     fixture.server.allow_normal_connections();
     assert_eq!(get(&fixture, &file_url(&file)).await.text(), "0123456789");
@@ -391,6 +391,38 @@ async fn the_metrics_are_handed_out_only_when_that_was_asked_for() {
 }
 
 #[tokio::test]
+async fn with_a_token_the_metrics_go_only_to_requests_that_carry_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    let token = "a-token-nobody-would-guess";
+    let setup =
+        Setup { metrics_access: MetricsAccess::Token(token.to_owned()), ..Setup::default() };
+    let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+    fixture.server.allow_normal_connections();
+
+    let reply = get_with(&fixture, "/metrics", &format!("Authorization: Bearer {token}")).await;
+    assert_eq!(reply.status, "HTTP/1.1 200 OK");
+    assert!(reply.text().lines().any(|written| written == "hath_cache_count 1"));
+
+    // 测试里的访客都在本机上：没带口令、带错了的，得到的与随便一个没有的地址一模一样
+    let nowhere = get(&fixture, "/nowhere").await;
+    assert_eq!(nowhere.status, "HTTP/1.1 404 Not Found");
+    let without = [
+        "Accept: */*".to_owned(),
+        "Authorization: Bearer a-token-somebody-did-guess".to_owned(),
+        format!("Authorization: Basic {token}"),
+    ];
+    for header in without {
+        let refused = get_with(&fixture, "/metrics", &header).await;
+        assert_eq!(refused.status, nowhere.status, "{header}");
+        assert_eq!(refused.body, nowhere.body, "{header}");
+    }
+    // 口令写在地址里不算数：地址是要记进日志的
+    let refused = get(&fixture, &format!("/metrics?token={token}")).await;
+    assert_eq!((refused.status, refused.body), (nowhere.status, nowhere.body));
+}
+
+#[tokio::test]
 async fn a_file_fetched_from_upstream_shows_in_the_metrics() {
     let dir = tempfile::tempdir().unwrap();
     let content = "fetched from upstream";
@@ -399,7 +431,7 @@ async fn a_file_fetched_from_upstream_shows_in_the_metrics() {
     let upstream = rpc_answering(content.as_bytes().to_vec()).await;
     let source = format!("http://{upstream}/image");
     let rpc = rpc_answering(signed(&[&source])).await;
-    let setup = Setup { metrics_endpoint: true, ..Setup::default() };
+    let setup = Setup { metrics_access: MetricsAccess::OwnNetwork, ..Setup::default() };
     let fixture = bind_with(dir.path(), &[file], rpc, setup).await;
     fixture.server.allow_normal_connections();
 

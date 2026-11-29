@@ -211,9 +211,9 @@ async fn answer(
     headers: &HeaderMap,
     target: &str,
 ) -> Reply {
-    // 这个端口是对所有人开着的，读数却只给本机和本地网络里的对端：别处来要，就当没有这个地址
-    let metrics = shared.metrics_endpoint && peer.on_own_network();
-    if metrics && target.split('?').next() == Some(METRICS_PATH) {
+    // 这个端口是对所有人开着的，读数却不是谁来要都给：不给的，就当没有这个地址
+    let metrics = target.split('?').next() == Some(METRICS_PATH);
+    if metrics && shared.metrics_access.admits(peer, headers) {
         return metrics_reply(shared);
     }
     let server_time = shared.settings.read().server_time();
@@ -375,7 +375,7 @@ mod tests {
 
     use super::*;
     use crate::server::relay::Stage;
-    use crate::server::{Context, Server};
+    use crate::server::{Context, MetricsAccess, Server};
 
     const KEY: &str = "abcdefghij0123456789";
     const CONTENT: &str = "0123456789";
@@ -420,7 +420,7 @@ mod tests {
             server_header: true,
             sni_strict: false,
             metrics: Arc::new(Metrics::new()),
-            metrics_endpoint: true,
+            metrics_access: MetricsAccess::OwnNetwork,
             quic: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

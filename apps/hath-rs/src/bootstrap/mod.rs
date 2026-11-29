@@ -261,7 +261,7 @@ impl Client {
             server_header: !options.disable_server_header,
             sni_strict: options.sni_strict,
             metrics: metrics.clone(),
-            metrics_endpoint: options.enable_metrics,
+            metrics_access: options.metrics_access(),
             quic,
         };
         let server = Server::start(listener, &p12, context)
@@ -274,7 +274,11 @@ impl Client {
             server.local_addr().port()
         );
         if options.enable_metrics {
-            info!("Metrics endpoint enabled at '/metrics'");
+            let readers = match options.metrics_token {
+                Some(_) => "requests that carry the token",
+                None => "this machine and private addresses",
+            };
+            info!("Metrics endpoint enabled at '/metrics' for {readers}");
         }
 
         if let Some(mapping) = &mapping {

@@ -8,4 +8,4 @@ mod cert;
 mod server;
 mod throttle;
 
-pub use server::{Context, Server, TEMP_FILE_PREFIX};
+pub use server::{Context, MetricsAccess, Server, TEMP_FILE_PREFIX};

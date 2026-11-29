@@ -54,8 +54,10 @@
 #disable-server-header = true
 # 可选：证书只出示给要对了名字的对端，扫描器拿地址直接来试时看不到；默认 false。可能把本来能服务的访问者挡在外面。
 #sni-strict = true
-# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。只答复本机和私有地址，别处来要的当作没有这个地址。
+# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。没有定 metrics-token 时只答复本机和私有地址；别处来要的当作没有这个地址。
 #enable-metrics = true
+# 可选：/metrics 的口令，要与 enable-metrics 一起写；默认没有口令。定了口令，就只答复请求头里带着 Authorization: Bearer 口令 的请求，不管它从哪里来，本机上的也一样。至少 16 个字符，都得是看得见的 ASCII 字符。
+#metrics-token = "replace-with-a-long-random-string"
 # 可选，实验性：在同号的 UDP 端口上也用 HTTP/3 答复；默认 false。那个 UDP 端口得从外面以同一个号连得进来；与 nat-punch 同用时不起作用。
 #enable-h3 = true
 # 可选：经这个代理向上游取文件，socks5://[用户:口令@]主机:端口 或者 http://...；默认不用代理。代理连不上时、以及下载的最后一次重试，改为直连。

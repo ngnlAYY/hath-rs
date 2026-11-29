@@ -4,6 +4,7 @@
 mod body;
 mod conditional;
 mod kx;
+mod metrics_access;
 mod proxy_test;
 mod quic;
 mod relay;
@@ -40,6 +41,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+pub use self::metrics_access::MetricsAccess;
 use self::relay::Relays;
 pub use self::relay::TEMP_FILE_PREFIX;
 use self::tls::Tls;
@@ -90,8 +92,8 @@ pub struct Context {
     pub sni_strict: bool,
     /// 服务做了什么都记在这里面。
     pub metrics: Arc<Metrics>,
-    /// 本机和本地网络里的对端来要 /metrics，就把这些读数给它。
-    pub metrics_endpoint: bool,
+    /// 这些读数在 /metrics 上给谁看。
+    pub metrics_access: MetricsAccess,
     /// 在这个 UDP 套接字上也用 HTTP/3 答复；None 是不开 HTTP/3。套接字上设了 DSCP 标记的话，
     /// 发出去的包都带着它。
     pub quic: Option<UdpSocket>,
@@ -123,7 +125,7 @@ impl Server {
             server_header,
             sni_strict,
             metrics,
-            metrics_endpoint,
+            metrics_access,
             quic,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -175,7 +177,7 @@ impl Server {
             alt_svc,
             stopping: watch::Sender::new(false),
             metrics,
-            metrics_endpoint,
+            metrics_access,
         });
         let accepting = tokio::spawn(accept(shared.clone(), listener));
         if let Some(endpoint) = &quic {
@@ -251,8 +253,8 @@ struct Shared {
     /// 服务要停了，不再接新的连接和请求。
     stopping: watch::Sender<bool>,
     metrics: Arc<Metrics>,
-    /// /metrics 这个地址有没有人答。
-    metrics_endpoint: bool,
+    /// 读数在 /metrics 上给谁看。
+    metrics_access: MetricsAccess,
 }
 
 impl Shared {

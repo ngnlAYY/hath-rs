@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use super::config;
 use hath_fetch::Local;
+use hath_http::MetricsAccess;
 use hath_nat::{ForwardConfig, HoleConfig, Protocol};
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 
@@ -64,7 +65,15 @@ Network:
   --enable-metrics           Answer /metrics on the same port with the client's
                              counters in the OpenMetrics format, for Prometheus.
                              Only this machine and private addresses are
-                             answered; to anyone else there is no such page
+                             answered, unless --metrics-token is given; to
+                             anyone else there is no such page
+  --metrics-token=TOKEN      With --enable-metrics: answer /metrics only to
+                             requests that carry the header \"Authorization:
+                             Bearer TOKEN\", wherever they come from, this
+                             machine included. TOKEN has to be at least 16
+                             visible ASCII characters. Better written in FILE:
+                             a command line can be read by the other users of
+                             the machine
   --enable-h3                Experimental: answer over HTTP/3 as well, on the UDP
                              port with the number of the port the client listens
                              on. Visitors are told to come to that number, so it
@@ -151,6 +160,10 @@ written for hath-rust work as they are: -p PORT, -pPORT, and the value of
 /// 带着已经起来的线程卡在那里。
 const MAX_WORKER_THREADS: u16 = 1024;
 
+/// /metrics 的口令至少这么长。端口是对所有人开着的，短的经不起挨个试；没有写值的选项读成
+/// true，也被这一条拦下。
+const MIN_METRICS_TOKEN_LENGTH: usize = 16;
+
 /// 图片代理说的协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyKind {
@@ -189,8 +202,10 @@ pub(crate) struct Options {
     pub disable_server_header: bool,
     /// 证书只出示给要对了名字的对端。
     pub sni_strict: bool,
-    /// 本机和本地网络里的对端来要 /metrics，就把读数给它。
+    /// 有人来要 /metrics 就把读数给它；给谁，见 metrics_access。
     pub enable_metrics: bool,
+    /// /metrics 的口令；None 是没有定。
+    pub metrics_token: Option<String>,
     /// 在同号的 UDP 端口上也用 HTTP/3 答复。
     pub enable_h3: bool,
     /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
@@ -231,6 +246,7 @@ impl Default for Options {
             disable_server_header: false,
             sni_strict: false,
             enable_metrics: false,
+            metrics_token: None,
             enable_h3: false,
             rescan_cache: false,
             force_background_scan: false,
@@ -276,6 +292,7 @@ impl Options {
             "disable_server_header" => self.disable_server_header = typed(value)?,
             "sni_strict" => self.sni_strict = typed(value)?,
             "enable_metrics" => self.enable_metrics = typed(value)?,
+            "metrics_token" => self.metrics_token = Some(value.to_owned()),
             "enable_h3" => self.enable_h3 = typed(value)?,
             "rescan_cache" => self.rescan_cache = typed(value)?,
             "force_background_scan" => self.force_background_scan = typed(value)?,
@@ -339,6 +356,31 @@ impl Options {
             (None, Some(_)) => Some("--image-proxy-port"),
             (None, None) => None,
         }
+    }
+
+    /// /metrics 上的读数给谁看。
+    pub(super) fn metrics_access(&self) -> MetricsAccess {
+        match (self.enable_metrics, &self.metrics_token) {
+            (false, _) => MetricsAccess::Nobody,
+            (true, None) => MetricsAccess::OwnNetwork,
+            (true, Some(token)) => MetricsAccess::Token(token.clone()),
+        }
+    }
+
+    /// 定了 /metrics 的口令、却用不了它时，是什么缘故。
+    fn unusable_metrics_token(&self) -> Option<String> {
+        let token = self.metrics_token.as_deref()?;
+        if !self.enable_metrics {
+            return Some("it needs --enable-metrics as well".to_owned());
+        }
+        // 口令是写在请求头里出示的：放不进请求头的字符，对端出示不了
+        let fits = token.len() >= MIN_METRICS_TOKEN_LENGTH
+            && token.bytes().all(|byte| byte.is_ascii_graphic());
+        (!fits).then(|| {
+            format!(
+                "it has to be at least {MIN_METRICS_TOKEN_LENGTH} characters, all of them visible ASCII"
+            )
+        })
     }
 
     /// 监听的套接字和向外的连接在本机的这一头。
@@ -508,6 +550,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
     // 当作没有代理的话，本该走代理的连接就直接连出去了
     if let Some(stranded) = options.stranded_proxy_option() {
         return Err(refusal(stranded, "it needs --image-proxy-host as well"));
+    }
+    // 当作没有口令的话，读数就照没有口令时的规矩给出去了。只提选项的名字，不照抄口令
+    if let Some(reason) = options.unusable_metrics_token() {
+        return Err(refusal("--metrics-token", &reason));
     }
     if settings.port == 0 {
         settings.port = configured_port;
@@ -963,6 +1009,52 @@ mod tests {
         assert!(!enabled(&[]));
         assert!(enabled(&["--enable-metrics"]));
         assert!(!enabled(&["--enable_metrics=false"]));
+    }
+
+    #[test]
+    fn a_token_for_the_metrics_changes_who_is_shown_them() {
+        let token = "0123456789abcdef";
+        let shown_to = |options: Options| match options.metrics_access() {
+            MetricsAccess::Nobody => "nobody".to_owned(),
+            MetricsAccess::OwnNetwork => "its own network".to_owned(),
+            MetricsAccess::Token(token) => format!("whoever presents {token}"),
+        };
+        assert_eq!(shown_to(parsed(&[]).0), "nobody");
+        assert_eq!(shown_to(parsed(&["--enable-metrics"]).0), "its own network");
+
+        let presenting = format!("whoever presents {token}");
+        let argument = format!("--metrics-token={token}");
+        assert_eq!(shown_to(parsed(&["--enable-metrics", &argument]).0), presenting);
+        let lines = format!("enable-metrics = true\nmetrics-token = \"{token}\"");
+        assert_eq!(shown_to(parsed_with_config(&lines, &[]).unwrap().0), presenting);
+    }
+
+    #[test]
+    fn a_metrics_token_that_cannot_be_used_is_not_passed_over_and_not_repeated() {
+        // 当作没有口令的话，读数就照没有口令时的规矩给出去了
+        let stranded = "--metrics-token cannot be used (it needs --enable-metrics as well)";
+        let token = "--metrics-token=0123456789abcdef";
+        assert!(refused(&[token]).starts_with(stranded));
+        assert!(refused(&["--enable-metrics=false", token]).starts_with(stranded));
+        let line = "metrics-token = \"0123456789abcdef\"";
+        assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(stranded));
+
+        let unfit = "--metrics-token cannot be used (it has to be at least 16 characters, all of them visible ASCII)";
+        let tokens = ["fifteen-letters", "with a space in it", "口令口令口令口令口令口令"];
+        for token in tokens {
+            let said = refused(&["--enable-metrics", &format!("--metrics-token={token}")]);
+            assert!(said.starts_with(unfit), "{said}");
+            assert!(!said.contains(token), "{said}");
+
+            let lines = format!("enable-metrics = true\nmetrics-token = \"{token}\"");
+            let said = parsed_with_config(&lines, &[]).unwrap_err();
+            assert!(said.starts_with(unfit), "{said}");
+            assert!(!said.contains(token), "{said}");
+        }
+        // 没有写值的选项读成 true；空着的也不是口令
+        for valueless in ["--metrics-token", "--metrics-token="] {
+            assert!(refused(&["--enable-metrics", valueless]).starts_with(unfit), "{valueless}");
+        }
     }
 
     #[test]

@@ -48,6 +48,8 @@ rustls = { version = "0.23", default-features = false, features = ["brotli", "ri
 sha1 = "0.11.0"
 # 只为了在绑定地址之前把 UDP 套接字拴在网卡上：tokio 的 UdpSocket 开出来就已经绑定了。
 socket2 = { version = "0.6.5", features = ["all"] }
+# 比较口令：花的时间不随对上了几个字符而变。
+subtle = "2.6.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
