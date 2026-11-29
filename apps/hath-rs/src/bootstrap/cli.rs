@@ -127,6 +127,9 @@ The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
 and a terminal is attached, they are asked for and saved to that file.
 
+The data, cache and temp directories are for one running client each: a client
+pointed at one that another running client is using does not start.
+
 Option names are case-insensitive; - and _ are interchangeable. Command lines
 written for hath-rust work as they are: -p PORT, and the value of --port, --host,
 --cache-dir, --data-dir, --download-dir, --log-dir, --temp-dir, --max-connection,

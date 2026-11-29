@@ -108,6 +108,9 @@ async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>
         return Err(format!("--interface={interface} cannot be used: {error}").into());
     }
     storage::create_directories(&options)?;
+    // 占着这几个目录，直到退出
+    #[cfg(unix)]
+    let _occupied = storage::occupy_directories(&options)?;
     logs.write_out(!settings.disable_logging);
     if let Err(error) = logs.open(&options.log_dir) {
         warn!(
