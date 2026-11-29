@@ -56,6 +56,19 @@ pub(crate) enum Stage {
 /// 眼下正在向上游取的文件，和各自走到了哪一步。
 pub(crate) type Relays = Mutex<HashMap<HvFile, watch::Receiver<Stage>>>;
 
+/// 登记表里 file 的那一项，由取它的任务拿着。任务不管怎么收场，哪怕是中途出了岔子（panic），
+/// 这一项都跟着没：不然以后谁来要这个文件，搭上的都是一回早已没了的下载。
+struct Listed<'a> {
+    relays: &'a Relays,
+    file: HvFile,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.relays.lock().remove(&self.file);
+    }
+}
+
 /// 向上游取文件时出的岔子。
 enum Failure {
     Fetch(FetchError),
@@ -111,7 +124,7 @@ pub(crate) async fn start(
     match stage.wait_for(|stage| !matches!(stage, Stage::Asking)).await.as_deref() {
         Ok(Stage::Flowing(relayed)) => Ok(relayed.clone()),
         Ok(Stage::Refused(status)) => Err(*status),
-        // 取文件的任务总会留下结果，走不到这里
+        // 取文件的任务没留下结果就没了：它中途出了岔子
         Ok(Stage::Asking) | Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -126,6 +139,8 @@ fn launch(
     let (stage, watching) = watch::channel(Stage::Asking);
     let (shared, fileindex, xres) = (shared.clone(), fileindex.to_owned(), xres.to_owned());
     tokio::spawn(async move {
+        // 任务收场时文件要么已经在缓存里，要么没取成：再有人来要，就不该搭这一回了
+        let _listed = Listed { relays: &shared.relays, file };
         let job = Job::new(&shared, file, &fileindex, &xres).await;
         match job.open().await {
             Ok((incoming, index, relayed, temp, transfer)) => {
@@ -136,8 +151,6 @@ fn launch(
                 stage.send_replace(Stage::Refused(status));
             }
         }
-        // 到这里文件要么已经在缓存里，要么没取成：再有人来要，就不该搭这一回了
-        shared.relays.lock().remove(&file);
     });
     watching
 }
@@ -344,5 +357,33 @@ impl Transfer {
     /// 结束下载，得到写下的字节数和内容的摘要。进度通道随之关闭，读的那一边不会再空等。
     fn finish(self) -> (u64, Sha1) {
         (self.written, self.digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some_file() -> HvFile {
+        HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-0-jpg").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_panics_does_not_stay_listed() {
+        let file = some_file();
+        let relays = Arc::new(Relays::default());
+        let (_stage, watching) = watch::channel(Stage::Asking);
+        relays.lock().insert(file, watching);
+
+        let fetching = tokio::spawn({
+            let relays = relays.clone();
+            async move {
+                let _listed = Listed { relays: &relays, file };
+                panic!("the fetch broke off");
+            }
+        });
+
+        assert!(fetching.await.unwrap_err().is_panic());
+        assert!(relays.lock().is_empty());
     }
 }

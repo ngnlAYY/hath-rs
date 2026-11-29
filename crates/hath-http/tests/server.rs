@@ -648,6 +648,24 @@ async fn visitors_asking_for_the_same_missing_file_share_one_download() {
 }
 
 #[tokio::test]
+async fn a_download_that_is_over_is_not_there_to_be_shared_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = store(dir.path(), "0123456789");
+    // 上游给的内容不对，所以下完了也不收进缓存：再来要，还得向上游取
+    let (upstream, asked) = slow_upstream(b"0123456780".to_vec()).await;
+    let source = format!("http://{upstream}/whatever");
+    let fixture = start(dir.path(), &[file], rpc_answering(signed(&[&source])).await).await;
+    fs::remove_file(file.local_path(dir.path())).unwrap();
+    let url = file_url(&file);
+
+    get(&fixture, &url).await;
+    downloads_settled(&fixture).await;
+    get(&fixture, &url).await;
+
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn a_download_that_keeps_breaking_off_through_the_proxy_is_finished_without_it() {
     let dir = tempfile::tempdir().unwrap();
     let content = "0123456789".repeat(20_000);
