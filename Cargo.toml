@@ -62,6 +62,16 @@ webpki-roots = "1.0.12"
 # 只在测试里用到
 rcgen = "0.14.10"
 
+[profile.release]
+# 整个程序一起优化。实测（发缓存里的文件，量客户端自己花的 CPU）：小文件、每个请求一次握手，
+# 少 7%；大文件少 4%；连同下面的 strip，程序从 11.7 MB 变成 9.2 MB。代价是全新的发布构建慢
+# 五成到一倍（46 秒变成 70 到 100 秒）。fat 再小 5%、再慢 40 秒，快慢上量不出差别。
+lto = "thin"
+codegen-units = 1
+# 标准库自带的调试信息不要；函数名留着：出了岔子时设 RUST_BACKTRACE=1 还看得出是在哪里。
+strip = "debuginfo"
+# panic 的处理不写在这里，照默认的 unwind：主流程出了岔子要接得住，才能把该收的尾收完。
+
 [workspace.lints.cargo]
 # 没用到的依赖在编译时就拒绝：普通依赖在 check/clippy 时报告，开发依赖在编译测试时报告。
 unused_dependencies = "deny"
