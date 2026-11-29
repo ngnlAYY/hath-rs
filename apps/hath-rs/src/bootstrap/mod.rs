@@ -6,6 +6,7 @@ mod config;
 #[cfg(unix)]
 mod descriptors;
 mod handshake;
+pub(crate) mod help;
 mod listener;
 mod login;
 mod nat;

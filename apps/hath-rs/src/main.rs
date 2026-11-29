@@ -24,7 +24,7 @@ use tracing::error;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        print!("{}", bootstrap::cli::HELP);
+        print!("{}", bootstrap::help::HELP);
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
