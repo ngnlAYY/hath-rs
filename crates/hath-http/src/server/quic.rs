@@ -23,7 +23,7 @@ use quinn::{
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 use tokio::time::timeout;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::udp::{self, Marked};
 use super::{CONNECTION_BUFFER, READ_TIMEOUT, Session, Shared, response};
@@ -84,9 +84,22 @@ pub(super) fn advertisement(port: u16) -> io::Result<HeaderValue> {
     HeaderValue::try_from(format!("h3=\":{port}\"; persist=1")).map_err(io::Error::other)
 }
 
+/// 起一个任务去接 QUIC 连接。那个任务半路出了岔子的话告警一声：从那以后没有人接 HTTP/3 的
+/// 新连接了，TCP 那边照常。
+pub(super) fn start(shared: Arc<Shared>, endpoint: Endpoint) {
+    let accepting = tokio::spawn(accept(shared, endpoint));
+    tokio::spawn(async move {
+        if accepting.await.is_err_and(|ended| ended.is_panic()) {
+            warn!(
+                "The task that accepts HTTP/3 connections has stopped; visitors still get through over TCP. Start the client again to have HTTP/3 back."
+            );
+        }
+    });
+}
+
 /// 接 QUIC 连接，各自交给一个任务去服务，直到 endpoint 关掉。服务要停之后新来的一概回绝：
 /// 明说不接，对端马上就知道该换个地方，不必等到超时。
-pub(super) async fn accept(shared: Arc<Shared>, endpoint: Endpoint) {
+async fn accept(shared: Arc<Shared>, endpoint: Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let stopping = *shared.stopping.borrow();
         let refused = stopping || {

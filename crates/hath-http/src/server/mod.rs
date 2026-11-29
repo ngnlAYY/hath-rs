@@ -191,7 +191,7 @@ impl Server {
             }
         });
         if let Some(endpoint) = &quic {
-            tokio::spawn(quic::accept(shared.clone(), endpoint.clone()));
+            quic::start(shared.clone(), endpoint.clone());
         }
         Ok(Self { local_addr, shared, accepting, listening, quic })
     }
