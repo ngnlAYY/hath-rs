@@ -230,11 +230,11 @@ impl Options {
     /// 应用一个选项。键的写法规则与 Settings::apply 相同。
     pub(super) fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
-            "data_dir" => self.data_dir = PathBuf::from(value),
-            "cache_dir" => self.cache_dir = PathBuf::from(value),
-            "temp_dir" => self.temp_dir = PathBuf::from(value),
-            "download_dir" => self.download_dir = PathBuf::from(value),
-            "log_dir" => self.log_dir = PathBuf::from(value),
+            "data_dir" => self.data_dir = directory(value)?,
+            "cache_dir" => self.cache_dir = directory(value)?,
+            "temp_dir" => self.temp_dir = directory(value)?,
+            "download_dir" => self.download_dir = directory(value)?,
+            "log_dir" => self.log_dir = directory(value)?,
             // 不带值的 --quiet 是略去一级
             "quiet" if value == "true" => self.quiet = 1,
             "quiet" => self.quiet = typed(value)?,
@@ -350,6 +350,11 @@ impl Options {
 /// 把选项的值读成 T；读不成，就是这个值不合适。开关也这样读：只认 true 和 false。
 fn typed<T: FromStr>(value: &str) -> Result<T, ApplyError> {
     value.parse().map_err(|_| ApplyError::Invalid)
+}
+
+/// 把选项的值读成目录。空着的不合适：那样用上的是工作目录，占不住，多半也不是本意。
+fn directory(value: &str) -> Result<PathBuf, ApplyError> {
+    if value.is_empty() { Err(ApplyError::Invalid) } else { Ok(PathBuf::from(value)) }
 }
 
 /// hath-rust 的写法里，这些选项的值可以另起一个参数。
@@ -545,6 +550,7 @@ mod tests {
             ("port = \"https\"", "(port: invalid value)"),
             ("dscp = 64", "(dscp: invalid value)"),
             ("host = \"example.org\"", "(host: invalid value)"),
+            ("cache-dir = \"\"", "(cache-dir: invalid value)"),
             // 开关只认 true 和 false
             ("enable-h3 = 1", "(enable-h3: invalid value)"),
             ("disable-bwm = \"yes\"", "(disable-bwm: invalid value)"),
@@ -693,6 +699,16 @@ mod tests {
                 assert!(refusal.starts_with(said), "{refusal}");
                 assert!(refusal.ends_with("refusing to start."), "{refusal}");
             }
+        }
+    }
+
+    #[test]
+    fn a_directory_has_to_be_named() {
+        for option in ["--data-dir", "--cache-dir", "--temp-dir", "--download-dir", "--log-dir"] {
+            let unnamed = format!("{option}=");
+            assert!(refused(&[&unnamed]).contains("(invalid value)"), "{unnamed}");
+            // 要用工作目录的话，写出来
+            assert!(parse([format!("{option}=.")]).is_ok(), "{option}");
         }
     }
 
