@@ -85,7 +85,7 @@ impl ForwardConfig {
     }
 
     /// 跟路由器说话时本机的这一头。
-    fn origin(&self) -> Origin {
+    pub(crate) fn origin(&self) -> Origin {
         Origin { address: self.local_address, interface: self.interface }
     }
 }
@@ -225,7 +225,10 @@ impl fmt::Display for Route {
 }
 
 /// 找 UPnP 路由器的搜索发往哪些地址。
-fn search_targets(search: Option<SocketAddrV4>, gateway: Option<Ipv4Addr>) -> Vec<SocketAddrV4> {
+pub(crate) fn search_targets(
+    search: Option<SocketAddrV4>,
+    gateway: Option<Ipv4Addr>,
+) -> Vec<SocketAddrV4> {
     match search {
         Some(target) => vec![target],
         None => iter::once(upnp::SEARCH_GROUP)

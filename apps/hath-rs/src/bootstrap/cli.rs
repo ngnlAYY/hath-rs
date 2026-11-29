@@ -72,6 +72,8 @@ pub(crate) struct Options {
     pub force_background_scan: bool,
     /// 请路由器把监听的端口转进来。
     pub nat_forward: bool,
+    /// 只把网络看一遍，说出外面的连接有哪几条路进得来，就退出。只在命令行上要得了。
+    pub nat_probe: bool,
     /// 用内置的打洞穿过 NAT。
     nat_punch: bool,
     /// 打洞用的本地端口；0 表示由系统挑一个。
@@ -110,6 +112,7 @@ impl Default for Options {
             rescan_cache: false,
             force_background_scan: false,
             nat_forward: false,
+            nat_probe: false,
             nat_punch: false,
             nat_local_port: 0,
             nat_stun_servers: Vec::new(),
@@ -271,9 +274,11 @@ impl Options {
 
     /// 打洞用的配置；没有要求打洞时是 None。
     pub(super) fn nat(&self) -> Option<HoleConfig> {
-        if !self.nat_punch {
-            return None;
-        }
+        self.nat_punch.then(|| self.hole())
+    }
+
+    /// 穿过 NAT 时本机的这一头和要问的服务器：打洞照它来，探测网络也照它来。
+    pub(super) fn hole(&self) -> HoleConfig {
         let mut config = HoleConfig {
             interface: self.interface,
             local_port: self.nat_local_port,
@@ -289,7 +294,7 @@ impl Options {
         if let Some(host) = &self.nat_keepalive_host {
             config.keepalive_host.clone_from(host);
         }
-        Some(config)
+        config
     }
 
     /// 请路由器转发 protocol 的端口 port 用的配置。
@@ -420,8 +425,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
         };
         // 与官方客户端一样，没有写值就是 true
         let value = value.or(apart.as_deref()).unwrap_or("true");
-        apply(&mut options, &mut settings, key, value)
-            .map_err(|error| refusal(&arg, &error.to_string()))?;
+        let applied = match setting_key(key).as_str() {
+            // 只在命令行上要得了：写进配置文件的话，客户端每一回都只探测、不干活
+            "nat_probe" => typed(value).map(|probe| options.nat_probe = probe),
+            _ => apply(&mut options, &mut settings, key, value),
+        };
+        applied.map_err(|error| refusal(&arg, &error.to_string()))?;
     }
     // 当作没有代理的话，本该走代理的连接就直接连出去了
     if let Some(stranded) = options.stranded_proxy_option() {
@@ -591,8 +600,8 @@ mod tests {
             .lines()
             .filter_map(|line| line.strip_prefix("  --"))
             .map(name_of)
-            // 这三个只在命令行上才有意思
-            .filter(|name| !["config", "help", "version"].contains(name))
+            // 这四个只在命令行上才有意思
+            .filter(|name| !["config", "help", "nat-probe", "version"].contains(name))
             .collect();
         let shown: BTreeSet<&str> = example_options().map(name_of).collect();
         assert_eq!(shown, listed);
@@ -821,6 +830,26 @@ mod tests {
             parsed(&[argument, "--image-proxy-host=10.0.0.1"]);
             parsed(&[argument, "--proxy=socks5://127.0.0.1:1080"]);
         }
+    }
+
+    #[test]
+    fn probing_the_network_is_asked_for_on_the_command_line_only() {
+        assert!(!parsed(&[]).0.nat_probe);
+        assert!(parsed(&["--nat-probe"]).0.nat_probe);
+        assert!(!parsed(&["--NAT_Probe=false"]).0.nat_probe);
+        assert!(refused(&["--nat-probe=maybe"]).starts_with("--nat-probe=maybe cannot be used"));
+        let refusal = parsed_with_config("nat-probe = true", &[]).unwrap_err();
+        assert!(refusal.contains("(nat-probe: unknown setting)"), "{refusal}");
+
+        // 探测时本机的这一头、要问的服务器，都照别的选项来；并没有要求打洞
+        let args =
+            ["--nat-probe", "--host=192.0.2.7", "--interface=eth1", "--nat-stun-servers=a.example"];
+        let (options, _) = parsed(&args);
+        let hole = options.hole();
+        assert_eq!(hole.local_address, Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!((hole.interface, hole.local_port), (Some("eth1"), 0));
+        assert_eq!(hole.stun_servers, ["a.example"]);
+        assert!(options.nat().is_none());
     }
 
     #[test]

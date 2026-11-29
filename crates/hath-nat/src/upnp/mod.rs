@@ -5,8 +5,7 @@ mod http;
 mod ssdp;
 mod xml;
 
-use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use tracing::info;
@@ -70,6 +69,40 @@ pub(crate) async fn open(
     Err(failure)
 }
 
+/// 找到会转发端口的路由器，问它外侧的地址，什么也不改。返回路由器的地址和它外侧的地址；
+/// 路由器找到了、地址却没有问出来的话，后一项是缘故。
+pub(crate) async fn look(
+    targets: &[SocketAddrV4],
+    origin: Origin,
+    wait: Duration,
+) -> Result<(Ipv4Addr, Result<Ipv4Addr, String>), String> {
+    let mut search = Search::start(targets, origin, wait)
+        .await
+        .map_err(|error| format!("could not search the local network: {error}"))?;
+    let mut failure = "no router answered the search".to_owned();
+    while let Some((host, path)) = search.next().await {
+        let services = match services(origin, host, &path).await {
+            Ok(services) => services,
+            Err(reason) => {
+                failure = reason;
+                continue;
+            }
+        };
+        let mut outer = Err(unmapping(host));
+        for service in &services {
+            outer = service.outer_address().await;
+            if outer.is_ok() {
+                break;
+            }
+        }
+        if !services.is_empty() {
+            return Ok((*host.ip(), outer));
+        }
+        failure = unmapping(host);
+    }
+    Err(failure)
+}
+
 /// 读一台设备的描述，挨个试里面管端口映射的服务。
 async fn open_at(
     origin: Origin,
@@ -79,16 +112,8 @@ async fn open_at(
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
-    let description = match http::get(origin, host, path).await {
-        Ok((200, description)) => description,
-        Ok((status, _)) => {
-            return Err(format!("{host} answered {status} when asked to describe itself"));
-        }
-        Err(error) => return Err(format!("could not read the description of {host}: {error}")),
-    };
-    let mut failure = format!("the device at {} does not map ports", host.ip());
-    for endpoint in description::endpoints(&description, host, path) {
-        let mut service = Service { endpoint, origin, permanent: false, mapped: None };
+    let mut failure = unmapping(host);
+    for mut service in services(origin, host, path).await? {
         match service.map(protocol, port, lifetime).await {
             Ok(()) => return Ok(service),
             Err(reason) => failure = reason,
@@ -97,15 +122,23 @@ async fn open_at(
     Err(failure)
 }
 
-/// 本机从 origin 跟 host 说话时用的地址。
-async fn local_address(origin: Origin, host: SocketAddrV4) -> io::Result<Ipv4Addr> {
-    let socket = origin.udp().await?;
-    // UDP 的 connect 不发包，只是让内核把路选好
-    socket.connect(host).await?;
-    match socket.local_addr()? {
-        SocketAddr::V4(local) => Ok(*local.ip()),
-        SocketAddr::V6(_) => Err(io::ErrorKind::AddrNotAvailable.into()),
-    }
+/// 读一台设备的描述，列出里面管端口映射的服务。
+async fn services(origin: Origin, host: SocketAddrV4, path: &str) -> Result<Vec<Service>, String> {
+    let description = match http::get(origin, host, path).await {
+        Ok((200, description)) => description,
+        Ok((status, _)) => {
+            return Err(format!("{host} answered {status} when asked to describe itself"));
+        }
+        Err(error) => return Err(format!("could not read the description of {host}: {error}")),
+    };
+    let endpoints = description::endpoints(&description, host, path);
+    let service = |endpoint| Service { endpoint, origin, permanent: false, mapped: None };
+    Ok(endpoints.into_iter().map(service).collect())
+}
+
+/// host 上的设备不管端口映射。
+fn unmapping(host: SocketAddrV4) -> String {
+    format!("the device at {} does not map ports", host.ip())
 }
 
 impl Service {
@@ -123,7 +156,9 @@ impl Service {
         lifetime: u32,
     ) -> Result<(), String> {
         let host = self.endpoint.host;
-        let client = local_address(self.origin, host)
+        let client = self
+            .origin
+            .facing(host)
             .await
             .map_err(|error| format!("no route to {host}: {error}"))?;
         let mut added = self.request(protocol, port, lifetime, client).await;
@@ -153,6 +188,16 @@ impl Service {
             .await
             .map(drop)
             .map_err(|fault| fault.reason)
+    }
+
+    /// 路由器外侧的地址。只问不改。
+    async fn outer_address(&self) -> Result<Ipv4Addr, String> {
+        let reply = self.invoke("GetExternalIPAddress", "").await.map_err(|fault| fault.reason)?;
+        xml::text(&reply, "NewExternalIPAddress")
+            .and_then(|address| address.parse().ok())
+            // 没有连上外面的时候，有的路由器报的是 0.0.0.0
+            .filter(|address: &Ipv4Addr| !address.is_unspecified())
+            .ok_or_else(|| "the router has no outer address to tell".to_owned())
     }
 
     /// 请路由器把端口转给本机的地址 client，为期 lifetime 秒；它只肯做不过期的，就做不过期的。
@@ -243,6 +288,7 @@ fn fault(status: u16, reply: &str) -> Fault {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

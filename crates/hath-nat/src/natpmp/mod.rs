@@ -1,7 +1,7 @@
 //! NAT-PMP（RFC 6886）里用得到的那一点：请网关把它 WAN 口上的一个端口转给本机。
 
 use std::io;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use tokio::time::timeout;
@@ -15,6 +15,9 @@ pub(crate) const PORT: u16 = 5351;
 const VERSION: u8 = 0;
 /// 答复里的操作码是请求里的加上它。
 const REPLY: u8 = 0x80;
+
+/// “你外侧的地址是什么”的操作码。
+const ADDRESS: u8 = 0;
 
 /// “映射这种协议的端口”的操作码。
 fn operation(protocol: Protocol) -> u8 {
@@ -62,6 +65,21 @@ pub(crate) async fn unmap(
 ) -> Result<(), String> {
     // 外部端口和租期都填 0 就是撤销
     ask(origin, gateway, operation(protocol), port, 0, 0).await.map(drop)
+}
+
+/// 问 gateway 它外侧的地址。只问不改：拿来看网关懂不懂 NAT-PMP，它外面是不是还隔着一层 NAT。
+pub(crate) async fn outer_address(
+    origin: Origin,
+    gateway: SocketAddrV4,
+) -> Result<Ipv4Addr, String> {
+    let reply = exchange(origin, gateway, &[VERSION, ADDRESS])
+        .await
+        .map_err(|error| format!("no answer from {gateway}: {error}"))?;
+    // 接下来是 4 个字节的启动时间，然后是地址
+    let &[_, _, _, _, a0, a1, a2, a3] = accepted(&reply, ADDRESS)? else {
+        return Err("the answer is truncated".to_owned());
+    };
+    Ok(Ipv4Addr::new(a0, a1, a2, a3))
 }
 
 /// 网关答应下来的：派的外部端口，和这份转发留多少秒。
@@ -114,21 +132,27 @@ async fn exchange(origin: Origin, gateway: SocketAddrV4, request: &[u8]) -> io::
     Err(io::ErrorKind::TimedOut.into())
 }
 
-/// 答复里网关答应下来的；operation 是请求的操作码。网关拒绝了、或者答复对不上请求，
-/// 返回原因。
-fn grant(reply: &[u8], operation: u8, internal: u16) -> Result<Grant, String> {
+/// 网关照办了的答复里，结果码后面的那一截；operation 是请求的操作码。网关拒绝了、或者答复
+/// 对不上请求，返回原因。
+fn accepted(reply: &[u8], operation: u8) -> Result<&[u8], String> {
     let &[VERSION, answered, r0, r1, ref rest @ ..] = reply else {
         return Err("the answer is not NAT-PMP".to_owned());
     };
     if answered != REPLY | operation {
-        return Err("the answer is not for this mapping request".to_owned());
+        return Err("the answer is not for this request".to_owned());
     }
     let result = u16::from_be_bytes([r0, r1]);
     if result != 0 {
         return Err(format!("the gateway refused: {}", refusal(result)));
     }
+    Ok(rest)
+}
+
+/// 答复里网关答应下来的；operation 是请求的操作码。网关拒绝了、或者答复对不上请求，
+/// 返回原因。
+fn grant(reply: &[u8], operation: u8, internal: u16) -> Result<Grant, String> {
     // 接下来是 4 个字节的启动时间，然后是内部端口、外部端口和租期
-    let &[_, _, _, _, i0, i1, e0, e1, l0, l1, l2, l3] = rest else {
+    let &[_, _, _, _, i0, i1, e0, e1, l0, l1, l2, l3] = accepted(reply, operation)? else {
         return Err("the answer is truncated".to_owned());
     };
     if u16::from_be_bytes([i0, i1]) != internal {
@@ -182,6 +206,19 @@ mod tests {
     fn a_refusal_may_be_cut_short_after_the_result_code() {
         let refused = grant(&[0, 130, 0, 2, 0, 1, 2, 3], TCP, 4443).unwrap_err();
         assert!(refused.contains("not authorized"), "{refused}");
+    }
+
+    #[test]
+    fn the_part_after_the_result_code_is_handed_over_only_when_the_gateway_agreed() {
+        let address = [0, 128, 0, 0, 0, 1, 2, 3, 203, 0, 113, 7];
+        assert_eq!(accepted(&address, ADDRESS), Ok(&address[4..]));
+        // 网关还没有外侧的地址
+        let refused = accepted(&[0, 128, 0, 3, 0, 1, 2, 3], ADDRESS).unwrap_err();
+        assert!(refused.contains("network failure"), "{refused}");
+        // 答的是别的请求、别的版本、空包
+        for reply in [&[0, 130, 0, 0, 0, 1, 2, 3][..], &[2, 128, 0, 0], &[]] {
+            assert!(accepted(reply, ADDRESS).is_err(), "{reply:?}");
+        }
     }
 
     #[test]

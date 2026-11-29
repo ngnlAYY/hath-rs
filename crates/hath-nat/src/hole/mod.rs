@@ -33,9 +33,6 @@ const STUN_SERVERS: [&str; 11] = [
     "turn.cloud-rtc.com:80",
 ];
 
-/// 问一台 STUN 服务器最多花这么久。
-const STUN_LIMIT: Duration = Duration::from_secs(5);
-
 /// 每发这么多次 keep-alive 请求，复查一次公网地址。
 const BEATS_PER_CHECK: u32 = 20;
 
@@ -190,7 +187,7 @@ impl Keeper {
         for _ in 0..self.stun_servers.len() {
             let server = &self.stun_servers[self.next_server];
             self.next_server = (self.next_server + 1) % self.stun_servers.len();
-            let answer = timeout(STUN_LIMIT, stun::observe(self.local, server))
+            let answer = timeout(stun::LIMIT, stun::observe(self.local, server))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
             match answer {

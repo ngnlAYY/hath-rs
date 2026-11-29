@@ -18,7 +18,9 @@ mod natpmp;
 mod origin;
 mod shared_port;
 mod stun;
+mod survey;
 mod upnp;
 
 pub use forward::{Forward, ForwardConfig, ForwardError, Protocol};
 pub use hole::{Hole, HoleConfig, PunchError};
+pub use survey::{Survey, survey};

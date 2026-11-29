@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -9,6 +10,9 @@ use tokio::net::TcpStream;
 use crate::shared_port::{self, Local};
 
 const DEFAULT_PORT: u16 = 3478;
+
+/// 问一台 STUN 服务器最多花这么久。
+pub(crate) const LIMIT: Duration = Duration::from_secs(5);
 
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;

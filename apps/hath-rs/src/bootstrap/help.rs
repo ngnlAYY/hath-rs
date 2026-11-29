@@ -115,6 +115,15 @@ NAT traversal:
   --nat-keepalive-host=HOST[:PORT]
                              HTTP server that keeps the mapping alive
                              (default: www.baidu.com)
+  --nat-probe                Look at how connections from outside can get in to
+                             this machine, say which of the options above can
+                             be used, and exit. It only looks: the router is
+                             asked whether it forwards ports and what its outer
+                             address is, and two STUN servers what address they
+                             see. Nothing is changed on the router, and the
+                             client does not log in. Goes by --host,
+                             --interface and --nat-stun-servers. Only on the
+                             command line
 
 Cache:
   --verify-cache             Check the SHA-1 of every cached file before the

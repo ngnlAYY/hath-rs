@@ -1,7 +1,7 @@
 //! 套接字在本机的这一头：从哪个地址出门，拴在哪块网卡上。
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use tokio::net::{TcpSocket, UdpSocket};
 
@@ -26,6 +26,17 @@ impl Origin {
             return Err(untied(interface));
         }
         Ok(socket)
+    }
+
+    /// 本机从这里跟 host 说话时用的地址。
+    pub(crate) async fn facing(self, host: SocketAddrV4) -> io::Result<Ipv4Addr> {
+        let socket = self.udp().await?;
+        // UDP 的 connect 不发包，只是让内核把路选好
+        socket.connect(host).await?;
+        match socket.local_addr()? {
+            SocketAddr::V4(local) => Ok(*local.ip()),
+            SocketAddr::V6(_) => Err(io::ErrorKind::AddrNotAvailable.into()),
+        }
     }
 
     /// 一个从这里出门、还没有连的 TCP 套接字，端口由系统挑。
