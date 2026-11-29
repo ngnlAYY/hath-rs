@@ -3,13 +3,14 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Write};
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use tracing::level_filters::LevelFilter;
-use tracing::warn;
+use tracing::{error, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Layer, Registry, fmt, reload};
@@ -106,7 +107,21 @@ pub(crate) fn init() -> Logs {
         )
         .with(fmt::layer().with_ansi(false).with_writer(err.clone()).with_filter(LevelFilter::WARN))
         .init();
+    record_panics();
     Logs { out, err, console }
+}
+
+/// 程序里哪一处出了岔子（panic），除了照旧打在 stderr 上，也记进日志：只看日志文件的人，也
+/// 看得到是哪一行、说了什么。
+fn record_panics() {
+    let print = panic::take_hook();
+    panic::set_hook(Box::new(move |panic| {
+        let place =
+            panic.location().map_or_else(|| "an unknown place".to_owned(), ToString::to_string);
+        let said = panic.payload_as_str().unwrap_or("nothing");
+        error!("Internal error (a panic) at {place}: {said}");
+        print(panic);
+    }));
 }
 
 impl Logs {
@@ -186,6 +201,26 @@ mod tests {
         write(&log, &["4\n", "5\n"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "5\n");
         assert_eq!(fs::read_to_string(dir.path().join("log_err.old")).unwrap(), "3\n4\n");
+    }
+
+    #[test]
+    fn a_panic_is_written_to_the_log_with_its_place_and_what_it_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(LogFile::new(10));
+        log.open(dir.path().join("log_err")).unwrap();
+        let logging =
+            tracing_subscriber::registry().with(fmt::layer().with_ansi(false).with_writer(log));
+        record_panics();
+
+        tracing::subscriber::with_default(logging, || {
+            let broke = panic::catch_unwind(|| panic!("the roof fell in"));
+            assert!(broke.is_err());
+        });
+
+        let written = fs::read_to_string(dir.path().join("log_err")).unwrap();
+        assert!(written.contains("ERROR"), "{written}");
+        let place = format!("at {}:", file!());
+        assert!(written.contains(&place) && written.contains(": the roof fell in"), "{written}");
     }
 
     #[test]
