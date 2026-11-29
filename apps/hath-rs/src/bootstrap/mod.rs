@@ -10,6 +10,7 @@ mod listener;
 mod login;
 mod nat;
 mod storage;
+mod survive;
 
 use std::convert::Infallible;
 use std::error::Error;
@@ -34,6 +35,7 @@ use tracing::{error, info, warn};
 use self::cli::Options;
 use self::nat::Mapping;
 use self::storage::Scan;
+use self::survive::surviving;
 use crate::logging::Logs;
 use crate::upkeep::{self, Upkeep};
 
@@ -333,7 +335,9 @@ impl Client {
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = self.operate(scanning, logs) => Some(reason),
+            reason = surviving(self.operate(scanning, logs)) => Some(reason.unwrap_or_else(|| {
+                "An internal error (a panic) stopped the client; the log says where.".to_owned()
+            })),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
