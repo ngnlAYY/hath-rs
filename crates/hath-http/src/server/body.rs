@@ -127,14 +127,17 @@ impl Sink {
         self.throttle.as_deref().map_or(MAX_CHUNK, throttle::chunk_size)
     }
 
-    /// 等到轮得上送 length 个字节的一块数据：限速放行了，连接那边也腾出了地方。数据等轮到了再去
+    /// 等到轮得上送 length 个字节的一块数据：连接那边腾出了地方，限速也放行了。数据等轮到了再去
     /// 读，等着的时候手里就不必攥着它。返回 None 表示连接已经没了，或者对端太久不读，不用再送。
     pub(crate) async fn turn(&self, length: usize) -> Option<mpsc::Permit<'_, Bytes>> {
         let waiting = async {
+            // 先等连接，再占限速的额度：额度是几条连接共用的，占了就该马上用掉，不能让一个
+            // 不读的对端占着
+            let turn = self.chunks.reserve().await.ok()?;
             if let Some(throttle) = &self.throttle {
                 throttle.acquire(length).await;
             }
-            self.chunks.reserve().await.ok()
+            Some(turn)
         };
         match tokio::time::timeout(STALL_TIMEOUT, waiting).await {
             Ok(turn) => turn,
@@ -230,6 +233,24 @@ mod tests {
 
         sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
         assert_eq!(start.elapsed(), Duration::ZERO);
+        sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+        assert_eq!(start.elapsed(), Duration::from_millis(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_is_not_reading_takes_nothing_from_the_speed_limit() {
+        let throttle = Throttle::new(100_000).map(Arc::new);
+        let (stuck, _unread) = channel(throttle.clone(), Arc::new(Session::default()));
+        let (sink, mut receiver) = channel(throttle, Arc::new(Session::default()));
+        tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        let start = Instant::now();
+
+        // 这一路的对端不读：头一块占住了通道，下一块就一直轮不上
+        stuck.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+        tokio::spawn(async move { stuck.turn(2000).await.is_none() });
+        tokio::task::yield_now().await;
+
+        // 另一路紧跟在送出去的那一块后面，中间没有给轮不上的那一块留出空来
         sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
         assert_eq!(start.elapsed(), Duration::from_millis(20));
     }
