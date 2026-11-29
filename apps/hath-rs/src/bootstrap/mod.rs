@@ -58,6 +58,9 @@ const FAILURE_PAUSE: Duration = Duration::from_secs(5);
 /// 停止接受连接之后，最多再等这么多秒，让已经在处理的请求做完。
 const DRAIN_SECONDS: u64 = 25;
 
+/// 主流程自己出了岔子（panic）时，说给用户的缘故。
+const PANICKED: &str = "An internal error (a panic) stopped the client; the log says where.";
+
 const FAREWELLS: [&str; 5] = [
     "I don't hate you",
     "Whyyyyyyyy...",
@@ -140,13 +143,28 @@ async fn run_client(
     descriptors::raise_limit();
 
     // 启动阶段被打断就直接退出：还没有登记到网络里，没有什么要收尾的
-    let (client, scanning) = tokio::select! {
+    let (mut client, scanning) = tokio::select! {
         started = Client::start(options, settings) => started?,
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
             return Ok(());
         }
     };
+    // 这时路由器上可能已经有转发了：报到没有做成的话，不管是出了错、出了岔子还是被打断，
+    // 都先把它撤掉再走
+    tokio::select! {
+        registered = surviving(client.register()) => {
+            if let Err(error) = registered.unwrap_or_else(|| Err(PANICKED.into())) {
+                client.withdraw_forward().await;
+                return Err(error);
+            }
+        }
+        () = exit_requested() => {
+            info!("Interrupted during startup; exiting.");
+            client.withdraw_forward().await;
+            return Ok(());
+        }
+    }
     client.serve(scanning, logs).await
 }
 
@@ -175,6 +193,8 @@ struct Client {
     mapping: Option<Mapping>,
     /// 请路由器转发监听的端口的那些差事，一个端口一份；没有要求转发时是空的。
     forwards: Vec<Forward>,
+    /// 路由器这一回答应了转发 TCP 的那个端口。
+    forwarded: bool,
     /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
     /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
@@ -182,7 +202,7 @@ struct Client {
 }
 
 impl Client {
-    /// 走完启动流程。返回的第二项是缓存还在后台进行的清点。
+    /// 走完启动流程里向服务器报到之前的那些步骤。返回的第二项是缓存还在后台进行的清点。
     async fn start(options: Options, settings: Settings) -> Result<(Self, Scan), Box<dyn Error>> {
         let mut credentials = login::load(&options.data_dir).await?;
 
@@ -280,7 +300,7 @@ impl Client {
             None
         }
         .unzip();
-        let mut client = Self {
+        let client = Self {
             options,
             credentials,
             settings,
@@ -291,26 +311,26 @@ impl Client {
             metrics,
             mapping,
             forwards: forwards.unwrap_or_default(),
+            forwarded: forwarded == Some(true),
             start_downloader,
             registered: false,
         };
-        client.registered = match handshake::register(&client.rpc, &client.settings).await {
-            Ok(registered) => registered,
-            Err(error) => {
-                client.withdraw_forward().await;
-                return Err(error);
-            }
-        };
-        if !client.registered && client.mapping.is_some() {
+        Ok((client, scanning))
+    }
+
+    /// 向服务器报到：它回连测试通过了，才把本客户端登记到网络里。
+    async fn register(&mut self) -> Result<(), Box<dyn Error>> {
+        self.registered = handshake::register(&self.rpc, &self.settings).await?;
+        if !self.registered && self.mapping.is_some() {
             warn!(
                 "With --nat-punch, a failed connectivity test usually means that the NAT is not full cone, or that a firewall on the way drops incoming connections."
             );
-        } else if !client.registered && forwarded == Some(true) {
+        } else if !self.registered && self.forwarded {
             warn!(
                 "With --nat-forward, a failed connectivity test usually means that the router is itself behind another NAT, such as a carrier's; in that case add --nat-punch."
             );
         }
-        Ok((client, scanning))
+        Ok(())
     }
 
     /// 运行到被要求退出，或者出了没法继续的错为止，然后收尾。
@@ -322,9 +342,7 @@ impl Client {
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = surviving(self.operate(scanning, logs)) => Some(reason.unwrap_or_else(|| {
-                "An internal error (a panic) stopped the client; the log says where.".to_owned()
-            })),
+            reason = surviving(self.operate(scanning, logs)) => Some(reason.unwrap_or_else(|| PANICKED.to_owned())),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
