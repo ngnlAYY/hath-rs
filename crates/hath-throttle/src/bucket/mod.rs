@@ -7,7 +7,10 @@ use tokio::time::Instant;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
-/// 限速。不攒额度：闲了多久都不能突发，放行的字节在时间上均匀排开。
+/// tokio 的定时器只准到一毫秒：比这短的觉，睡下去就是一整毫秒。
+const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
+
+/// 限速。不攒额度：闲了多久都不能突发，放行的字节在时间上均匀排开（细到一毫秒为止，见 acquire）。
 pub struct Throttle {
     bytes_per_second: u64,
     /// 下一份数据最早可以放行的时刻。
@@ -26,14 +29,20 @@ impl Throttle {
     }
 
     /// 等到轮到这 bytes 个字节。
+    ///
+    /// 还差不到一毫秒就轮到的不等：定时器睡不出这么短的觉，硬睡的话，限速定得高时远远够不到它。
+    /// 账照记，所以提前走的至多是一毫秒的量，长远看速率不变。
     pub async fn acquire(&self, bytes: usize) {
-        let turn = {
+        let (turn, wait) = {
             let mut next = self.next.lock();
-            let turn = (*next).max(Instant::now());
+            let now = Instant::now();
+            let turn = (*next).max(now);
             *next = turn + self.time_for(bytes);
-            turn
+            (turn, turn.duration_since(now))
         };
-        tokio::time::sleep_until(turn).await;
+        if wait >= TIMER_RESOLUTION {
+            tokio::time::sleep_until(turn).await;
+        }
     }
 
     /// 照这个限速，bytes 个字节要占多长时间。
@@ -69,6 +78,27 @@ mod tests {
         assert_eq!(resumed.elapsed(), Duration::ZERO);
         throttle.acquire(1).await;
         assert_eq!(resumed.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_too_short_for_the_timer_are_skipped_but_still_counted() {
+        let throttle = Throttle::new(1_000_000).unwrap();
+        let start = Instant::now();
+        // 每 100 个字节占十分之一毫秒：头十份轮到的时刻离现在都不到一毫秒，不等
+        for _ in 0..10 {
+            throttle.acquire(100).await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // 第十一份正好排在一毫秒之后：前面没等的时间一点没少算
+        throttle.acquire(100).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(1));
+
+        // 一秒的量照样要走满一秒
+        for _ in 11..10_000 {
+            throttle.acquire(100).await;
+        }
+        throttle.acquire(0).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
