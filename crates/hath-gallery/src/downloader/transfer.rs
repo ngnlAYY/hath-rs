@@ -26,7 +26,8 @@ const FETCH_ATTEMPTS: u32 = 3;
 /// 不限速时同时下载这么多个文件，与 hath-rust 一样。
 const CONCURRENT_DOWNLOADS: usize = 4;
 
-/// 还没下载完的文件带着这个后缀，免得半截的文件被当成完整的。
+/// 还没下载完的文件先叫页码加这个后缀，免得半截的文件被当成完整的。不在它最后的名字后面
+/// 接后缀：那个名字可以长到文件系统容许的上限，再接上几个字符就建不出来了。
 const PARTIAL_SUFFIX: &str = ".part";
 
 /// 一次下载没有成功的原因。
@@ -101,7 +102,7 @@ impl Transfers {
     ) -> bool {
         let page = file.page;
         let path = dir.join(&file.filename);
-        let partial = dir.join(format!("{}{PARTIAL_SUFFIX}", file.filename));
+        let partial = dir.join(format!("{page}{PARTIAL_SUFFIX}"));
         let started = Instant::now();
         let digest = self.fetch(source, &partial, via_proxy).await;
         let complete = match (digest, &file.sha1) {
@@ -274,6 +275,29 @@ mod tests {
         assert_eq!(digest, Some(sha1_hex("page")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "page");
         assert_eq!(forwarded.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_file_with_the_longest_name_the_server_may_give_is_downloaded() {
+        let (source, _) = answering("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npage").await;
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        let transfers = Transfers::new(Arc::default(), fetcher, Arc::default());
+        // 250 个字符加扩展名：再长一点文件系统就不收了
+        let file = GalleryFile {
+            page: 7,
+            fileindex: 1,
+            xres: "org".to_owned(),
+            sha1: Some(sha1_hex("page")),
+            filename: format!("{}.jpg", "a".repeat(250)),
+        };
+
+        let source = format!("http://{source}/page");
+        assert!(transfers.download(1, dir.path(), &file, &source, false).await);
+
+        assert_eq!(std::fs::read_to_string(dir.path().join(&file.filename)).unwrap(), "page");
+        // 下载时用的那个名字没有留下
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
