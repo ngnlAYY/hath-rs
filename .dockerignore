@@ -1,4 +1,6 @@
 .git
+# 检查用的工作流与镜像无关：改了它不必重新构建。
+.github
 target
 # 本机的 mise 覆盖配置不进镜像的构建。
 mise.local.toml
