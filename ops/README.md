@@ -1,0 +1,27 @@
+# 运维
+
+配置的示例见 [ops/config/examples/hath-rs.toml](config/examples/hath-rs.toml)。
+
+## 停止客户端要给够时间
+
+收到 SIGTERM、SIGINT 或 SIGHUP，客户端依次做完下面几件事才退出：
+
+| 步骤 | 最长 | 平常 |
+| --- | --- | --- |
+| 把缓存清单存盘，然后告诉服务器要下线（`client_stop`） | 等服务器答复 10 秒 | 不到 1 秒 |
+| 继续接受连接：服务器还会有一小会儿把请求派过来 | 5 秒 | 5 秒 |
+| 不再接受新连接，等已经在处理的请求做完 | 24 秒 | 没有请求在处理时不等 |
+| 启用了 `--nat-forward` 时，请路由器撤掉端口转发 | 5 秒 | 不到 1 秒 |
+
+合计最长 44 秒左右；没有请求在处理时 5 到 7 秒。
+
+没做完就被 SIGKILL 的话，缓存清单不会丢（它是头一件事），但是正在发的文件断在半路，路由器上的
+转发也没有人去撤：有租期的要等它自己过期（要的租期是 3 分钟），只肯做不过期映射的路由器会一直
+留着。
+
+Docker 默认等不了这么久：`docker stop` 发出 SIGTERM 之后只等 10 秒，到时还没退出就发 SIGKILL。
+Dockerfile 里没有能设这个时限的指令，要在运行容器的地方放宽到 60 秒：
+
+- `docker run --stop-timeout 60 …`：此后 `docker stop` 和 `docker restart` 都照它来；
+- 或者只在停的那一回：`docker stop -t 60 <容器>`；
+- Compose 里给服务写 `stop_grace_period: 1m`。

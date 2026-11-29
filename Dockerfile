@@ -35,4 +35,5 @@ ENV MALLOC_ARENA_MAX=2
 # 临时文件收进缓存时只用改名，不用复制
 WORKDIR /hath
 VOLUME /hath
+# 停下来要收尾，最长四十多秒，而 docker stop 默认只等 10 秒：运行容器时要放宽，见 ops/README.md
 ENTRYPOINT ["hath-rs"]
