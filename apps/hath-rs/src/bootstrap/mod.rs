@@ -396,7 +396,8 @@ impl Client {
         }
     }
 
-    /// 打洞得到的映射变了，就没有人连得进来了：等到那时，返回原因。没有打洞时一直等下去。
+    /// 打洞得到的映射变了，或者没有人守着它了，就没有人连得进来了：等到那时，返回原因。没有
+    /// 打洞时一直等下去。
     async fn mapping_lost(&self) -> String {
         match &self.mapping {
             Some(mapping) => mapping.lost().await,

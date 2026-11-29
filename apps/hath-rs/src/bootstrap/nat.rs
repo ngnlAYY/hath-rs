@@ -98,9 +98,12 @@ impl Mapping {
         if current == self.public { Ok(()) } else { Err(self.changed_to(current).into()) }
     }
 
-    /// 等到映射变了，返回没法继续的原因。
+    /// 等到映射变了，或者没有人守着它了，返回没法继续的原因。
     pub(super) async fn lost(&self) -> String {
-        self.changed_to(self.hole.moved(self.public).await)
+        match self.hole.moved(self.public).await {
+            Some(current) => self.changed_to(current),
+            None => "The task that keeps the NAT mapping open has stopped; the client has to be started again to punch a new hole.".to_owned(),
+        }
     }
 
     fn changed_to(&self, current: SocketAddrV4) -> String {

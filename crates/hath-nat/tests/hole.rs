@@ -188,7 +188,7 @@ async fn a_change_of_the_public_address_is_noticed() {
     assert!(unchanged.is_err(), "the address did not change yet");
 
     skew.store(7, Ordering::Relaxed);
-    let moved = timeout(Duration::from_secs(10), hole.moved(original)).await.unwrap();
+    let moved = timeout(Duration::from_secs(10), hole.moved(original)).await.unwrap().unwrap();
     assert_eq!(moved.port(), original.port() + 7);
     assert_eq!(hole.public_addr(), moved);
 }

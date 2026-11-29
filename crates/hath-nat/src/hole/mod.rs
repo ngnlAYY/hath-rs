@@ -3,7 +3,6 @@
 
 use std::error::Error;
 use std::fmt;
-use std::future;
 use std::io;
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -157,15 +156,13 @@ impl Hole {
         *self.public.borrow()
     }
 
-    /// 等到公网地址不再是 known，返回新的地址。
-    pub async fn moved(&self, known: SocketAddrV4) -> SocketAddrV4 {
+    /// 等到公网地址不再是 known，返回新的地址。None 是等不到了：守着映射的后台任务没了，
+    /// 映射没有人维持，地址变了也没有人知道。
+    pub async fn moved(&self, known: SocketAddrV4) -> Option<SocketAddrV4> {
         let mut public = self.public.clone();
-        let moved = public.wait_for(|&current| current != known).await.map(|current| *current);
-        match moved {
-            Ok(current) => current,
-            // 后台任务只随 Hole 一起结束，走不到这里
-            Err(_) => future::pending().await,
-        }
+        // 发送的那一头在后台任务手里：任务没了，这里等到的才是错
+        let moved = public.wait_for(|&current| current != known).await;
+        moved.ok().map(|current| *current)
     }
 }
 
@@ -265,5 +262,25 @@ impl Keeper {
                 warn!("The NAT now maps this client to {address}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_keeper_that_died_ends_the_wait_for_a_new_address() {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
+        let (announce, public) = watch::channel(address);
+        let keeper = tokio::spawn(async move {
+            let _announce = announce;
+            panic!("the keeper broke off");
+        });
+        let hole = Hole { local_port: address.port(), public, keeper };
+
+        let moved = timeout(Duration::from_secs(5), hole.moved(address)).await;
+
+        assert_eq!(moved, Ok(None));
     }
 }
