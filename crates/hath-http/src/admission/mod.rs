@@ -38,6 +38,12 @@ impl Peer {
         };
         Self { ip, rpc_server, local }
     }
+
+    /// 是不是从本机或者本地网络来的。与 local 不同，本客户端自己的公网地址不算在内：在运营商的
+    /// NAT 后面，那个地址是同别的用户共用的。
+    pub(crate) fn on_own_network(self) -> bool {
+        matches!(self.ip, IpAddr::V4(ip) if is_local(ip))
+    }
 }
 
 /// 回环、私有和链路本地地址，范围与官方客户端的 localNetworkPattern 里 IPv4 的那些相同。
@@ -239,10 +245,16 @@ mod tests {
         assert!(!other.local && !other.rpc_server);
         let neighbour = Peer::classify(ip("192.168.1.2"), &settings);
         assert!(neighbour.local && !neighbour.rpc_server);
+        // 自己的公网地址上也可能是共用它的外人，本地网络里的才是自己人
+        assert!(
+            neighbour.on_own_network()
+                && Peer::classify(ip("127.0.0.1"), &settings).on_own_network()
+        );
+        assert!(!own.on_own_network() && !other.on_own_network() && !server.on_own_network());
         // H@H 只走 IPv4：别的地址哪一类都不是，说不查来路也一样
         settings.apply("disable-ip-origin-check", "true").unwrap();
         let beyond = Peer::classify(ip("::1"), &settings);
-        assert!(!beyond.local && !beyond.rpc_server);
+        assert!(!beyond.local && !beyond.rpc_server && !beyond.on_own_network());
     }
 
     #[test]

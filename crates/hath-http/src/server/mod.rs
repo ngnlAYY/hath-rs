@@ -90,7 +90,7 @@ pub struct Context {
     pub sni_strict: bool,
     /// 服务做了什么都记在这里面。
     pub metrics: Arc<Metrics>,
-    /// 谁来要 /metrics 就把这些读数给谁。
+    /// 本机和本地网络里的对端来要 /metrics，就把这些读数给它。
     pub metrics_endpoint: bool,
     /// 在这个 UDP 套接字上也用 HTTP/3 答复；None 是不开 HTTP/3。套接字上设了 DSCP 标记的话，
     /// 发出去的包都带着它。

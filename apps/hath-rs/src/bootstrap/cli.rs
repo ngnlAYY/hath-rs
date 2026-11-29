@@ -62,7 +62,9 @@ Network:
                              address do not see whose it is. May turn away
                              visitors that would otherwise have been served
   --enable-metrics           Answer /metrics on the same port with the client's
-                             counters in the OpenMetrics format, for Prometheus
+                             counters in the OpenMetrics format, for Prometheus.
+                             Only this machine and private addresses are
+                             answered; to anyone else there is no such page
   --enable-h3                Experimental: answer over HTTP/3 as well, on the UDP
                              port with the number of the port the client listens
                              on. Visitors are told to come to that number, so it
@@ -187,7 +189,7 @@ pub(crate) struct Options {
     pub disable_server_header: bool,
     /// 证书只出示给要对了名字的对端。
     pub sni_strict: bool,
-    /// 谁来要 /metrics 就把读数给谁。
+    /// 本机和本地网络里的对端来要 /metrics，就把读数给它。
     pub enable_metrics: bool,
     /// 在同号的 UDP 端口上也用 HTTP/3 答复。
     pub enable_h3: bool,

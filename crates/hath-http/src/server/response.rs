@@ -211,7 +211,9 @@ async fn answer(
     headers: &HeaderMap,
     target: &str,
 ) -> Reply {
-    if shared.metrics_endpoint && target.split('?').next() == Some(METRICS_PATH) {
+    // 这个端口是对所有人开着的，读数却只给本机和本地网络里的对端：别处来要，就当没有这个地址
+    let metrics = shared.metrics_endpoint && peer.on_own_network();
+    if metrics && target.split('?').next() == Some(METRICS_PATH) {
         return metrics_reply(shared);
     }
     let server_time = shared.settings.read().server_time();
@@ -390,8 +392,8 @@ mod tests {
         fs::write(path, CONTENT).unwrap();
     }
 
-    /// 一个跑着的服务，缓存在 cache_dir，里面还什么都没有。RPC 服务器的地址上没有人在听：
-    /// 真去向上游取文件的话，问不到去哪里取，得到的是 404。
+    /// 一个跑着的服务，缓存在 cache_dir，里面还什么都没有；读数给人看。RPC 服务器的地址上
+    /// 没有人在听：真去向上游取文件的话，问不到去哪里取，得到的是 404。
     async fn serving(cache_dir: &Path, temp_dir: &Path) -> Server {
         let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
         let mut settings = Settings::default();
@@ -418,11 +420,38 @@ mod tests {
             server_header: true,
             sni_strict: false,
             metrics: Arc::new(Metrics::new()),
-            metrics_endpoint: false,
+            metrics_endpoint: true,
             quic: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         Server::start(listener, &p12.to_der(), context).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_metrics_are_for_this_machine_and_its_own_network_only() {
+        let (cache_dir, temp_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = serving(cache_dir.path(), temp_dir.path()).await;
+        let ask = async |address: &str, target: &str| {
+            let peer = Peer::classify(address.parse().unwrap(), &Settings::default());
+            let (session, headers) = (Session::default(), HeaderMap::new());
+            let reply =
+                answer(&server.shared, peer, &session, &Method::GET, &headers, target).await;
+            let text = match reply.content {
+                Content::Text(text) => text,
+                _ => panic!("{target} was not answered with a page of text"),
+            };
+            (reply.status, reply.content_type, text)
+        };
+
+        for near in ["127.0.0.1", "192.168.1.2", "10.0.0.5"] {
+            let (status, content_type, text) = ask(near, "/metrics").await;
+            assert_eq!((status, content_type), (StatusCode::OK, OPENMETRICS), "{near}");
+            assert!(text.contains("hath_cache_count"), "{near}");
+        }
+        // 别处来要，得到的与随便一个没有的地址一模一样
+        let refused = ask("203.0.113.8", "/metrics").await;
+        assert_eq!(refused.0, StatusCode::NOT_FOUND);
+        assert_eq!(refused, ask("203.0.113.8", "/nowhere").await);
     }
 
     #[tokio::test]

@@ -54,7 +54,7 @@
 #disable-server-header = true
 # 可选：证书只出示给要对了名字的对端，扫描器拿地址直接来试时看不到；默认 false。可能把本来能服务的访问者挡在外面。
 #sni-strict = true
-# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。
+# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。只答复本机和私有地址，别处来要的当作没有这个地址。
 #enable-metrics = true
 # 可选，实验性：在同号的 UDP 端口上也用 HTTP/3 答复；默认 false。那个 UDP 端口得从外面以同一个号连得进来；与 nat-punch 同用时不起作用。
 #enable-h3 = true
