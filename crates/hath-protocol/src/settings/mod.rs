@@ -123,8 +123,25 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 应用一条设置。键不区分大小写，连字符与下划线等价。
+    /// 应用服务器下发的一条设置。键不区分大小写，连字符与下划线等价。开关与官方客户端一样，
+    /// 不是 true 就算 false。
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
+        self.set(key, value, |value| Ok(value == "true"))
+    }
+
+    /// 应用人写下的一条设置，命令行上的或者配置文件里的。与 apply 只差在开关上：只认 true 和
+    /// false，写成别的多半是写错了。
+    pub fn apply_strict(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
+        self.set(key, value, parse)
+    }
+
+    /// 应用一条设置；开关的值交给 flag 去读。
+    fn set(
+        &mut self,
+        key: &str,
+        value: &str,
+        flag: fn(&str) -> Result<bool, ApplyError>,
+    ) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
@@ -157,7 +174,7 @@ impl Settings {
             "static_range_count" => self.static_range_count = parse(value)?,
             // 后一个是 hath-rust 的写法
             "max_connections" | "max_connection" => self.max_connections = parse(value)?,
-            "verify_cache" => self.verify_cache = value == "true",
+            "verify_cache" => self.verify_cache = flag(value)?,
             "filesystem_blocksize" => {
                 let size = parse(value)?;
                 if size > MAX_FILESYSTEM_BLOCKSIZE {
@@ -167,17 +184,17 @@ impl Settings {
             }
             "disable_bwm" => {
                 // 与官方客户端一样，上行不限速时下载也不限速
-                self.disable_bwm = value == "true";
+                self.disable_bwm = flag(value)?;
                 self.disable_download_bwm = self.disable_bwm;
             }
-            "disable_download_bwm" => self.disable_download_bwm = value == "true",
-            "skip_free_space_check" => self.skip_free_space_check = value == "true",
+            "disable_download_bwm" => self.disable_download_bwm = flag(value)?,
+            "skip_free_space_check" => self.skip_free_space_check = flag(value)?,
             "max_allowed_filesize" => self.max_allowed_filesize = parse(value)?,
             "max_filename_length" => self.max_filename_length = parse(value)?,
-            "disable_flood_control" => self.disable_flood_control = value == "true",
-            "disable_ip_origin_check" => self.disable_ip_origin_check = value == "true",
-            "disable_file_verification" => self.disable_file_verification = value == "true",
-            "disable_logging" => self.disable_logging = value == "true",
+            "disable_flood_control" => self.disable_flood_control = flag(value)?,
+            "disable_ip_origin_check" => self.disable_ip_origin_check = flag(value)?,
+            "disable_file_verification" => self.disable_file_verification = flag(value)?,
+            "disable_logging" => self.disable_logging = flag(value)?,
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
@@ -329,6 +346,34 @@ mod tests {
         assert_eq!(settings.apply("filesystem_blocksize", "65536"), Ok(()));
         assert_eq!(settings.apply("filesystem_blocksize", "65537"), Err(ApplyError::Invalid));
         assert_eq!(settings.filesystem_blocksize, 65536);
+    }
+
+    #[test]
+    fn a_switch_from_the_server_is_off_unless_true_but_a_written_one_is_true_or_false() {
+        let mut settings = Settings::default();
+        for (value, on) in
+            [("true", true), ("false", false), ("TRUE", false), ("1", false), ("", false)]
+        {
+            settings.apply("disable_bwm", "true").unwrap();
+            assert_eq!(settings.apply("disable_bwm", value), Ok(()), "{value}");
+            assert_eq!(settings.disable_bwm, on, "{value}");
+        }
+
+        for wrong in ["TRUE", "1", "yes", ""] {
+            assert_eq!(settings.apply_strict("disable-bwm", wrong), Err(ApplyError::Invalid));
+            assert_eq!(settings.apply_strict("verify_cache", wrong), Err(ApplyError::Invalid));
+        }
+        assert!(!settings.disable_bwm && !settings.verify_cache);
+        settings.apply_strict("disable-bwm", "true").unwrap();
+        assert!(settings.disable_bwm && settings.disable_download_bwm);
+        settings.apply_strict("disable-bwm", "false").unwrap();
+        assert!(!settings.disable_bwm);
+
+        // 别的设置两边是一样的
+        settings.apply_strict("max_connections", "77").unwrap();
+        assert_eq!(settings.max_connections(), 77);
+        assert_eq!(settings.apply_strict("max_connections", "many"), Err(ApplyError::Invalid));
+        assert_eq!(settings.apply_strict("no_such_setting", "1"), Err(ApplyError::Unknown));
     }
 
     #[test]

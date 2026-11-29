@@ -97,11 +97,8 @@ pub(crate) async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
 
 async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>> {
     // 日志往哪里写、控制台上打多少都看命令行，所以先读它；这之前的话只上得了控制台
-    let (options, settings) = cli::parse(args);
+    let (options, settings) = cli::parse(args)?;
     logs.quiet(options.quiet);
-    if let Some(mistake) = &options.mistake {
-        return Err(mistake.as_str().into());
-    }
     if let Some(interface) = options.interface
         && let Err(error) = listener::try_interface(interface)
     {
