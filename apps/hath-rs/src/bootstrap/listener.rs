@@ -145,8 +145,12 @@ mod tests {
     #[tokio::test]
     async fn a_host_narrows_the_listening_down_to_its_address() {
         let home = Ipv4Addr::new(127, 0, 0, 4);
-        let listener = listen(Local { address: Some(home), ..marked(0) }, free_port()).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        // 127.0.0.1 上的这个端口自己占着（不听）：放掉的话，别的测试正好听到它上面，下面那一连
+        // 就连上了
+        let elsewhere = TcpSocket::new_v4().unwrap();
+        elsewhere.bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let port = elsewhere.local_addr().unwrap().port();
+        let _listener = listen(Local { address: Some(home), ..marked(0) }, port).unwrap();
 
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
         TcpStream::connect((home, port)).await.unwrap();
