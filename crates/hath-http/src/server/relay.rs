@@ -47,6 +47,8 @@ pub(crate) struct Relayed {
 pub(crate) enum Stage {
     /// 还在问服务器去哪里取、等上游答复。
     Asking,
+    /// 不用取：文件已经在缓存里了。
+    Stored,
     /// 上游答复了，正文正在下载。
     Flowing(Relayed),
     /// 取不了；带着的是该答复给请求方的状态码。
@@ -109,12 +111,14 @@ impl From<io::Error> for Failure {
 
 /// 向上游取 file，或者搭上已经在取它的那一回。上游的响应头回来、确认可用之后返回，正文由
 /// 另一个任务接着下载；取不了时返回该答复给请求方的状态码。
+///
+/// 得到 None 是不用取：请求方在缓存里没找到它、再到这里来的工夫，上一回下载把它收进缓存了。
 pub(crate) async fn start(
     shared: &Arc<Shared>,
     file: HvFile,
     fileindex: &str,
     xres: &str,
-) -> Result<Relayed, StatusCode> {
+) -> Result<Option<Relayed>, StatusCode> {
     let mut stage = shared
         .relays
         .lock()
@@ -122,7 +126,8 @@ pub(crate) async fn start(
         .or_insert_with(|| launch(shared, file, fileindex, xres))
         .clone();
     match stage.wait_for(|stage| !matches!(stage, Stage::Asking)).await.as_deref() {
-        Ok(Stage::Flowing(relayed)) => Ok(relayed.clone()),
+        Ok(Stage::Stored) => Ok(None),
+        Ok(Stage::Flowing(relayed)) => Ok(Some(relayed.clone())),
         Ok(Stage::Refused(status)) => Err(*status),
         // 取文件的任务没留下结果就没了：它中途出了岔子
         Ok(Stage::Asking) | Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -141,6 +146,13 @@ fn launch(
     tokio::spawn(async move {
         // 任务收场时文件要么已经在缓存里，要么没取成：再有人来要，就不该搭这一回了
         let _listed = Listed { relays: &shared.relays, file };
+        // 上一回下载是先把文件收进缓存、再从登记表里除名的，而这个任务登记在它除名之后：它
+        // 收进去的文件这时一定看得到。登记着的这段时间里也没有别人会去取这个文件
+        let cache = shared.cache.clone();
+        if matches!(blocking(move || Ok(cache.holds(&file))).await, Ok(true)) {
+            stage.send_replace(Stage::Stored);
+            return;
+        }
         let job = Job::new(&shared, file, &fileindex, &xres).await;
         match job.open().await {
             Ok((incoming, index, relayed, temp, transfer)) => {

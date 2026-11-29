@@ -279,6 +279,12 @@ impl Cache {
         }
     }
 
+    /// 缓存里有没有这个文件，大小也对。只是看一眼，不算一次访问。
+    pub fn holds(&self, file: &HvFile) -> bool {
+        fs::metadata(file.local_path(&self.dir))
+            .is_ok_and(|found| found.len() == u64::from(file.size()))
+    }
+
     /// 打开缓存里的一个文件准备发送；它不在、或者大小不对时是 None。
     /// 同时记下这次访问，第二项就是 mark_recently_accessed 的结果。
     pub fn open_file(&self, file: &HvFile) -> io::Result<Option<(File, bool)>> {
@@ -817,6 +823,22 @@ mod tests {
         assert_eq!(content, b"0123456789");
         assert!(first_access);
         assert!(!cache.open_file(&file).unwrap().unwrap().1);
+    }
+
+    #[test]
+    fn holds_tells_whether_a_file_is_there_without_counting_as_an_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = store(dir.path(), b"0123456789", 8 * DAY);
+        let cache = Cache::open(dir.path(), &settings_for(&[file])).unwrap();
+
+        assert!(cache.holds(&file));
+        // 头一次访问还留着，没有被这一眼用掉
+        assert!(cache.open_file(&file).unwrap().unwrap().1);
+
+        fs::write(file.local_path(dir.path()), b"01234").unwrap();
+        assert!(!cache.holds(&file));
+        fs::remove_file(file.local_path(dir.path())).unwrap();
+        assert!(!cache.holds(&file));
     }
 
     #[test]

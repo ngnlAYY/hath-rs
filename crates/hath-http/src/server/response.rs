@@ -286,27 +286,45 @@ async fn file_reply(
     if conditional::not_modified(headers, &etag) {
         return Reply::not_modified(file, etag);
     }
+    let condition = (method, headers);
+    if let Some(reply) = cached_reply(shared, condition, file, &etag).await {
+        return reply;
+    }
+    // 上游的文件是边下边转的，只能从头发起：这时不理会 Range
+    match relay::start(shared, file, fileindex, xres).await {
+        Ok(Some(relayed)) => Reply::file(file, etag, Content::Relay { relayed, file }),
+        // 刚才在缓存里还没有，这会儿别的请求已经把它取回来了
+        Ok(None) => cached_reply(shared, condition, file, &etag)
+            .await
+            .unwrap_or_else(|| Reply::error(StatusCode::NOT_FOUND)),
+        Err(status) => Reply::error(status),
+    }
+}
+
+/// 从缓存里发 file；缓存里没有它时是 None。
+async fn cached_reply(
+    shared: &Arc<Shared>,
+    (method, headers): (&Method, &HeaderMap),
+    file: HvFile,
+    etag: &str,
+) -> Option<Reply> {
     let cache = shared.cache.clone();
     match blocking(move || cache.open_file(&file)).await {
         Ok(Some((handle, first_access))) => {
             let size = u64::from(file.size());
-            let span = conditional::requested_span(method, headers, &etag, size);
+            let span = conditional::requested_span(method, headers, etag, size);
             // 与官方客户端一样，只在文件每周头一次被访问时校验，而且校验不能太密。
             // 只发一段的时候算不出整个文件的摘要，这一回就不校验了
             let verify = first_access
                 && span.as_ref().is_none_or(|span| *span == (0..size))
                 && !shared.settings.read().disable_file_verification
                 && shared.verification.ready();
-            Reply::cached(file, etag, handle, span, verify)
+            Some(Reply::cached(file, etag.to_owned(), handle, span, verify))
         }
-        // 上游的文件是边下边转的，只能从头发起：这时不理会 Range
-        Ok(None) => match relay::start(shared, file, fileindex, xres).await {
-            Ok(relayed) => Reply::file(file, etag, Content::Relay { relayed, file }),
-            Err(status) => Reply::error(status),
-        },
+        Ok(None) => None,
         Err(error) => {
             warn!("Could not open {file} in the cache: {error}");
-            Reply::error(StatusCode::INTERNAL_SERVER_ERROR)
+            Some(Reply::error(StatusCode::INTERNAL_SERVER_ERROR))
         }
     }
 }
@@ -335,5 +353,111 @@ async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
             Reply::text(HTML, &proxy_test::run(&shared.fetcher, &test).await)
         }
         Command::Invalid => Reply::text(HTML, "INVALID_COMMAND"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use hath_cache::Cache;
+    use hath_fetch::{Fetcher, Local};
+    use hath_metrics::Metrics;
+    use hath_protocol::settings::Settings;
+    use hath_protocol::sign::{Credentials, sha1_hex};
+    use hath_rpc::RpcClient;
+    use parking_lot::RwLock;
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, watch};
+
+    use super::*;
+    use crate::server::relay::Stage;
+    use crate::server::{Context, Server};
+
+    const KEY: &str = "abcdefghij0123456789";
+    const CONTENT: &str = "0123456789";
+
+    /// 内容为 CONTENT 的那个文件。
+    fn file() -> HvFile {
+        HvFile::parse(&format!("{}-{}-jpg", sha1_hex(CONTENT), CONTENT.len())).unwrap()
+    }
+
+    /// 把它放进缓存目录里它该在的位置。
+    fn put_in(cache_dir: &Path) {
+        let path = file().local_path(cache_dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, CONTENT).unwrap();
+    }
+
+    /// 一个跑着的服务，缓存在 cache_dir，里面还什么都没有。RPC 服务器的地址上没有人在听：
+    /// 真去向上游取文件的话，问不到去哪里取，得到的是 404。
+    async fn serving(cache_dir: &Path, temp_dir: &Path) -> Server {
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let mut settings = Settings::default();
+        settings.apply("static_ranges", &format!("{:04x}", file().static_range())).unwrap();
+        settings.apply("rpc_server_ip", &nobody.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &nobody.port().to_string()).unwrap();
+        let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
+        let settings = Arc::new(RwLock::new(settings));
+        let credentials = Credentials::new(12345, KEY).unwrap();
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+
+        let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
+        let key = issued.signing_key.serialize_der();
+        let p12 = p12::PFX::new(issued.cert.der(), &key, None, KEY, "hath.network").unwrap();
+        let context = Context {
+            credentials,
+            settings,
+            cache,
+            rpc,
+            fetcher,
+            temp_dir: temp_dir.to_owned(),
+            start_downloader: Arc::new(Notify::new()),
+            server_header: true,
+            sni_strict: false,
+            metrics: Arc::new(Metrics::new()),
+            metrics_endpoint: false,
+            quic: None,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Server::start(listener, &p12.to_der(), context).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_that_reached_the_cache_a_moment_ago_is_not_fetched_again() {
+        let (cache_dir, temp_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = serving(cache_dir.path(), temp_dir.path()).await;
+        // 访客在缓存里没找到它才会来取；来到的时候它却已经在了，上一回下载刚做完就是这样
+        put_in(cache_dir.path());
+
+        let started = relay::start(&server.shared, file(), "1", "org").await;
+
+        assert!(matches!(started, Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn a_visitor_whose_fetch_turned_out_not_to_be_needed_gets_the_file_from_the_cache() {
+        let (cache_dir, temp_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = serving(cache_dir.path(), temp_dir.path()).await;
+        let shared = server.shared.clone();
+        // 有一个任务正登记着这个文件，还没有结果
+        let (stage, watching) = watch::channel(Stage::Asking);
+        shared.relays.lock().insert(file(), watching);
+
+        let asking = tokio::spawn(async move {
+            file_reply(&shared, (&Method::GET, &HeaderMap::new()), file(), "1", "org").await
+        });
+        // 访客在缓存里没找到它，等起了那个任务的结果
+        while stage.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        put_in(cache_dir.path());
+        stage.send_replace(Stage::Stored);
+
+        let reply = asking.await.unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(matches!(reply.content, Content::File { .. }));
     }
 }
