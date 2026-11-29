@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval_at};
+use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::gateway;
@@ -147,9 +147,16 @@ impl Forward {
     }
 }
 
+/// 路由器给的租期再短，也不比这更勤地去续：不然一个把租期答成 0 的网关会叫这里转个不停。
+const SHORTEST_RENEWAL: Duration = Duration::from_secs(1);
+
 /// 转发是经谁、用哪种协议办成的。
 enum Route {
-    NatPmp(SocketAddrV4),
+    /// lease 是网关上一回给的租期。
+    NatPmp {
+        gateway: SocketAddrV4,
+        lease: Duration,
+    },
     Upnp(Service),
 }
 
@@ -163,7 +170,7 @@ impl Route {
             config.natpmp_gateway.or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
         let natpmp = match natpmp_gateway {
             Some(gateway) => match natpmp::map(origin, gateway, protocol, port, lifetime).await {
-                Ok(()) => return Ok(Self::NatPmp(gateway)),
+                Ok(lease) => return Ok(Self::NatPmp { gateway, lease }),
                 Err(reason) => reason,
             },
             None => "this machine has no default gateway".to_owned(),
@@ -180,8 +187,9 @@ impl Route {
     async fn renew(&mut self, config: &ForwardConfig) -> Result<(), String> {
         let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
         match self {
-            Self::NatPmp(gateway) => {
-                natpmp::map(config.origin(), *gateway, protocol, port, lifetime).await
+            Self::NatPmp { gateway, lease } => {
+                *lease = natpmp::map(config.origin(), *gateway, protocol, port, lifetime).await?;
+                Ok(())
             }
             Self::Upnp(service) => service.map(protocol, port, lifetime).await,
         }
@@ -191,8 +199,18 @@ impl Route {
     async fn close(&self, config: &ForwardConfig) -> Result<(), String> {
         let (protocol, port) = (config.protocol, config.port);
         match self {
-            Self::NatPmp(gateway) => natpmp::unmap(config.origin(), *gateway, protocol, port).await,
+            Self::NatPmp { gateway, .. } => {
+                natpmp::unmap(config.origin(), *gateway, protocol, port).await
+            }
             Self::Upnp(service) => service.unmap(protocol, port).await,
+        }
+    }
+
+    /// 路由器说的这份转发留多久。只有 NAT-PMP 的网关会说，而且可以比要的短。
+    fn lease(&self) -> Option<Duration> {
+        match self {
+            Self::NatPmp { lease, .. } => Some(*lease),
+            Self::Upnp(_) => None,
         }
     }
 }
@@ -200,7 +218,7 @@ impl Route {
 impl fmt::Display for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NatPmp(gateway) => write!(f, "{} (NAT-PMP)", gateway.ip()),
+            Self::NatPmp { gateway, .. } => write!(f, "{} (NAT-PMP)", gateway.ip()),
             Self::Upnp(service) => write!(f, "{} (UPnP)", service.router()),
         }
     }
@@ -213,6 +231,15 @@ fn search_targets(search: Option<SocketAddrV4>, gateway: Option<Ipv4Addr>) -> Ve
         None => iter::once(upnp::SEARCH_GROUP)
             .chain(gateway.map(|ip| SocketAddrV4::new(ip, upnp::SEARCH_GROUP.port())))
             .collect(),
+    }
+}
+
+/// 过多久该续一回：照设定的间隔 interval；路由器给的租期 lease 要是短，就赶在它过半的时候
+/// （RFC 6886 的做法）。
+fn renew_after(interval: Duration, lease: Option<Duration>) -> Duration {
+    match lease {
+        Some(lease) => interval.min((lease / 2).max(SHORTEST_RENEWAL)),
+        None => interval,
     }
 }
 
@@ -229,14 +256,12 @@ struct Keeper {
 impl Keeper {
     /// 隔一阵续一次，直到 Forward 被丢掉；然后撤销转发。
     async fn run(mut self, mut stopped: oneshot::Receiver<Infallible>) {
-        let interval = self.config.renew_interval;
-        let mut due = interval_at(Instant::now() + interval, interval);
-        due.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let lease = self.route.as_ref().and_then(Route::lease);
             // 续到一半不打断：免得新路由上的转发建好了，这里却还记着旧的
             tokio::select! {
                 _ = &mut stopped => break,
-                _ = due.tick() => self.renew().await,
+                () = sleep(renew_after(self.config.renew_interval, lease)) => self.renew().await,
             }
         }
         let (ForwardConfig { protocol, port, .. }, Some(route)) = (&self.config, &self.route)
@@ -296,6 +321,25 @@ mod tests {
 
         let chosen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19000);
         assert_eq!(search_targets(Some(chosen), Some(gateway)), [chosen]);
+    }
+
+    #[test]
+    fn a_lease_shorter_than_asked_for_is_renewed_when_half_of_it_is_gone() {
+        let (minute, seconds) = (Duration::from_secs(60), Duration::from_secs);
+        // 路由器没说留多久（UPnP），或者给足了：照设定的间隔
+        assert_eq!(renew_after(minute, None), minute);
+        assert_eq!(renew_after(minute, Some(seconds(180))), minute);
+        assert_eq!(renew_after(minute, Some(seconds(86_400))), minute);
+        // 给得短
+        assert_eq!(renew_after(minute, Some(seconds(40))), seconds(20));
+        // 短到不像话的，也不至于转个不停
+        assert_eq!(renew_after(minute, Some(seconds(1))), seconds(1));
+        assert_eq!(renew_after(minute, Some(Duration::ZERO)), seconds(1));
+        // 设定的间隔本来就更短
+        assert_eq!(
+            renew_after(Duration::from_millis(20), Some(seconds(1))),
+            Duration::from_millis(20)
+        );
     }
 
     #[test]

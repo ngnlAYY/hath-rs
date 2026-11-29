@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +62,8 @@ struct Gateway {
     operations: Arc<Mutex<Vec<u8>>>,
     /// 答复里的结果码；0 是照办。
     result: Arc<AtomicU16>,
+    /// 它给的租期最长这么多秒。
+    longest: Arc<AtomicU32>,
 }
 
 impl Gateway {
@@ -89,8 +91,9 @@ async fn gateway(skew: u16) -> Gateway {
     let askers = Arc::new(Mutex::new(Vec::new()));
     let operations = Arc::new(Mutex::new(Vec::new()));
     let result = Arc::new(AtomicU16::new(0));
+    let longest = Arc::new(AtomicU32::new(u32::MAX));
     let (seen, asked, verdict) = (requests.clone(), operations.clone(), result.clone());
-    let heard = askers.clone();
+    let (heard, cap) = (askers.clone(), longest.clone());
     tokio::spawn(async move {
         loop {
             let mut request = [0; 64];
@@ -112,11 +115,11 @@ async fn gateway(skew: u16) -> Gateway {
             reply.extend([0, 0, 0, 1]);
             reply.extend(internal.to_be_bytes());
             reply.extend(granted.to_be_bytes());
-            reply.extend(lifetime.to_be_bytes());
+            reply.extend(lifetime.min(cap.load(Ordering::Relaxed)).to_be_bytes());
             socket.send_to(&reply, from).await.unwrap();
         }
     });
-    Gateway { address, requests, askers, operations, result }
+    Gateway { address, requests, askers, operations, result, longest }
 }
 
 /// 一个收得到包、但是从不答复的地址。套接字要留着，地址才一直有人占着。
@@ -336,6 +339,23 @@ async fn the_forwarding_is_renewed_for_as_long_as_it_is_held() {
     let (withdrawal, renewals) = requests.split_last().unwrap();
     assert!(renewals.iter().all(|&renewal| renewal == (PORT, PORT, 1)), "{renewals:?}");
     assert_eq!(*withdrawal, (PORT, 0, 0));
+}
+
+#[tokio::test]
+async fn the_gateway_is_asked_again_in_step_with_the_time_it_grants() {
+    let gateway = gateway(0).await;
+    gateway.longest.store(2, Ordering::Relaxed);
+    let (_socket, search) = nobody().await;
+
+    // 照设定的间隔，测试里是轮不到续租的；网关只给两秒，那就得赶在这之前
+    let forward = established(config(gateway.address, search, SLOW)).await;
+    // 续的那一回它给足了：往后就不用赶了
+    gateway.longest.store(u32::MAX, Ordering::Relaxed);
+    eventually(|| gateway.requests().len() >= 2).await;
+    sleep(Duration::from_millis(1500)).await;
+    forward.close().await;
+
+    assert_eq!(gateway.requests(), [(PORT, PORT, 10_800), (PORT, PORT, 10_800), (PORT, 0, 0)]);
 }
 
 #[tokio::test]

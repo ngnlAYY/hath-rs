@@ -30,17 +30,19 @@ const FIRST_WAIT: Duration = Duration::from_millis(250);
 const ATTEMPTS: u32 = 3;
 
 /// 请 gateway 把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。请求从
-/// 本机的 origin 发出去：网关把端口转给它看到的那个地址。
+/// 本机的 origin 发出去：网关把端口转给它看到的那个地址。返回网关实际给的租期：它可以给得比
+/// 要的短。
 pub(crate) async fn map(
     origin: Origin,
     gateway: SocketAddrV4,
     protocol: Protocol,
     port: u16,
     lifetime: u32,
-) -> Result<(), String> {
-    let external = ask(origin, gateway, operation(protocol), port, port, lifetime).await?;
+) -> Result<Duration, String> {
+    let Grant { external, lifetime } =
+        ask(origin, gateway, operation(protocol), port, port, lifetime).await?;
     if external == port {
-        return Ok(());
+        return Ok(Duration::from_secs(lifetime.into()));
     }
     // 网关可以改派别的端口，可是连进来的人只认说好的那一个：改派的用不上，退掉
     let _ = unmap(origin, gateway, protocol, port).await;
@@ -58,7 +60,14 @@ pub(crate) async fn unmap(
     ask(origin, gateway, operation(protocol), port, 0, 0).await.map(drop)
 }
 
-/// 发一个操作码是 operation 的映射请求，返回网关派的外部端口。
+/// 网关答应下来的：派的外部端口，和这份转发留多少秒。
+#[derive(Debug, PartialEq, Eq)]
+struct Grant {
+    external: u16,
+    lifetime: u32,
+}
+
+/// 发一个操作码是 operation 的映射请求，返回网关答应下来的。
 async fn ask(
     origin: Origin,
     gateway: SocketAddrV4,
@@ -66,11 +75,11 @@ async fn ask(
     internal: u16,
     external: u16,
     lifetime: u32,
-) -> Result<u16, String> {
+) -> Result<Grant, String> {
     let reply = exchange(origin, gateway, &request(operation, internal, external, lifetime))
         .await
         .map_err(|error| format!("no answer from {gateway}: {error}"))?;
-    granted_port(&reply, operation, internal)
+    grant(&reply, operation, internal)
 }
 
 fn request(operation: u8, internal: u16, external: u16, lifetime: u32) -> [u8; 12] {
@@ -101,9 +110,9 @@ async fn exchange(origin: Origin, gateway: SocketAddrV4, request: &[u8]) -> io::
     Err(io::ErrorKind::TimedOut.into())
 }
 
-/// 答复里网关派的外部端口；operation 是请求的操作码。网关拒绝了、或者答复对不上请求，
+/// 答复里网关答应下来的；operation 是请求的操作码。网关拒绝了、或者答复对不上请求，
 /// 返回原因。
-fn granted_port(reply: &[u8], operation: u8, internal: u16) -> Result<u16, String> {
+fn grant(reply: &[u8], operation: u8, internal: u16) -> Result<Grant, String> {
     let &[VERSION, answered, r0, r1, ref rest @ ..] = reply else {
         return Err("the answer is not NAT-PMP".to_owned());
     };
@@ -115,13 +124,16 @@ fn granted_port(reply: &[u8], operation: u8, internal: u16) -> Result<u16, Strin
         return Err(format!("the gateway refused: {}", refusal(result)));
     }
     // 接下来是 4 个字节的启动时间，然后是内部端口、外部端口和租期
-    let &[_, _, _, _, i0, i1, e0, e1, _, _, _, _] = rest else {
+    let &[_, _, _, _, i0, i1, e0, e1, l0, l1, l2, l3] = rest else {
         return Err("the answer is truncated".to_owned());
     };
     if u16::from_be_bytes([i0, i1]) != internal {
         return Err("the answer is for another port".to_owned());
     }
-    Ok(u16::from_be_bytes([e0, e1]))
+    Ok(Grant {
+        external: u16::from_be_bytes([e0, e1]),
+        lifetime: u32::from_be_bytes([l0, l1, l2, l3]),
+    })
 }
 
 /// 结果码的含义。
@@ -153,18 +165,18 @@ mod tests {
     }
 
     #[test]
-    fn the_granted_port_is_read_from_a_success_answer() {
-        let reply = [0, 130, 0, 0, 0, 1, 2, 3, 0x11, 0x5B, 0x22, 0xB8, 0, 0, 0, 180];
-        assert_eq!(granted_port(&reply, TCP, 4443), Ok(8888));
-        assert!(granted_port(&reply, TCP, 4444).is_err());
-        assert!(granted_port(&reply[..15], TCP, 4443).is_err());
+    fn the_granted_port_and_lifetime_are_read_from_a_success_answer() {
+        let reply = [0, 130, 0, 0, 0, 1, 2, 3, 0x11, 0x5B, 0x22, 0xB8, 0, 0, 1, 44];
+        assert_eq!(grant(&reply, TCP, 4443), Ok(Grant { external: 8888, lifetime: 300 }));
+        assert!(grant(&reply, TCP, 4444).is_err());
+        assert!(grant(&reply[..15], TCP, 4443).is_err());
         // 问的是 UDP 的端口，答的却是 TCP 的
-        assert!(granted_port(&reply, UDP, 4443).is_err());
+        assert!(grant(&reply, UDP, 4443).is_err());
     }
 
     #[test]
     fn a_refusal_may_be_cut_short_after_the_result_code() {
-        let refused = granted_port(&[0, 130, 0, 2, 0, 1, 2, 3], TCP, 4443).unwrap_err();
+        let refused = grant(&[0, 130, 0, 2, 0, 1, 2, 3], TCP, 4443).unwrap_err();
         assert!(refused.contains("not authorized"), "{refused}");
     }
 
@@ -172,7 +184,7 @@ mod tests {
     fn other_answers_are_not_taken_for_a_grant() {
         // 问外部地址的答复、别的版本、空包
         for reply in [&[0, 128, 0, 0, 0, 1, 2, 3, 203, 0, 113, 7][..], &[2, 130, 0, 0], &[]] {
-            assert!(granted_port(reply, TCP, 4443).is_err(), "{reply:?}");
+            assert!(grant(reply, TCP, 4443).is_err(), "{reply:?}");
         }
     }
 }
