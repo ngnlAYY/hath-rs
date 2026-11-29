@@ -83,8 +83,8 @@ const SKULL: &str = r"
 ";
 
 /// 把客户端从头跑到尾；返回的是进程的退出码。
-pub(crate) async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
-    let Err(failure) = run_client(args, logs).await else {
+pub(crate) async fn run(parsed: Result<(Options, Settings), String>, logs: &Logs) -> ExitCode {
+    let Err(failure) = run_client(parsed, logs).await else {
         return ExitCode::SUCCESS;
     };
     error!("{failure}");
@@ -95,9 +95,12 @@ pub(crate) async fn run(args: Vec<String>, logs: &Logs) -> ExitCode {
     ExitCode::FAILURE
 }
 
-async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>> {
-    // 日志往哪里写、控制台上打多少都看命令行，所以先读它；这之前的话只上得了控制台
-    let (options, settings) = cli::parse(args)?;
+async fn run_client(
+    parsed: Result<(Options, Settings), String>,
+    logs: &Logs,
+) -> Result<(), Box<dyn Error>> {
+    // 日志往哪里写、控制台上打多少都看选项；这之前的话只上得了控制台
+    let (options, settings) = parsed?;
     logs.quiet(options.quiet);
     if let Some(interface) = options.interface
         && let Err(error) = listener::try_interface(interface)

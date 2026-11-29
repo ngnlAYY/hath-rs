@@ -2,6 +2,7 @@
 
 use std::mem;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -118,6 +119,12 @@ Cache:
   --max-allowed-filesize=N   Largest file to accept from upstream, in bytes
   --max-filename-length=N    Longest gallery directory name (default: 125)
 
+Process:
+  --worker-threads=N         Serve on N threads, 1 to 1024 (default: one per
+                             CPU core); fewer take less memory. Reading and
+                             checking files is done on further threads, which
+                             come and go as they are needed
+
   --help, -h                 Show this help
   --version, -V              Show the version
 
@@ -138,6 +145,10 @@ written for hath-rust work as they are: -p PORT, -pPORT, and the value of
 --max-connection, --proxy and --rpc-server-ip given as a separate argument.
 ";
 
+/// 工作线程最多要这么多个。系统起不出那么多线程时 runtime 不报错，而是崩在半路上，进程
+/// 带着已经起来的线程卡在那里。
+const MAX_WORKER_THREADS: u16 = 1024;
+
 /// 图片代理说的协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyKind {
@@ -147,7 +158,7 @@ enum ProxyKind {
 
 /// 只能在命令行上、配置文件里指定的选项；服务器下发的设置改不了它们。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Options {
+pub(crate) struct Options {
     /// 存放 client_login 的目录。
     pub data_dir: PathBuf,
     /// 缓存目录。
@@ -195,6 +206,8 @@ pub(super) struct Options {
     nat_keepalive_host: Option<String>,
     /// 洞打好之后执行的程序。
     pub nat_notify_command: Option<PathBuf>,
+    /// runtime 的工作线程数；None 是每个 CPU 核一个。
+    pub worker_threads: Option<NonZeroU16>,
 }
 
 impl Default for Options {
@@ -225,6 +238,7 @@ impl Default for Options {
             nat_stun_servers: Vec::new(),
             nat_keepalive_host: None,
             nat_notify_command: None,
+            worker_threads: None,
         }
     }
 }
@@ -280,6 +294,13 @@ impl Options {
             }
             "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
             "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
+            "worker_threads" => {
+                let threads: NonZeroU16 = typed(value)?;
+                if threads.get() > MAX_WORKER_THREADS {
+                    return Err(ApplyError::Invalid);
+                }
+                self.worker_threads = Some(threads);
+            }
             // 官方客户端和 hath-rust 的选项，在这里没有对应的东西：日志的每一条本来就直接落进
             // 文件。照搬它们的命令行时不必为这些告警。
             "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
@@ -432,7 +453,7 @@ fn refusal(written: &str, reason: &str) -> String {
 /// 解析命令行参数，连同 --config 给的配置文件。有一处写错了（不认识的选项、不合适的值）就不
 /// 往下走，返回错在哪里：把写错的地方当作没写，客户端就会带着默认值跑起来，用的是别的目录、
 /// 别的端口。官方客户端在这里只告警。
-pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, Settings), String> {
+pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, Settings), String> {
     let args: Vec<String> = args.into_iter().collect();
     let mut options = Options::default();
     let mut settings = Settings::default();
@@ -880,6 +901,18 @@ mod tests {
         let (options, settings) = parsed(&["--log-dir=/var/log/hath", "--disable-logging"]);
         assert_eq!(options.log_dir, PathBuf::from("/var/log/hath"));
         assert!(settings.disable_logging);
+    }
+
+    #[test]
+    fn the_number_of_worker_threads_is_left_to_the_runtime_unless_given() {
+        let threads = |args: &[&str]| parsed(args).0.worker_threads.map(NonZeroU16::get);
+        assert_eq!(threads(&[]), None);
+        assert_eq!(threads(&["--worker-threads=2"]), Some(2));
+        assert_eq!(threads(&["--worker-threads=1024"]), Some(1024));
+        for wrong in ["=0", "=-1", "=many", "=1025", "=65536", ""] {
+            let wrong = &format!("--worker-threads{wrong}");
+            assert!(refused(&[wrong]).contains("(invalid value)"), "{wrong}");
+        }
     }
 
     #[test]

@@ -13,10 +13,12 @@ mod bootstrap;
 mod logging;
 mod upkeep;
 
+use std::io;
+use std::num::NonZeroU16;
 use std::process::ExitCode;
 
 use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
-use tokio::runtime::Runtime;
+use tokio::runtime::{Builder, Runtime};
 use tracing::error;
 
 fn main() -> ExitCode {
@@ -35,15 +37,42 @@ fn main() -> ExitCode {
 
     let logs = logging::init();
 
-    let runtime = match Runtime::new() {
+    // 起几个工作线程是选项说了算，所以先读选项；读不成的话，缘故到里面再说
+    let parsed = bootstrap::cli::parse(args);
+    let worker_threads = parsed.as_ref().ok().and_then(|(options, _)| options.worker_threads);
+    let runtime = match runtime(worker_threads) {
         Ok(runtime) => runtime,
         Err(error) => {
             error!("Could not start the async runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let code = runtime.block_on(bootstrap::run(args, &logs));
+    let code = runtime.block_on(bootstrap::run(parsed, &logs));
     // 阻塞线程里可能还在清点或者淘汰缓存，也可能还在终端上等人输入，退出时不等它们
     runtime.shutdown_background();
     code
+}
+
+/// 起 runtime。没有说要几个工作线程的话由它自己定：每个 CPU 核一个。
+fn runtime(worker_threads: Option<NonZeroU16>) -> io::Result<Runtime> {
+    let mut builder = Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(threads) = worker_threads {
+        builder.worker_threads(threads.get().into());
+    }
+    builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_gets_as_many_worker_threads_as_asked_for() {
+        // 两个数里总有一个不是这台机器的核数
+        for asked in [1, 2] {
+            let runtime = runtime(NonZeroU16::new(asked)).unwrap();
+            assert_eq!(runtime.metrics().num_workers(), usize::from(asked));
+        }
+    }
 }
