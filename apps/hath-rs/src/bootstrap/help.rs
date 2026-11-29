@@ -141,9 +141,9 @@ Cache:
 
 Process:
   --worker-threads=N         Serve on N threads, 1 to 1024 (default: one per
-                             CPU core); fewer take less memory. Reading and
-                             checking files is done on further threads, which
-                             come and go as they are needed
+                             CPU core); fewer take less memory. Waiting for
+                             the disk and checking files is done on further
+                             threads, which come and go as they are needed
 
   --help, -h                 Show this help
   --version, -V              Show the version

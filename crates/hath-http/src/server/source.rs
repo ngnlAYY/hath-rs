@@ -69,13 +69,46 @@ pub(crate) async fn send_file(
     }
 }
 
-/// 在阻塞线程池里从 handle 的 offset 处读出 length 个字节，读完把句柄交回来。
+/// 从 handle 的 offset 处读出 length 个字节，读完把句柄交回来。
 async fn read_chunk(mut handle: File, offset: u64, length: usize) -> io::Result<(File, Vec<u8>)> {
+    // 要的这一块多半就在页缓存里，拿来用不着等：那就不必为它进一趟阻塞线程池
+    if let Some(chunk) = read_cached(&handle, offset, length) {
+        return Ok((handle, chunk));
+    }
     blocking(move || {
         let chunk = read_at(&mut handle, offset, length)?;
         Ok((handle, chunk))
     })
     .await
+}
+
+/// handle 从 offset 起的 length 个字节在页缓存里是现成的，就拿出来；要等磁盘才读得全的不等，
+/// 交给 read_at。文件系统不认这种读法时（tmpfs、overlayfs）也交给它。
+#[cfg(target_os = "linux")]
+fn read_cached(handle: &File, offset: u64, length: usize) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    // 同 read_at 一样，读进还没有初始化的容量里
+    let mut chunk = Vec::<u8>::with_capacity(length);
+    let target = libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: length };
+    let offset = libc::off_t::try_from(offset).ok()?;
+    // SAFETY: target 指着 chunk 自己的 length 个字节的容量，调用期间没有别人碰它；内核只往里写。
+    let read = unsafe {
+        libc::preadv2(handle.as_raw_fd(), &raw const target, 1, offset, libc::RWF_NOWAIT)
+    };
+    // 只读到前一半的不要：剩下的反正要等，整块都交给 read_at
+    if usize::try_from(read).ok()? != length {
+        return None;
+    }
+    // SAFETY: 上面核对过，这 length 个字节内核都写上了。
+    unsafe { chunk.set_len(length) };
+    Some(chunk)
+}
+
+/// 别的系统上没有不等磁盘的读法：都交给 read_at。
+#[cfg(not(target_os = "linux"))]
+fn read_cached(_handle: &File, _offset: u64, _length: usize) -> Option<Vec<u8>> {
+    None
 }
 
 /// 从 handle 的 offset 处读出 length 个字节，直接读进要送出去的那一块里。经 tokio 的文件来读
@@ -204,6 +237,27 @@ mod tests {
         assert_eq!(read_at(&mut handle, 0, 10).unwrap(), b"0123456789");
         assert_eq!(read_at(&mut handle, 10, 0).unwrap(), b"");
         let error = read_at(&mut handle, 8, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn only_a_whole_chunk_is_taken_from_the_page_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "0123456789").unwrap();
+        let handle = File::open(&path).unwrap();
+
+        // 刚写下的文件还在页缓存里。文件系统不认不等磁盘的读法时（tmpfs）什么也拿不到，那不算错
+        if let Some(chunk) = read_cached(&handle, 3, 4) {
+            assert_eq!(chunk, b"3456");
+        }
+        // 文件到头了、读不全的，不算现成
+        assert_eq!(read_cached(&handle, 8, 4), None);
+
+        // 现成不现成，读出来的都一样
+        let (handle, chunk) = read_chunk(handle, 3, 4).await.unwrap();
+        assert_eq!(chunk, b"3456");
+        let error = read_chunk(handle, 8, 4).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 

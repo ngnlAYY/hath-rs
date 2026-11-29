@@ -35,6 +35,9 @@ hex = "0.4.3"
 httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# 只为了不等磁盘地读页缓存里现成的数据（preadv2 加 RWF_NOWAIT），而且读进没有初始化的缓冲里：
+# rustix 的 preadv2 只收初始化过的。
+libc = "0.2.191"
 # 后量子的密钥交换里 ML-KEM 的那一半：随机数向系统要，用过的私钥抹掉。
 ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"] }
 p12 = "0.6.3"
