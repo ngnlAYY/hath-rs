@@ -27,6 +27,9 @@ RUN useradd --uid 1000 --user-group --no-create-home hath \
     && install --directory --owner=hath --group=hath /hath
 COPY --from=builder /usr/local/bin/hath-rs /usr/local/bin/hath-rs
 USER hath
+# glibc 的分配器给每个线程各开一块地盘（arena），用过的内存留在各自那一块里不还给系统。
+# 限成两块：实测 500 条连接同时下载时，内存的峰值和事后占着不还的部分都少四分之一左右。
+ENV MALLOC_ARENA_MAX=2
 # data、cache、tmp、download、log 这几个默认目录都相对于工作目录，放在同一个卷里：
 # 临时文件收进缓存时只用改名，不用复制
 WORKDIR /hath

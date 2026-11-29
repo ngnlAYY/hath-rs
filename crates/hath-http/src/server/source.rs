@@ -1,6 +1,7 @@
 //! 流式正文的来源：缓存里的文件、正在从上游下载的文件，以及测速用的随机数据。
 
-use std::io::{self, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,25 +30,26 @@ fn next_length(remaining: u64, chunk_size: usize) -> usize {
 /// 不对，就把文件从缓存里删掉，下次有人要时重新向上游取。所以只有 span 是整个文件时才能 verify。
 pub(crate) async fn send_file(
     sink: Sink,
-    handle: std::fs::File,
+    mut handle: File,
     file: HvFile,
     span: Range<u64>,
     verify: bool,
     cache: Arc<Cache>,
 ) {
-    let mut handle = tokio::fs::File::from_std(handle);
-    if let Err(error) = handle.seek(SeekFrom::Start(span.start)).await {
-        warn!("Could not seek in {file} in the cache: {error}");
-        return;
-    }
     let mut digest = verify.then(Sha1::new);
     let mut remaining = span.end - span.start;
     while remaining > 0 {
-        let mut chunk = vec![0; next_length(remaining, sink.chunk_size())];
-        if let Err(error) = handle.read_exact(&mut chunk).await {
-            warn!("Could not read {file} from the cache: {error}");
-            return;
-        }
+        let length = next_length(remaining, sink.chunk_size());
+        let chunk = match read_chunk(handle, span.end - remaining, length).await {
+            Ok((returned, chunk)) => {
+                handle = returned;
+                chunk
+            }
+            Err(error) => {
+                warn!("Could not read {file} from the cache: {error}");
+                return;
+            }
+        };
         if let Some(digest) = &mut digest {
             digest.update(&chunk);
         }
@@ -64,6 +66,19 @@ pub(crate) async fn send_file(
             warn!("Could not delete the corrupt file {file}: {error}");
         }
     }
+}
+
+/// 在阻塞线程池里从 handle 的 offset 处读出 length 个字节，直接读进要送出去的那一块里，读完把
+/// 句柄交回来。经 tokio 的文件来读的话，每条连接打开的文件自己还要留一份同样大的缓冲，数据
+/// 也要多拷一遍。
+async fn read_chunk(mut handle: File, offset: u64, length: usize) -> io::Result<(File, Vec<u8>)> {
+    blocking(move || {
+        let mut chunk = vec![0; length];
+        handle.seek(SeekFrom::Start(offset))?;
+        handle.read_exact(&mut chunk)?;
+        Ok((handle, chunk))
+    })
+    .await
 }
 
 /// 把正在从上游下载的文件转给请求方：下载任务写到哪里，就送到哪里。
