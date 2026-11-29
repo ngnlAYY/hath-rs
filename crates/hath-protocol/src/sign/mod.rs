@@ -1,6 +1,7 @@
 //! 客户端密钥参与的 SHA-1 签名。每一种格式都必须与官方客户端逐字节一致。
 
 use sha1::{Digest, Sha1};
+use subtle::ConstantTimeEq;
 
 use crate::CLIENT_BUILD;
 
@@ -9,6 +10,12 @@ const MAX_KEY_TIME_DRIFT: u64 = 300;
 
 /// keystamp 的有效期（秒）。
 const KEYSTAMP_LIFETIME: u64 = 900;
+
+/// 来者给的签名是不是算出来的那一个。比的时候花多久不看对上了几位：不然试签名的人可以掐着
+/// 时间一位一位地猜。
+pub(crate) fn same_signature(presented: &str, expected: &str) -> bool {
+    presented.as_bytes().ct_eq(expected.as_bytes()).into()
+}
 
 /// 小写十六进制的 SHA-1。
 pub fn sha1_hex(data: &str) -> String {
@@ -65,8 +72,9 @@ impl Credentials {
             return false;
         };
         let expected = sha1_hex(&format!("{time}-{fileid}-{}-hotlinkthis", self.key));
+        // 官方客户端不分大小写；算出来的是小写
         time.abs_diff(server_time) < KEYSTAMP_LIFETIME
-            && signature.eq_ignore_ascii_case(&expected[..10])
+            && same_signature(&signature.to_ascii_lowercase(), &expected[..10])
     }
 
     /// 校验 /servercmd/{command}/{additional}/{time}/{key} 的时效和签名。
@@ -79,18 +87,16 @@ impl Credentials {
         server_time: i64,
     ) -> bool {
         let (id, secret) = (self.id, &self.key);
-        time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT
-            && key
-                == sha1_hex(&format!(
-                    "hentai@home-servercmd-{command}-{additional}-{id}-{time}-{secret}"
-                ))
+        let expected =
+            sha1_hex(&format!("hentai@home-servercmd-{command}-{additional}-{id}-{time}-{secret}"));
+        time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT && same_signature(key, &expected)
     }
 
     /// 校验 /t/{size}/{time}/{key} 测速请求的时效和签名。
     pub fn verify_speedtest(&self, size: u32, time: i64, key: &str, server_time: i64) -> bool {
         let (id, secret) = (self.id, &self.key);
-        time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT
-            && key == sha1_hex(&format!("hentai@home-speedtest-{size}-{time}-{id}-{secret}"))
+        let expected = sha1_hex(&format!("hentai@home-speedtest-{size}-{time}-{id}-{secret}"));
+        time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT && same_signature(key, &expected)
     }
 
     /// 向上游取文件时发送的 Hath-Request 头。

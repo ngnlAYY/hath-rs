@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::sign::Credentials;
+use crate::sign::{Credentials, same_signature};
 
 /// 一次 RPC 没有成功的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,7 @@ pub fn parse_response(body: &str, credentials: &Credentials) -> Result<Vec<Strin
     let time = fields.next().and_then(|time| time.parse::<i32>().ok());
     match (time, fields.next()) {
         (Some(time), Some(signature))
-            if signature == credentials.response_signature(time, data) =>
+            if same_signature(signature, &credentials.response_signature(time, data)) =>
         {
             Ok(data.iter().map(|&line| line.to_owned()).collect())
         }
