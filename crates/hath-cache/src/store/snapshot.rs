@@ -2,8 +2,8 @@
 //! 文件是自己的格式，末尾带着前面所有内容的 SHA-1。
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -40,9 +40,11 @@ impl Snapshot {
         }
         let digest = Sha1::digest(&bytes);
         bytes.extend(digest);
-        // 先写在旁边再改名：写到一半断了电的话，原来那一份还在
+        // 先写在旁边、落了盘再改名：写到一半断了电的话，原来那一份还在
         let partial = path.with_extension("part");
-        fs::write(&partial, bytes)?;
+        let mut file = File::create(&partial)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
         fs::rename(partial, path)
     }
 
