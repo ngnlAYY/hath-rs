@@ -244,13 +244,14 @@ impl Cache {
     /// 把一个校验过的临时文件收进缓存。
     pub fn import(&self, temp: &Path, file: &HvFile) -> io::Result<()> {
         let path = file.local_path(&self.dir);
+        // 内容先落盘再改名：不然断电之后，缓存里会留下一个长度对、内容却没写全的文件。落盘要等
+        // 磁盘，所以放在拿锁之前：临时文件只有这里在动，用不着锁，别的人也就不必陪着等
+        File::open(temp)?.sync_all()?;
         let _exclusive = self.lock_dir(file.static_range());
         let existed = path.exists();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        // 内容先落盘再改名：不然断电之后，缓存里会留下一个长度对、内容却没写全的文件
-        File::open(temp)?.sync_all()?;
         move_file(temp, &path)?;
 
         let mut state = self.state.lock();
@@ -873,6 +874,27 @@ mod tests {
         assert_eq!(cache.count(), 1);
         // 刚收进来的文件算作最近访问过
         assert!(!cache.mark_recently_accessed(&file));
+    }
+
+    #[test]
+    fn the_temporary_file_is_seen_to_before_the_directory_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file = made_up(0x0a00, 1);
+        let cache = Cache::new(dir.path(), &settings_for(&[file])).unwrap();
+        let missing = temp_dir.path().join("missing");
+        let (done, finished) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            // 这个目录正有人在动
+            let held = cache.lock_dir(0x0a00);
+            scope.spawn(|| done.send(cache.import(&missing, &file)));
+
+            // 临时文件的事（这里是它根本不在）不等目录就办了
+            let outcome = finished.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert_eq!(outcome.unwrap().unwrap_err().kind(), io::ErrorKind::NotFound);
+        });
     }
 
     #[test]
