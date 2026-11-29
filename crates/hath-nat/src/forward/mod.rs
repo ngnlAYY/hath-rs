@@ -48,6 +48,9 @@ pub struct ForwardConfig {
     /// 找 UPnP 路由器的搜索发往哪里。None 表示发给局域网里所有的设备，另外单独给默认网关
     /// 发一份：多播出不去的时候（比如它让代理软件的虚拟网卡接走了），路由器照样收得到。
     pub upnp_search: Option<SocketAddrV4>,
+    /// 搜索从本机的哪个地址发出去；0.0.0.0 表示由系统挑。多播照系统挑的路走，不一定出得了
+    /// 局域网；从局域网里的那个地址发就出得去。
+    pub upnp_search_from: Ipv4Addr,
     /// 搜索发出之后，答复等多久。
     pub upnp_search_wait: Duration,
     /// 隔多久续一次。
@@ -61,6 +64,7 @@ impl Default for ForwardConfig {
             port: 0,
             natpmp_gateway: None,
             upnp_search: None,
+            upnp_search_from: Ipv4Addr::UNSPECIFIED,
             upnp_search_wait: Duration::from_secs(3),
             renew_interval: Duration::from_secs(60),
         }
@@ -144,7 +148,8 @@ impl Route {
             None => "this machine has no default gateway".to_owned(),
         };
         let targets = search_targets(config.upnp_search, gateway);
-        match upnp::open(&targets, config.upnp_search_wait, protocol, port, lifetime).await {
+        let (from, wait) = (config.upnp_search_from, config.upnp_search_wait);
+        match upnp::open(&targets, from, wait, protocol, port, lifetime).await {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
         }

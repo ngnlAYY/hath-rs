@@ -30,9 +30,14 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// 向 targets 发出搜索；此后 wait 这么久之内到的答复算数。
-    pub(crate) async fn start(targets: &[SocketAddrV4], wait: Duration) -> io::Result<Self> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    /// 从本机的 from 这个地址（0.0.0.0 是由系统挑）向 targets 发出搜索；此后 wait 这么久之内
+    /// 到的答复算数。
+    pub(crate) async fn start(
+        targets: &[SocketAddrV4],
+        from: Ipv4Addr,
+        wait: Duration,
+    ) -> io::Result<Self> {
+        let socket = UdpSocket::bind((from, 0)).await?;
         // UPnP 规定搜索可以跨一台路由器
         socket.set_multicast_ttl_v4(2)?;
         // 有一处发得出去就行
@@ -107,7 +112,8 @@ mod tests {
             };
             target
         });
-        let mut search = Search::start(&targets, Duration::from_millis(200)).await.unwrap();
+        let wait = Duration::from_millis(200);
+        let mut search = Search::start(&targets, Ipv4Addr::UNSPECIFIED, wait).await.unwrap();
 
         let mut request = [0; 1024];
         for (socket, target) in [(&silent, targets[0]), (&device, targets[1])] {
@@ -131,7 +137,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_search_that_can_be_sent_nowhere_fails() {
-        assert!(Search::start(&[], Duration::from_millis(200)).await.is_err());
+        let wait = Duration::from_millis(200);
+        assert!(Search::start(&[], Ipv4Addr::UNSPECIFIED, wait).await.is_err());
     }
 
     #[test]

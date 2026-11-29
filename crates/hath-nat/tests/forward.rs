@@ -4,7 +4,7 @@
 // 集成测试里只有测试代码，断言直接解包。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -127,6 +127,8 @@ type Call = (String, String);
 struct Router {
     /// 搜索发到这里，它就答复。
     search: SocketAddrV4,
+    /// 历次搜索是从哪些地址发来的。
+    searchers: Arc<Mutex<Vec<IpAddr>>>,
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
@@ -151,10 +153,13 @@ async fn router(only_permanent: bool) -> Router {
     let http_address = http.local_addr().unwrap();
     let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let search = local_v4(ssdp.local_addr().unwrap());
+    let searchers = Arc::new(Mutex::new(Vec::new()));
+    let heard = searchers.clone();
     tokio::spawn(async move {
         loop {
             let mut request = [0; 1024];
             let (length, from) = ssdp.recv_from(&mut request).await.unwrap();
+            heard.lock().unwrap().push(from.ip());
             let request = String::from_utf8_lossy(&request[..length]);
             assert!(request.starts_with("M-SEARCH * HTTP/1.1\r\n"), "{request}");
             assert!(request.contains(&format!("\r\nHOST: {search}\r\n")), "{request}");
@@ -174,7 +179,7 @@ async fn router(only_permanent: bool) -> Router {
             tokio::spawn(serve(stream, seen.clone(), only_permanent));
         }
     });
-    Router { search, calls }
+    Router { search, searchers, calls }
 }
 
 /// 答复一个 HTTP 请求。
@@ -246,6 +251,7 @@ fn config(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration)
         port: PORT,
         natpmp_gateway: Some(gateway),
         upnp_search: Some(search),
+        upnp_search_from: Ipv4Addr::UNSPECIFIED,
         upnp_search_wait: Duration::from_millis(200),
         renew_interval,
     }
@@ -384,6 +390,21 @@ async fn a_router_is_found_over_upnp_when_the_gateway_refuses() {
     {
         assert_eq!(argument(body, name), value, "{name}");
     }
+}
+
+#[tokio::test]
+async fn the_search_for_a_router_leaves_from_the_address_it_was_given() {
+    let gateway = gateway(0).await;
+    gateway.result.store(2, Ordering::Relaxed);
+    let router = router(false).await;
+    let from = Ipv4Addr::new(127, 0, 0, 3);
+
+    let config =
+        ForwardConfig { upnp_search_from: from, ..config(gateway.address, router.search, SLOW) };
+    established(config).await.close().await;
+
+    let searchers = router.searchers.lock().unwrap().clone();
+    assert!(searchers.iter().all(|&searcher| searcher == from), "{searchers:?}");
 }
 
 #[tokio::test]

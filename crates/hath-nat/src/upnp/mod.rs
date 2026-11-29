@@ -43,15 +43,16 @@ struct Fault {
 }
 
 /// 找到路由器，请它把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。
-/// 搜索发往 targets，答复等 wait 这么久。
+/// 搜索从本机的 from 这个地址发往 targets，答复等 wait 这么久。
 pub(crate) async fn open(
     targets: &[SocketAddrV4],
+    from: Ipv4Addr,
     wait: Duration,
     protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
-    let mut search = Search::start(targets, wait)
+    let mut search = Search::start(targets, from, wait)
         .await
         .map_err(|error| format!("could not search the local network: {error}"))?;
     let mut failure = "no router answered the search".to_owned();

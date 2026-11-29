@@ -96,6 +96,9 @@ async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>
     // 日志往哪里写、控制台上打多少都看命令行，所以先读它；这之前的话只上得了控制台
     let (options, settings) = cli::parse(args);
     logs.quiet(options.quiet);
+    if let Some(mistake) = &options.mistake {
+        return Err(mistake.as_str().into());
+    }
     storage::create_directories(&options)?;
     logs.write_out(!settings.disable_logging);
     if let Err(error) = logs.open(&options.log_dir) {
@@ -265,7 +268,7 @@ impl Client {
         }
         // 有人在听了才请路由器放行；服务器的回连测试紧跟在后面
         let (forwards, forwarded) = if options.nat_forward {
-            Some(nat::forward(server.local_addr().port(), http3).await)
+            Some(nat::forward(&options, server.local_addr().port(), http3).await)
         } else {
             None
         }

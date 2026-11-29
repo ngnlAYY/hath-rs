@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use hath_fetch::Local;
-use hath_nat::HoleConfig;
+use hath_nat::{ForwardConfig, HoleConfig, Protocol};
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
 
@@ -29,7 +29,8 @@ Network:
   --port=PORT                Listen on this port instead of the one set on the
                              H@H settings page (for port forwarding to another port)
   --host=ADDRESS             Listen on this IPv4 address only, and make outgoing
-                             connections from it (default: any address)
+                             connections from it (default: any address). The
+                             client does not start when ADDRESS is not one
   --max-connections=N        Limit on simultaneous incoming connections
   --disable-ip-origin-check  Accept server commands from any address; needed
                              when a proxy or NAT rewrites the source address
@@ -142,6 +143,8 @@ pub(super) struct Options {
     image_proxy_port: Option<u16>,
     /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
     pub host: Option<Ipv4Addr>,
+    /// 命令行上写错了、又不能当作没写的地方；有的话客户端不启动。
+    pub mistake: Option<String>,
     /// 给发出去的包打的 DSCP 标记；0 是不打。
     pub dscp: u8,
     /// 响应里不带 Server 头。
@@ -183,6 +186,7 @@ impl Default for Options {
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
             host: None,
+            mistake: None,
             dscp: 0,
             disable_server_header: false,
             sni_strict: false,
@@ -224,7 +228,15 @@ impl Options {
             "image_proxy_port" => {
                 self.image_proxy_port = Some(value.parse().map_err(|_| ApplyError::Invalid)?);
             }
-            "host" => self.host = Some(value.parse().map_err(|_| ApplyError::Invalid)?),
+            "host" => match value.parse() {
+                Ok(host) => self.host = Some(host),
+                // 当作没写的话就成了在所有的地址上监听，比写的人要的宽
+                Err(_) => {
+                    self.mistake = Some(format!(
+                        "--host={value} is not an IPv4 address; refusing to start, because ignoring it would mean listening on every address."
+                    ));
+                }
+            },
             "disable_server_header" => self.disable_server_header = value == "true",
             "sni_strict" => self.sni_strict = value == "true",
             "enable_metrics" => self.enable_metrics = value == "true",
@@ -298,6 +310,17 @@ impl Options {
         }
         Some(config)
     }
+
+    /// 请路由器转发 protocol 的端口 port 用的配置。
+    pub(super) fn forward(&self, protocol: Protocol, port: u16) -> ForwardConfig {
+        ForwardConfig {
+            protocol,
+            port,
+            // 找路由器的搜索是多播，照系统挑的路走不一定出得了局域网；从 --host 出门就出得去
+            upnp_search_from: self.host.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            ..ForwardConfig::default()
+        }
+    }
 }
 
 /// hath-rust 的写法里，这些选项的值可以另起一个参数。
@@ -323,7 +346,8 @@ fn split_arg(arg: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// 解析命令行参数。与官方客户端一样，不认识或取值无效的参数只告警，不中止启动。
+/// 解析命令行参数。与官方客户端一样，不认识或取值无效的参数只告警，不中止启动；不能这样
+/// 放过去的记在 Options::mistake 里。
 pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
     let mut options = Options::default();
     let mut settings = Settings::default();
@@ -482,15 +506,27 @@ mod tests {
         assert_eq!(options.host, Some(Ipv4Addr::new(192, 0, 2, 7)));
         assert_eq!(options.local(), Local { address: options.host, dscp: 10 });
         assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::new(192, 0, 2, 7));
+        let forward = options.forward(Protocol::Udp, 4443);
+        assert_eq!((forward.protocol, forward.port), (Protocol::Udp, 4443));
+        assert_eq!(forward.upnp_search_from, Ipv4Addr::new(192, 0, 2, 7));
 
         // 在所有地址上监听，不等于从“所有地址”出门
         let options = parsed(&["--host=0.0.0.0", "--nat-punch"]);
         assert_eq!(options.local(), Local::default());
         assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(options.forward(Protocol::Tcp, 4443).upnp_search_from, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(options.mistake, None);
+    }
 
-        // H@H 只走 IPv4
-        assert_eq!(parsed(&["--host=::"]).host, None);
-        assert_eq!(parsed(&["--host=example.org"]).host, None);
+    #[test]
+    fn a_host_that_is_not_an_ipv4_address_is_not_passed_over() {
+        // 当作没写的话，就成了在所有的地址上监听
+        for wrong in ["--host=::", "--host=example.org", "--host"] {
+            let (options, _) = parse([wrong.to_owned()]);
+            assert_eq!(options.host, None, "{wrong}");
+            let mistake = options.mistake.unwrap();
+            assert!(mistake.contains("is not an IPv4 address"), "{mistake}");
+        }
     }
 
     #[test]

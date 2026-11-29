@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::process::Command;
 use tracing::{info, warn};
 
+use super::cli::Options;
 use super::handshake::log_in;
 use super::notice;
 
@@ -110,22 +111,23 @@ impl Mapping {
 
 /// 请路由器把它 WAN 口上的 port 转给本机的同一个端口：TCP 的，http3 的话还有 UDP 的。返回的
 /// 第二项说 TCP 的那一个这一回做成了没有。
-pub(super) async fn forward(port: u16, http3: bool) -> (Vec<Forward>, bool) {
+pub(super) async fn forward(options: &Options, port: u16, http3: bool) -> (Vec<Forward>, bool) {
     let udp = async {
         match http3 {
-            true => Some(forward_port(Protocol::Udp, port).await.0),
+            true => Some(forward_port(options.forward(Protocol::Udp, port)).await.0),
             false => None,
         }
     };
-    let ((tcp, forwarded), udp) = tokio::join!(forward_port(Protocol::Tcp, port), udp);
+    let tcp = forward_port(options.forward(Protocol::Tcp, port));
+    let ((tcp, forwarded), udp) = tokio::join!(tcp, udp);
     (iter::once(tcp).chain(udp).collect(), forwarded)
 }
 
 /// 请路由器转发一个端口；返回的第二项说这一回做成了没有。做不成只告警，不拦着启动：端口也
 /// 可能是用户自己在路由器上转好的。后台隔一阵再试。
-async fn forward_port(protocol: Protocol, port: u16) -> (Forward, bool) {
+async fn forward_port(config: ForwardConfig) -> (Forward, bool) {
+    let ForwardConfig { protocol, port, .. } = config;
     info!("Asking the router to forward {protocol} port {port} to this machine...");
-    let config = ForwardConfig { protocol, port, ..ForwardConfig::default() };
     let (forward, outcome) = Forward::open(config).await;
     if let Err(error) = &outcome {
         warn!(
