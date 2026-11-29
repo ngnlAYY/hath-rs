@@ -177,7 +177,7 @@ mod tests {
     /// 把文件送给一个只肯收 limit 块数据的对端，返回它收到的内容。
     async fn deliver(cache: &Arc<Cache>, file: HvFile, verify: bool, limit: usize) -> Vec<u8> {
         let (handle, _) = cache.open_file(&file).unwrap().unwrap();
-        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
         let span = 0..u64::from(file.size());
         let sending = tokio::spawn(send_file(sink, handle, file, span, verify, cache.clone()));
         let mut received = Vec::new();
@@ -242,7 +242,7 @@ mod tests {
         let content = "a".repeat(2 * MAX_CHUNK);
         let (dir, cache, file) = cache_with(&content, &content);
         let (handle, _) = cache.open_file(&file).unwrap().unwrap();
-        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
         let span = 0..u64::from(file.size());
         let sending = tokio::spawn(send_file(sink, handle, file, span, false, cache.clone()));
 
@@ -267,7 +267,7 @@ mod tests {
 
     #[tokio::test]
     async fn random_data_has_the_requested_length() {
-        let (sink, mut receiver) = body::channel(None, Arc::new(Session::default()));
+        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
         let length = 2 * MAX_CHUNK + 5;
         tokio::spawn(send_random(sink, u64::try_from(length).unwrap()));
         let mut lengths = Vec::new();

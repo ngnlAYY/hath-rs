@@ -1,5 +1,7 @@
 //! 连接准入：对端属于哪一类，现在该不该接受它的新连接。对应官方 HTTPServer 的接受循环。
 
+mod seats;
+
 use std::collections::HashMap;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr};
@@ -10,6 +12,9 @@ use std::time::{Duration, Instant};
 use hath_protocol::settings::Settings;
 use parking_lot::Mutex;
 use tracing::warn;
+
+use self::seats::{Seat, Seats};
+use crate::limits::LocalLimits;
 
 /// 防洪容忍的连接次数。
 const FLOOD_LIMIT: u32 = 10;
@@ -49,6 +54,11 @@ impl Peer {
     pub(crate) fn on_own_network(self) -> bool {
         matches!(self.ip, IpAddr::V4(ip) if is_local(ip))
     }
+
+    /// 本机自己定的限制管不管它：RPC 服务器和本地网络里的都不管。
+    pub(crate) fn limited(self) -> bool {
+        !self.rpc_server && !self.local
+    }
 }
 
 /// 回环、私有和链路本地地址，范围与官方客户端的 localNetworkPattern 里 IPv4 的那些相同。
@@ -67,6 +77,8 @@ pub(crate) struct Gate {
     early: Mutex<Sparing>,
     /// 连接数超过上限的那句告警。
     crowded: Mutex<Sparing>,
+    /// 本机自己定的连接数上限；没有定的话是 None。
+    seats: Option<Arc<Seats>>,
 }
 
 /// 一条连接进不来的缘由。
@@ -83,16 +95,19 @@ pub(crate) struct Ticket {
     gate: Arc<Gate>,
     /// 接受它的时候，连接数已经超过上限的八成。
     pub(crate) crowded: bool,
+    /// 本机定了连接数上限的话，它在那边占着的位置。
+    _seat: Option<Seat>,
 }
 
 impl Gate {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(limits: &LocalLimits) -> Arc<Self> {
         Arc::new(Self {
             open_to_all: AtomicBool::new(false),
             connections: AtomicU64::new(0),
             flood: Mutex::default(),
             early: Mutex::default(),
             crowded: Mutex::default(),
+            seats: Seats::new(limits),
         })
     }
 
@@ -113,7 +128,7 @@ impl Gate {
         settings: &Settings,
         now: Instant,
     ) -> Result<Ticket, Refusal> {
-        let mut crowded = false;
+        let (mut crowded, mut seat) = (false, None);
         if !peer.rpc_server {
             if !self.open_to_all.load(Ordering::Relaxed) {
                 if let Some(unsaid) = self.early.lock().due(now) {
@@ -138,6 +153,10 @@ impl Gate {
                     return Err(Refusal::Busy);
                 }
                 crowded = open.saturating_mul(5) > limit.saturating_mul(4);
+                // 本机的上限排在防洪前面：因为它进不来的连接，不算这个地址连得太勤
+                if let Some(seats) = &self.seats {
+                    seat = Some(seats.take(peer.ip, now)?);
+                }
                 if !settings.disable_flood_control && !self.flood.lock().admit(peer.ip, now) {
                     return Err(Refusal::Flood);
                 }
@@ -145,6 +164,7 @@ impl Gate {
         }
         let mut ticket = self.hold();
         ticket.crowded = crowded;
+        ticket._seat = seat;
         Ok(ticket)
     }
 
@@ -163,7 +183,7 @@ impl Gate {
     /// 占一个连接数，不过闸。收尾中的 QUIC 连接用它：还在路上的数据送到之前，它得算作还开着。
     pub(crate) fn hold(self: &Arc<Self>) -> Ticket {
         self.connections.fetch_add(1, Ordering::Relaxed);
-        Ticket { gate: self.clone(), crowded: false }
+        Ticket { gate: self.clone(), crowded: false, _seat: None }
     }
 }
 
@@ -323,7 +343,8 @@ mod tests {
 
     #[test]
     fn only_rpc_servers_get_in_during_startup() {
-        let (gate, settings, now) = (Gate::new(), Settings::default(), Instant::now());
+        let (gate, settings, now) =
+            (Gate::new(&LocalLimits::default()), Settings::default(), Instant::now());
         let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
         let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
         assert!(gate.admit(server, &settings, now).is_ok());
@@ -337,7 +358,7 @@ mod tests {
 
     #[test]
     fn the_connection_limit_spares_local_peers_and_rpc_servers() {
-        let (gate, now) = (Gate::new(), Instant::now());
+        let (gate, now) = (Gate::new(&LocalLimits::default()), Instant::now());
         gate.open_to_all();
         let mut settings = Settings::default();
         settings.apply("max_connections", "5").unwrap();
@@ -361,7 +382,8 @@ mod tests {
 
     #[test]
     fn flooding_gets_an_address_blocked_for_a_minute() {
-        let (gate, settings, start) = (Gate::new(), Settings::default(), Instant::now());
+        let (gate, settings, start) =
+            (Gate::new(&LocalLimits::default()), Settings::default(), Instant::now());
         gate.open_to_all();
         for _ in 0..10 {
             assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_ok());
@@ -383,7 +405,8 @@ mod tests {
 
     #[test]
     fn those_who_would_not_get_in_anyway_are_shut_out_before_the_handshake() {
-        let (gate, settings, start) = (Gate::new(), Settings::default(), Instant::now());
+        let (gate, settings, start) =
+            (Gate::new(&LocalLimits::default()), Settings::default(), Instant::now());
         let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
         let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
         // 还在启动
@@ -411,7 +434,7 @@ mod tests {
 
     #[test]
     fn a_held_place_counts_as_a_connection_until_it_is_let_go() {
-        let gate = Gate::new();
+        let gate = Gate::new(&LocalLimits::default());
         // 还在启动也占得上：占位的不是新来的人
         let held = gate.hold();
         assert_eq!(gate.open_connections(), 1);

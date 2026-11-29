@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use h3::error::{Code, StreamError};
 use hath_cache::Cache;
 use hath_fetch::{Fetcher, Local};
-use hath_http::{Context, MetricsAccess, Server};
+use hath_http::{Context, LocalLimits, MetricsAccess, Server};
 use hath_metrics::Metrics;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
@@ -188,6 +188,7 @@ async fn bind_with(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr, setup: S
         sni_strict: setup.sni_strict,
         metrics: Arc::new(Metrics::new()),
         metrics_access: setup.metrics_access,
+        limits: LocalLimits::default(),
         quic,
     };
     let server = Server::start(listener, &p12, context).unwrap();

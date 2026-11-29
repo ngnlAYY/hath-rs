@@ -22,7 +22,7 @@ use std::time::Duration;
 use hath_cache::Cache;
 use hath_fetch::Fetcher;
 use hath_gallery::Downloader;
-use hath_http::{Context, Server};
+use hath_http::{Context, LocalLimits, Server};
 use hath_metrics::Metrics;
 use hath_nat::Forward;
 use hath_protocol::settings::Settings;
@@ -271,6 +271,7 @@ impl Client {
             sni_strict: options.sni_strict,
             metrics: metrics.clone(),
             metrics_access: options.metrics_access(),
+            limits: LocalLimits::default(),
             quic,
         };
         let server = Server::start(listener, &p12, context)

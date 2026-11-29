@@ -126,11 +126,7 @@ impl Content {
 
     /// 开始送出正文。文件和随机数据由另一个任务一块一块地送。
     fn into_body(self, shared: &Arc<Shared>, peer: Peer, session: &Arc<Session>) -> Body {
-        let stream = || {
-            // 与官方客户端一样，本地网络里的对端不限速
-            let throttle = shared.throttle.clone().filter(|_| !peer.local);
-            body::channel(throttle, session.clone())
-        };
+        let stream = || body::channel(shared.pacing.for_peer(peer), session.clone());
         match self {
             Self::Text(text) => Body::full(text),
             Self::File { handle, file, span, verify } => {
@@ -374,6 +370,7 @@ mod tests {
     use tokio::sync::{Notify, watch};
 
     use super::*;
+    use crate::limits::LocalLimits;
     use crate::server::relay::Stage;
     use crate::server::{Context, MetricsAccess, Server};
 
@@ -421,6 +418,7 @@ mod tests {
             sni_strict: false,
             metrics: Arc::new(Metrics::new()),
             metrics_access: MetricsAccess::OwnNetwork,
+            limits: LocalLimits::default(),
             quic: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

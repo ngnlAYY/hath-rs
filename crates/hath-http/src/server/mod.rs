@@ -28,7 +28,6 @@ use hath_protocol::CLIENT_VERSION;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_rpc::RpcClient;
-use hath_throttle::Throttle;
 use hyper::header::{ALT_SVC, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -47,7 +46,8 @@ pub use self::relay::TEMP_FILE_PREFIX;
 use self::tls::Tls;
 use crate::admission::{Gate, Peer, Refusal, Ticket};
 use crate::cert::{self, Identity};
-use crate::throttle::Cooldown;
+use crate::limits::LocalLimits;
+use crate::throttle::{Cooldown, Pacing};
 
 /// 对端迟迟不把 TLS 握手做完、或者不把请求头发完时，等这么久就断开。
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,6 +94,8 @@ pub struct Context {
     pub metrics: Arc<Metrics>,
     /// 这些读数在 /metrics 上给谁看。
     pub metrics_access: MetricsAccess,
+    /// 本机自己定的连接数和上行速度的限制。
+    pub limits: LocalLimits,
     /// 在这个 UDP 套接字上也用 HTTP/3 答复；None 是不开 HTTP/3。套接字上设了 DSCP 标记的话，
     /// 发出去的包都带着它。
     pub quic: Option<UdpSocket>,
@@ -128,6 +130,7 @@ impl Server {
             sni_strict,
             metrics,
             metrics_access,
+            limits,
             quic,
         } = context;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -152,11 +155,7 @@ impl Server {
         } else {
             None
         };
-        let throttle = {
-            let settings = settings.read();
-            let rate = if settings.disable_bwm { 0 } else { settings.throttle_bytes };
-            Throttle::new(rate).map(Arc::new)
-        };
+        let pacing = Pacing::new(&settings.read(), &limits);
 
         let local_addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
@@ -171,8 +170,8 @@ impl Server {
             provider,
             identity,
             tls,
-            throttle,
-            gate: Gate::new(),
+            pacing,
+            gate: Gate::new(&limits),
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
             verification: Cooldown::new(VERIFICATION_INTERVAL),
             server_name,
@@ -256,8 +255,8 @@ struct Shared {
     provider: Arc<CryptoProvider>,
     identity: Arc<Identity>,
     tls: Tls,
-    /// 上行限速，不限速时是 None。与官方客户端一样，启动时定下来就不再变。
-    throttle: Option<Arc<Throttle>>,
+    /// 上行限速的各道。
+    pacing: Pacing,
     gate: Arc<Gate>,
     overload_notice: Cooldown,
     verification: Cooldown,

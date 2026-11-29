@@ -117,14 +117,16 @@ impl Drop for Accounted {
 /// 流式正文的写入端：按限速把数据一块一块地送给连接。
 pub(crate) struct Sink {
     chunks: mpsc::Sender<Bytes>,
-    throttle: Option<Arc<Throttle>>,
+    /// 每一块数据要依次轮到的各道限速；一道也没有就是不限速。
+    throttles: Vec<Arc<Throttle>>,
     session: Arc<Session>,
 }
 
 impl Sink {
     /// 每一块数据该有多大。
     pub(crate) fn chunk_size(&self) -> usize {
-        self.throttle.as_deref().map_or(MAX_CHUNK, throttle::chunk_size)
+        let sizes = self.throttles.iter().map(|throttle| throttle::chunk_size(throttle));
+        sizes.min().unwrap_or(MAX_CHUNK)
     }
 
     /// 等到轮得上送 length 个字节的一块数据：连接那边腾出了地方，限速也放行了。数据等轮到了再去
@@ -134,7 +136,7 @@ impl Sink {
             // 先等连接，再占限速的额度：额度是几条连接共用的，占了就该马上用掉，不能让一个
             // 不读的对端占着
             let turn = self.chunks.reserve().await.ok()?;
-            if let Some(throttle) = &self.throttle {
+            for throttle in &self.throttles {
                 throttle.acquire(length).await;
             }
             Some(turn)
@@ -152,11 +154,11 @@ impl Sink {
 /// 一个流式正文的两端。读出端交给 Body::Stream；里面最多攒一块数据，对端读得慢时
 /// 写入端就跟着慢下来。
 pub(crate) fn channel(
-    throttle: Option<Arc<Throttle>>,
+    throttles: Vec<Arc<Throttle>>,
     session: Arc<Session>,
 ) -> (Sink, mpsc::Receiver<Bytes>) {
     let (chunks, receiver) = mpsc::channel(1);
-    (Sink { chunks, throttle, session }, receiver)
+    (Sink { chunks, throttles, session }, receiver)
 }
 
 #[cfg(test)]
@@ -185,7 +187,7 @@ mod tests {
         const SENT: &str = "hath_cache_sent_size_bytes_total";
         const DONE: &str = "hath_cache_sent_duration_seconds_count";
         let metrics = Arc::new(Metrics::new());
-        let (sink, chunks) = channel(None, Arc::new(Session::default()));
+        let (sink, chunks) = channel(Vec::new(), Arc::new(Session::default()));
         let since = std::time::Instant::now();
         let mut body = Accounted::new(Body::Stream(chunks), since, metrics.clone());
 
@@ -204,7 +206,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_stops_reading_is_reported_as_stalled() {
         let session = Arc::new(Session::default());
-        let (sink, _unread) = channel(None, session.clone());
+        let (sink, _unread) = channel(Vec::new(), session.clone());
         let start = Instant::now();
 
         sink.turn(8).await.unwrap().send(Bytes::from_static(b"buffered"));
@@ -215,7 +217,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_closed_connection_ends_the_stream_at_once() {
-        let (sink, receiver) = channel(None, Arc::new(Session::default()));
+        let (sink, receiver) = channel(Vec::new(), Arc::new(Session::default()));
         drop(receiver);
         let start = Instant::now();
 
@@ -225,8 +227,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn chunks_wait_for_their_turn_under_the_throttle() {
-        let throttle = Throttle::new(100_000).map(Arc::new);
-        let (sink, mut receiver) = channel(throttle, Arc::new(Session::default()));
+        let throttle = Arc::new(Throttle::new(100_000).unwrap());
+        let (sink, mut receiver) = channel(vec![throttle], Arc::new(Session::default()));
         assert_eq!(sink.chunk_size(), 2000);
         tokio::spawn(async move { while receiver.recv().await.is_some() {} });
         let start = Instant::now();
@@ -238,10 +240,46 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn under_several_limits_the_slowest_one_sets_the_pace() {
+        let limit = |rate| Arc::new(Throttle::new(rate).unwrap());
+        let shared = limit(100_000);
+        let sinks = [200_000, 400_000].map(|own| {
+            let (sink, mut receiver) =
+                channel(vec![limit(own), shared.clone()], Arc::new(Session::default()));
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            sink
+        });
+        // 一块数据的大小照最慢的那一道来
+        assert_eq!(sinks[0].chunk_size(), 2000);
+        let start = Instant::now();
+
+        // 共用的那一道每 20 毫秒放行一块，自己的那两道都比它快：两条连接合起来也就这么快
+        for round in 0..3 {
+            for (place, sink) in sinks.iter().enumerate() {
+                sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+                let chunks_before = u64::try_from(round * 2 + place).unwrap();
+                assert_eq!(start.elapsed(), Duration::from_millis(20 * chunks_before));
+            }
+        }
+
+        // 只剩一条连接在送，而且它自己的那一道更慢的话，照它自己的来：每 40 毫秒一块
+        let (alone, mut receiver) =
+            channel(vec![limit(50_000), shared], Arc::new(Session::default()));
+        tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        assert_eq!(alone.chunk_size(), 1460);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let resumed = Instant::now();
+        for chunk in 0..3 {
+            alone.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+            assert_eq!(resumed.elapsed(), Duration::from_millis(40 * chunk));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_peer_that_is_not_reading_takes_nothing_from_the_speed_limit() {
-        let throttle = Throttle::new(100_000).map(Arc::new);
-        let (stuck, _unread) = channel(throttle.clone(), Arc::new(Session::default()));
-        let (sink, mut receiver) = channel(throttle, Arc::new(Session::default()));
+        let throttle = Arc::new(Throttle::new(100_000).unwrap());
+        let (stuck, _unread) = channel(vec![throttle.clone()], Arc::new(Session::default()));
+        let (sink, mut receiver) = channel(vec![throttle], Arc::new(Session::default()));
         tokio::spawn(async move { while receiver.recv().await.is_some() {} });
         let start = Instant::now();
 

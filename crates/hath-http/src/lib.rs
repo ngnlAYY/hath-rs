@@ -5,7 +5,9 @@
 
 mod admission;
 mod cert;
+mod limits;
 mod server;
 mod throttle;
 
+pub use limits::LocalLimits;
 pub use server::{Context, MetricsAccess, Server, TEMP_FILE_PREFIX};
