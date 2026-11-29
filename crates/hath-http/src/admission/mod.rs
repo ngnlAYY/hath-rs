@@ -1,6 +1,7 @@
 //! 连接准入：对端属于哪一类，现在该不该接受它的新连接。对应官方 HTTPServer 的接受循环。
 
 use std::collections::HashMap;
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +16,10 @@ const FLOOD_LIMIT: u32 = 10;
 
 /// 触发防洪后封禁的时长，也是一个地址多久不再连接就不用再记着它。
 const FLOOD_BLOCK: Duration = Duration::from_secs(60);
+
+/// 被回绝的连接可以来得像洪水，一条记一句的话，头一个被冲垮的就是日志：同一种告警隔这么久
+/// 才说一次，其间有多少次没有说，下一次一并报。
+const WARNING_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 连接的对端。
 #[derive(Debug, Clone, Copy)]
@@ -58,6 +63,10 @@ pub(crate) struct Gate {
     /// 正在处理的连接数。
     connections: AtomicU64,
     flood: Mutex<FloodControl>,
+    /// 启动期间回绝连接的那句告警。
+    early: Mutex<Sparing>,
+    /// 连接数超过上限的那句告警。
+    crowded: Mutex<Sparing>,
 }
 
 /// 一条连接进不来的缘由。
@@ -82,6 +91,8 @@ impl Gate {
             open_to_all: AtomicBool::new(false),
             connections: AtomicU64::new(0),
             flood: Mutex::default(),
+            early: Mutex::default(),
+            crowded: Mutex::default(),
         })
     }
 
@@ -105,14 +116,25 @@ impl Gate {
         let mut crowded = false;
         if !peer.rpc_server {
             if !self.open_to_all.load(Ordering::Relaxed) {
-                warn!("Rejecting connection request from {} during startup.", peer.ip);
+                if let Some(unsaid) = self.early.lock().due(now) {
+                    warn!(
+                        "Rejecting connection request from {} during startup.{}",
+                        peer.ip,
+                        more(unsaid)
+                    );
+                }
                 return Err(Refusal::Busy);
             }
             if !peer.local {
                 let open = self.connections.load(Ordering::Relaxed);
                 let limit = settings.max_connections();
                 if open > limit {
-                    warn!("Exceeded the maximum allowed number of incoming connections ({limit}).");
+                    if let Some(unsaid) = self.crowded.lock().due(now) {
+                        warn!(
+                            "Exceeded the maximum allowed number of incoming connections ({limit}).{}",
+                            more(unsaid)
+                        );
+                    }
                     return Err(Refusal::Busy);
                 }
                 crowded = open.saturating_mul(5) > limit.saturating_mul(4);
@@ -148,6 +170,33 @@ impl Gate {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.gate.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 一种会被洪水般的连接反复触发的告警：上回是什么时候说的，之后又有多少次没有说。
+#[derive(Default)]
+struct Sparing {
+    last: Option<Instant>,
+    unsaid: u64,
+}
+
+impl Sparing {
+    /// 这一回该不该说。该说的话，返回的是上回说过之后有多少次没有说。
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        if self.last.is_some_and(|last| now.duration_since(last) < WARNING_INTERVAL) {
+            self.unsaid += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(mem::take(&mut self.unsaid))
+    }
+}
+
+/// 接在告警后面的半句：这之前还有 unsaid 次同样的事没有说。没有就什么也不接。
+fn more(unsaid: u64) -> String {
+    match unsaid {
+        0 => String::new(),
+        _ => format!(" {unsaid} more like it went unreported since the last such message."),
     }
 }
 
@@ -255,6 +304,21 @@ mod tests {
         settings.apply("disable-ip-origin-check", "true").unwrap();
         let beyond = Peer::classify(ip("::1"), &settings);
         assert!(!beyond.local && !beyond.rpc_server && !beyond.on_own_network());
+    }
+
+    #[test]
+    fn a_warning_that_keeps_coming_is_said_once_in_a_while_and_counts_what_it_left_out() {
+        let (mut warning, start) = (Sparing::default(), Instant::now());
+        assert_eq!(warning.due(start), Some(0));
+        assert_eq!(warning.due(start), None);
+        assert_eq!(warning.due(start + WARNING_INTERVAL - Duration::from_millis(1)), None);
+        assert_eq!(warning.due(start + WARNING_INTERVAL), Some(2));
+        // 新的一段从说出来的这一回算起
+        assert_eq!(warning.due(start + WARNING_INTERVAL + Duration::from_secs(1)), None);
+        assert_eq!(warning.due(start + WARNING_INTERVAL * 2), Some(1));
+
+        assert_eq!(more(0), "");
+        assert_eq!(more(2), " 2 more like it went unreported since the last such message.");
     }
 
     #[test]
