@@ -9,13 +9,13 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
 use tracing::info;
 
 use self::description::Endpoint;
 pub(crate) use self::ssdp::GROUP as SEARCH_GROUP;
 use self::ssdp::Search;
 use crate::forward::Protocol;
+use crate::origin::Origin;
 
 /// 路由器记在映射上的名字。
 const DESCRIPTION: &str = "hath-rs";
@@ -29,6 +29,8 @@ const MAX_REASON: usize = 100;
 /// 路由器上管端口映射的那个服务。
 pub(crate) struct Service {
     endpoint: Endpoint,
+    /// 跟它说话时本机的这一头。
+    origin: Origin,
     /// 本机跟路由器说话用的地址：端口就转给它。
     client: Ipv4Addr,
     /// 这台路由器只肯做不过期的映射。
@@ -43,21 +45,21 @@ struct Fault {
 }
 
 /// 找到路由器，请它把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。
-/// 搜索从本机的 from 这个地址发往 targets，答复等 wait 这么久。
+/// 搜索从本机的 origin 发往 targets，答复等 wait 这么久；此后跟路由器说话也都从 origin 出门。
 pub(crate) async fn open(
     targets: &[SocketAddrV4],
-    from: Ipv4Addr,
+    origin: Origin,
     wait: Duration,
     protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
-    let mut search = Search::start(targets, from, wait)
+    let mut search = Search::start(targets, origin, wait)
         .await
         .map_err(|error| format!("could not search the local network: {error}"))?;
     let mut failure = "no router answered the search".to_owned();
     while let Some((host, path)) = search.next().await {
-        match open_at(host, &path, protocol, port, lifetime).await {
+        match open_at(origin, host, &path, protocol, port, lifetime).await {
             Ok(service) => return Ok(service),
             Err(reason) => failure = reason,
         }
@@ -67,24 +69,26 @@ pub(crate) async fn open(
 
 /// 读一台设备的描述，挨个试里面管端口映射的服务。
 async fn open_at(
+    origin: Origin,
     host: SocketAddrV4,
     path: &str,
     protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
-    let description = match http::get(host, path).await {
+    let description = match http::get(origin, host, path).await {
         Ok((200, description)) => description,
         Ok((status, _)) => {
             return Err(format!("{host} answered {status} when asked to describe itself"));
         }
         Err(error) => return Err(format!("could not read the description of {host}: {error}")),
     };
-    let client =
-        local_address(host).await.map_err(|error| format!("no route to {host}: {error}"))?;
+    let client = local_address(origin, host)
+        .await
+        .map_err(|error| format!("no route to {host}: {error}"))?;
     let mut failure = format!("the device at {} does not map ports", host.ip());
     for endpoint in description::endpoints(&description, host, path) {
-        let mut service = Service { endpoint, client, permanent: false };
+        let mut service = Service { endpoint, origin, client, permanent: false };
         match service.map(protocol, port, lifetime).await {
             Ok(()) => return Ok(service),
             Err(reason) => failure = reason,
@@ -93,9 +97,9 @@ async fn open_at(
     Err(failure)
 }
 
-/// 本机跟 host 说话时用的地址。
-async fn local_address(host: SocketAddrV4) -> io::Result<Ipv4Addr> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+/// 本机从 origin 跟 host 说话时用的地址。
+async fn local_address(origin: Origin, host: SocketAddrV4) -> io::Result<Ipv4Addr> {
+    let socket = origin.udp().await?;
     // UDP 的 connect 不发包，只是让内核把路选好
     socket.connect(host).await?;
     match socket.local_addr()? {
@@ -155,7 +159,8 @@ impl Service {
         let body = format!(
             "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{kind}\">{arguments}</u:{action}></s:Body></s:Envelope>\r\n"
         );
-        match http::post(*host, path, &format!("\"{kind}#{action}\""), &body).await {
+        let action = format!("\"{kind}#{action}\"");
+        match http::post(self.origin, *host, path, &action, &body).await {
             Ok((200, _)) => Ok(()),
             Ok((status, reply)) => Err(fault(status, &reply)),
             Err(error) => {

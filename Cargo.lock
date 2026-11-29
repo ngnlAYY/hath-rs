@@ -665,6 +665,7 @@ dependencies = [
  "hath-protocol",
  "hath-rpc",
  "parking_lot",
+ "socket2",
  "tempfile",
  "tokio",
  "tracing",

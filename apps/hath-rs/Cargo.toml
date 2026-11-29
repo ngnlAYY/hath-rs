@@ -19,6 +19,7 @@ hath-nat.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true
 parking_lot.workspace = true
+socket2.workspace = true
 tokio = { workspace = true, features = ["net", "process", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

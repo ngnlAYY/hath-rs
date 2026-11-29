@@ -5,8 +5,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+use crate::origin::Origin;
 
 /// 一个请求从连接到读完答复，最多花这么久。
 const LIMIT: Duration = Duration::from_secs(5);
@@ -39,16 +40,21 @@ pub(crate) fn split_url(url: &str) -> Option<(SocketAddrV4, &str)> {
     Some((host, path))
 }
 
-/// GET，返回状态码和正文。
-pub(crate) async fn get(host: SocketAddrV4, path: &str) -> io::Result<(u16, String)> {
+/// 从本机的 origin 向 host 发 GET，返回状态码和正文。
+pub(crate) async fn get(
+    origin: Origin,
+    host: SocketAddrV4,
+    path: &str,
+) -> io::Result<(u16, String)> {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
-    exchange(host, request.as_bytes()).await
+    exchange(origin, host, request.as_bytes()).await
 }
 
-/// POST 一个 SOAP 动作，返回状态码和正文。
+/// 从本机的 origin 向 host POST 一个 SOAP 动作，返回状态码和正文。
 pub(crate) async fn post(
+    origin: Origin,
     host: SocketAddrV4,
     path: &str,
     soap_action: &str,
@@ -58,13 +64,13 @@ pub(crate) async fn post(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: {soap_action}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    exchange(host, request.as_bytes()).await
+    exchange(origin, host, request.as_bytes()).await
 }
 
-async fn exchange(host: SocketAddrV4, request: &[u8]) -> io::Result<(u16, String)> {
+async fn exchange(origin: Origin, host: SocketAddrV4, request: &[u8]) -> io::Result<(u16, String)> {
     let mut reply = Vec::new();
     // 有的路由器答完了也不关连接：到了时限，就拿已经收到的算
-    let in_time = match timeout(LIMIT, converse(host, request, &mut reply)).await {
+    let in_time = match timeout(LIMIT, converse(origin, host, request, &mut reply)).await {
         Ok(conversed) => conversed.map(|()| true)?,
         Err(_) => false,
     };
@@ -78,8 +84,13 @@ async fn exchange(host: SocketAddrV4, request: &[u8]) -> io::Result<(u16, String
 }
 
 /// 发出请求，把答复读进 reply：读到答复收全、或者对方关了连接为止。
-async fn converse(host: SocketAddrV4, request: &[u8], reply: &mut Vec<u8>) -> io::Result<()> {
-    let mut stream = TcpStream::connect(host).await?;
+async fn converse(
+    origin: Origin,
+    host: SocketAddrV4,
+    request: &[u8],
+    reply: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut stream = origin.tcp()?.connect(host.into()).await?;
     stream.write_all(request).await?;
     let mut buffer = [0; 4096];
     loop {

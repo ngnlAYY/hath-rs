@@ -8,6 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::time::{Instant, timeout_at};
 
 use super::http;
+use crate::origin::Origin;
 
 /// 发往这个多播地址的搜索，局域网里的设备都收得到。
 pub(crate) const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
@@ -30,14 +31,13 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// 从本机的 from 这个地址（0.0.0.0 是由系统挑）向 targets 发出搜索；此后 wait 这么久之内
-    /// 到的答复算数。
+    /// 从本机的 origin 向 targets 发出搜索；此后 wait 这么久之内到的答复算数。
     pub(crate) async fn start(
         targets: &[SocketAddrV4],
-        from: Ipv4Addr,
+        origin: Origin,
         wait: Duration,
     ) -> io::Result<Self> {
-        let socket = UdpSocket::bind((from, 0)).await?;
+        let socket = origin.udp().await?;
         // UPnP 规定搜索可以跨一台路由器
         socket.set_multicast_ttl_v4(2)?;
         // 有一处发得出去就行
@@ -96,6 +96,9 @@ mod tests {
 
     const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 1);
 
+    /// 从哪里出门由系统挑。
+    const ANYWHERE: Origin = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
+
     fn answer(location: &str) -> String {
         format!(
             "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nST: {DEVICE}\r\nEXT:\r\nLocation:{location}\r\n\r\n"
@@ -113,7 +116,7 @@ mod tests {
             target
         });
         let wait = Duration::from_millis(200);
-        let mut search = Search::start(&targets, Ipv4Addr::UNSPECIFIED, wait).await.unwrap();
+        let mut search = Search::start(&targets, ANYWHERE, wait).await.unwrap();
 
         let mut request = [0; 1024];
         for (socket, target) in [(&silent, targets[0]), (&device, targets[1])] {
@@ -138,7 +141,7 @@ mod tests {
     #[tokio::test]
     async fn a_search_that_can_be_sent_nowhere_fails() {
         let wait = Duration::from_millis(200);
-        assert!(Search::start(&[], Ipv4Addr::UNSPECIFIED, wait).await.is_err());
+        assert!(Search::start(&[], ANYWHERE, wait).await.is_err());
     }
 
     #[test]

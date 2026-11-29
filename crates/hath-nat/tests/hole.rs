@@ -75,6 +75,7 @@ async fn http_server(per_connection: usize) -> (String, Arc<AtomicUsize>) {
 fn config(stun_servers: Vec<String>, keepalive_host: String) -> HoleConfig {
     HoleConfig {
         local_address: Ipv4Addr::UNSPECIFIED,
+        interface: None,
         local_port: 0,
         stun_servers,
         keepalive_host,
@@ -105,6 +106,22 @@ async fn connections_to_the_public_address_reach_the_listener() {
     let mut received = [0; 4];
     accepted.read_exact(&mut received).await.unwrap();
     assert_eq!(&received, b"ping");
+}
+
+#[tokio::test]
+async fn the_hole_is_punched_over_the_interface_that_was_given() {
+    let stun = vec![stun_server(no_skew()).await, stun_server(no_skew()).await];
+    let (http, _) = http_server(usize::MAX).await;
+    let over =
+        |interface| HoleConfig { interface: Some(interface), ..config(stun.clone(), http.clone()) };
+
+    // 假的服务器都在回环上
+    Hole::punch(over("lo")).await.unwrap();
+
+    let Err(error) = Hole::punch(over("no-such-nic0")).await else {
+        panic!("the hole should not have been punched");
+    };
+    assert!(matches!(error, PunchError::Listen(_)), "{error}");
 }
 
 #[tokio::test]

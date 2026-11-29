@@ -56,6 +56,8 @@ type Request = (u16, u16, u32);
 struct Gateway {
     address: SocketAddrV4,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// 各个请求是从哪些地址发来的。
+    askers: Arc<Mutex<Vec<IpAddr>>>,
     /// 各个请求的操作码。
     operations: Arc<Mutex<Vec<u8>>>,
     /// 答复里的结果码；0 是照办。
@@ -84,9 +86,11 @@ async fn gateway(skew: u16) -> Gateway {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = local_v4(socket.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let askers = Arc::new(Mutex::new(Vec::new()));
     let operations = Arc::new(Mutex::new(Vec::new()));
     let result = Arc::new(AtomicU16::new(0));
     let (seen, asked, verdict) = (requests.clone(), operations.clone(), result.clone());
+    let heard = askers.clone();
     tokio::spawn(async move {
         loop {
             let mut request = [0; 64];
@@ -95,6 +99,7 @@ async fn gateway(skew: u16) -> Gateway {
                 panic!("not a mapping request: {:?}", &request[..length]);
             };
             assert_eq!(length, 12);
+            heard.lock().unwrap().push(from.ip());
             asked.lock().unwrap().push(operation);
             let internal = u16::from_be_bytes([request[4], request[5]]);
             let external = u16::from_be_bytes([request[6], request[7]]);
@@ -111,7 +116,7 @@ async fn gateway(skew: u16) -> Gateway {
             socket.send_to(&reply, from).await.unwrap();
         }
     });
-    Gateway { address, requests, operations, result }
+    Gateway { address, requests, askers, operations, result }
 }
 
 /// 一个收得到包、但是从不答复的地址。套接字要留着，地址才一直有人占着。
@@ -129,6 +134,8 @@ struct Router {
     search: SocketAddrV4,
     /// 历次搜索是从哪些地址发来的。
     searchers: Arc<Mutex<Vec<IpAddr>>>,
+    /// 历次 HTTP 请求是从哪些地址连来的。
+    visitors: Arc<Mutex<Vec<IpAddr>>>,
     calls: Arc<Mutex<Vec<Call>>>,
 }
 
@@ -172,14 +179,16 @@ async fn router(only_permanent: bool) -> Router {
         }
     });
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let seen = calls.clone();
+    let visitors = Arc::new(Mutex::new(Vec::new()));
+    let (seen, arrived) = (calls.clone(), visitors.clone());
     tokio::spawn(async move {
         loop {
-            let (stream, _) = http.accept().await.unwrap();
+            let (stream, from) = http.accept().await.unwrap();
+            arrived.lock().unwrap().push(from.ip());
             tokio::spawn(serve(stream, seen.clone(), only_permanent));
         }
     });
-    Router { search, searchers, calls }
+    Router { search, searchers, visitors, calls }
 }
 
 /// 答复一个 HTTP 请求。
@@ -251,7 +260,8 @@ fn config(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration)
         port: PORT,
         natpmp_gateway: Some(gateway),
         upnp_search: Some(search),
-        upnp_search_from: Ipv4Addr::UNSPECIFIED,
+        local_address: Ipv4Addr::UNSPECIFIED,
+        interface: None,
         upnp_search_wait: Duration::from_millis(200),
         renew_interval,
     }
@@ -393,18 +403,51 @@ async fn a_router_is_found_over_upnp_when_the_gateway_refuses() {
 }
 
 #[tokio::test]
-async fn the_search_for_a_router_leaves_from_the_address_it_was_given() {
+async fn the_router_is_talked_to_from_the_address_that_was_given() {
     let gateway = gateway(0).await;
-    gateway.result.store(2, Ordering::Relaxed);
     let router = router(false).await;
     let from = Ipv4Addr::new(127, 0, 0, 3);
-
     let config =
-        ForwardConfig { upnp_search_from: from, ..config(gateway.address, router.search, SLOW) };
-    established(config).await.close().await;
+        ForwardConfig { local_address: from, ..config(gateway.address, router.search, SLOW) };
 
+    // 建立和撤销，各一个请求
+    established(config.clone()).await.close().await;
+    assert_eq!(*gateway.askers.lock().unwrap(), [from, from]);
+
+    // 经 UPnP 也一样：搜索、读描述、调用都从那里出门，端口也转给那个地址
+    gateway.result.store(2, Ordering::Relaxed);
+    established(config).await.close().await;
     let searchers = router.searchers.lock().unwrap().clone();
     assert!(searchers.iter().all(|&searcher| searcher == from), "{searchers:?}");
+    // 读描述、建立、撤销，各一条连接
+    assert_eq!(*router.visitors.lock().unwrap(), [from, from, from]);
+    assert_eq!(argument(&router.calls()[0].1, "NewInternalClient"), "127.0.0.3");
+}
+
+#[tokio::test]
+async fn tied_to_an_interface_the_router_is_reached_over_it_or_not_at_all() {
+    let gateway = gateway(0).await;
+    let router = router(false).await;
+    let over = |interface| ForwardConfig {
+        interface: Some(interface),
+        ..config(gateway.address, router.search, SLOW)
+    };
+
+    // 假的路由器都在回环上
+    established(over("lo")).await.close().await;
+    assert_eq!(gateway.requests().len(), 2);
+    gateway.result.store(2, Ordering::Relaxed);
+    established(over("lo")).await.close().await;
+    assert_eq!(router.calls().len(), 2);
+
+    let heard = (gateway.requests().len(), router.calls().len());
+    let (_forward, outcome) = Forward::open(over("no-such-nic0")).await;
+    let error = outcome.unwrap_err().to_string();
+    assert!(error.contains("NAT-PMP: no answer from"), "{error}");
+    assert!(error.contains("UPnP: could not search the local network"), "{error}");
+    assert_eq!(error.matches("No such device").count(), 2, "{error}");
+    // 哪一边都没有再听到什么
+    assert_eq!((gateway.requests().len(), router.calls().len()), heard);
 }
 
 #[tokio::test]

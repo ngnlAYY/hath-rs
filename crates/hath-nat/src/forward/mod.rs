@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::gateway;
 use crate::natpmp;
+use crate::origin::Origin;
 use crate::upnp::{self, Service};
 
 /// 端口是哪一种协议的。
@@ -48,9 +49,12 @@ pub struct ForwardConfig {
     /// 找 UPnP 路由器的搜索发往哪里。None 表示发给局域网里所有的设备，另外单独给默认网关
     /// 发一份：多播出不去的时候（比如它让代理软件的虚拟网卡接走了），路由器照样收得到。
     pub upnp_search: Option<SocketAddrV4>,
-    /// 搜索从本机的哪个地址发出去；0.0.0.0 表示由系统挑。多播照系统挑的路走，不一定出得了
-    /// 局域网；从局域网里的那个地址发就出得去。
-    pub upnp_search_from: Ipv4Addr,
+    /// 跟路由器说话时从本机的哪个地址出门；0.0.0.0 表示由系统挑。路由器把端口转给它看到的
+    /// 这个地址。找路由器的搜索是多播，照系统挑的路走不一定出得了局域网；从局域网里的那个
+    /// 地址发就出得去。
+    pub local_address: Ipv4Addr,
+    /// 只走这块网卡，默认网关也只在它上面找；None 表示由系统挑。
+    pub interface: Option<&'static str>,
     /// 搜索发出之后，答复等多久。
     pub upnp_search_wait: Duration,
     /// 隔多久续一次。
@@ -64,7 +68,8 @@ impl Default for ForwardConfig {
             port: 0,
             natpmp_gateway: None,
             upnp_search: None,
-            upnp_search_from: Ipv4Addr::UNSPECIFIED,
+            local_address: Ipv4Addr::UNSPECIFIED,
+            interface: None,
             upnp_search_wait: Duration::from_secs(3),
             renew_interval: Duration::from_secs(60),
         }
@@ -77,6 +82,11 @@ impl ForwardConfig {
     fn lifetime(&self) -> u32 {
         // 至少一秒：租期为 0 是撤销的意思
         u32::try_from((self.renew_interval * 3).as_secs()).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// 跟路由器说话时本机的这一头。
+    fn origin(&self) -> Origin {
+        Origin { address: self.local_address, interface: self.interface }
     }
 }
 
@@ -137,19 +147,20 @@ impl Route {
     /// 建立转发：两种协议挨个试。
     async fn open(config: &ForwardConfig) -> Result<Self, ForwardError> {
         let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
-        let gateway = gateway::default_gateway();
+        let origin = config.origin();
+        let gateway = gateway::default_gateway(config.interface);
         let natpmp_gateway =
             config.natpmp_gateway.or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
         let natpmp = match natpmp_gateway {
-            Some(gateway) => match natpmp::map(gateway, protocol, port, lifetime).await {
+            Some(gateway) => match natpmp::map(origin, gateway, protocol, port, lifetime).await {
                 Ok(()) => return Ok(Self::NatPmp(gateway)),
                 Err(reason) => reason,
             },
             None => "this machine has no default gateway".to_owned(),
         };
         let targets = search_targets(config.upnp_search, gateway);
-        let (from, wait) = (config.upnp_search_from, config.upnp_search_wait);
-        match upnp::open(&targets, from, wait, protocol, port, lifetime).await {
+        let wait = config.upnp_search_wait;
+        match upnp::open(&targets, origin, wait, protocol, port, lifetime).await {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
         }
@@ -159,15 +170,18 @@ impl Route {
     async fn renew(&mut self, config: &ForwardConfig) -> Result<(), String> {
         let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
         match self {
-            Self::NatPmp(gateway) => natpmp::map(*gateway, protocol, port, lifetime).await,
+            Self::NatPmp(gateway) => {
+                natpmp::map(config.origin(), *gateway, protocol, port, lifetime).await
+            }
             Self::Upnp(service) => service.map(protocol, port, lifetime).await,
         }
     }
 
     /// 撤销转发。
-    async fn close(&self, protocol: Protocol, port: u16) -> Result<(), String> {
+    async fn close(&self, config: &ForwardConfig) -> Result<(), String> {
+        let (protocol, port) = (config.protocol, config.port);
         match self {
-            Self::NatPmp(gateway) => natpmp::unmap(*gateway, protocol, port).await,
+            Self::NatPmp(gateway) => natpmp::unmap(config.origin(), *gateway, protocol, port).await,
             Self::Upnp(service) => service.unmap(protocol, port).await,
         }
     }
@@ -220,7 +234,7 @@ impl Keeper {
             return;
         };
         info!("Withdrawing the forwarding of {protocol} port {port} from the router at {route}...");
-        if let Err(error) = route.close(*protocol, *port).await {
+        if let Err(error) = route.close(&self.config).await {
             warn!(
                 "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
             );

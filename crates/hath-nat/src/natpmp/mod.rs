@@ -1,13 +1,13 @@
 //! NAT-PMP（RFC 6886）里用得到的那一点：请网关把它 WAN 口上的一个端口转给本机。
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use crate::forward::Protocol;
+use crate::origin::Origin;
 
 /// 网关在这个 UDP 端口上听请求。
 pub(crate) const PORT: u16 = 5351;
@@ -29,41 +29,45 @@ fn operation(protocol: Protocol) -> u8 {
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const ATTEMPTS: u32 = 3;
 
-/// 请 gateway 把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。
+/// 请 gateway 把 WAN 口上 protocol 的端口 port 转给本机的同一个端口，为期 lifetime 秒。请求从
+/// 本机的 origin 发出去：网关把端口转给它看到的那个地址。
 pub(crate) async fn map(
+    origin: Origin,
     gateway: SocketAddrV4,
     protocol: Protocol,
     port: u16,
     lifetime: u32,
 ) -> Result<(), String> {
-    let external = ask(gateway, operation(protocol), port, port, lifetime).await?;
+    let external = ask(origin, gateway, operation(protocol), port, port, lifetime).await?;
     if external == port {
         return Ok(());
     }
     // 网关可以改派别的端口，可是连进来的人只认说好的那一个：改派的用不上，退掉
-    let _ = unmap(gateway, protocol, port).await;
+    let _ = unmap(origin, gateway, protocol, port).await;
     Err(format!("the gateway offered port {external} instead"))
 }
 
 /// 撤销 map 建立的转发。
 pub(crate) async fn unmap(
+    origin: Origin,
     gateway: SocketAddrV4,
     protocol: Protocol,
     port: u16,
 ) -> Result<(), String> {
     // 外部端口和租期都填 0 就是撤销
-    ask(gateway, operation(protocol), port, 0, 0).await.map(drop)
+    ask(origin, gateway, operation(protocol), port, 0, 0).await.map(drop)
 }
 
 /// 发一个操作码是 operation 的映射请求，返回网关派的外部端口。
 async fn ask(
+    origin: Origin,
     gateway: SocketAddrV4,
     operation: u8,
     internal: u16,
     external: u16,
     lifetime: u32,
 ) -> Result<u16, String> {
-    let reply = exchange(gateway, &request(operation, internal, external, lifetime))
+    let reply = exchange(origin, gateway, &request(operation, internal, external, lifetime))
         .await
         .map_err(|error| format!("no answer from {gateway}: {error}"))?;
     granted_port(&reply, operation, internal)
@@ -81,8 +85,8 @@ fn request(operation: u8, internal: u16, external: u16, lifetime: u32) -> [u8; 1
 }
 
 /// 把请求发给网关，等它的答复；等不到就重发。
-async fn exchange(gateway: SocketAddrV4, request: &[u8]) -> io::Result<Vec<u8>> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+async fn exchange(origin: Origin, gateway: SocketAddrV4, request: &[u8]) -> io::Result<Vec<u8>> {
+    let socket = origin.udp().await?;
     // 连上之后只收得到网关发来的包；网关不听这个端口时，收包会立刻报错，不用干等
     socket.connect(gateway).await?;
     let mut wait = FIRST_WAIT;

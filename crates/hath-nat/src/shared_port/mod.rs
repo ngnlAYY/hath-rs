@@ -7,6 +7,8 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
 use tokio::time::timeout;
 
+use crate::origin;
+
 /// 解析域名加上等对端接受连接，最多花这么久。
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 
@@ -17,17 +19,18 @@ const BACKLOG: u32 = 1024;
 const KEEP_OUT: &str = "hole punching needs direct connections, so keep this client out of the proxy \
      (--dscp marks its packets for a rule to tell them by)";
 
-/// 大家共用的本地的那一头：地址（没有指定时是 0.0.0.0）、端口，和从它出门的包带的 DSCP
-/// 标记（0 是不打）。
+/// 大家共用的本地的那一头：地址（没有指定时是 0.0.0.0）、拴在哪块网卡上（None 是不拴）、
+/// 端口，和从它出门的包带的 DSCP 标记（0 是不打）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Local {
     pub(crate) address: Ipv4Addr,
+    pub(crate) interface: Option<&'static str>,
     pub(crate) port: u16,
     pub(crate) dscp: u8,
 }
 
 fn socket(local: Local) -> io::Result<TcpSocket> {
-    let socket = TcpSocket::new_v4()?;
+    let socket = origin::tcp_on(local.interface)?;
     socket.set_reuseaddr(true)?;
     #[cfg(unix)]
     socket.set_reuseport(true)?;
@@ -106,9 +109,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_made_up_address_is_turned_down_before_anything_is_sent() {
-        let local = Local { address: Ipv4Addr::UNSPECIFIED, port: 0, dscp: 0 };
-        let error = connect(local, "198.18.0.1", 80).await.unwrap_err().to_string();
+        let error = connect(anywhere(0), "198.18.0.1", 80).await.unwrap_err().to_string();
         assert!(error.contains("answers for 198.18.0.1 with the made-up address"), "{error}");
+    }
+
+    /// 哪个地址都行、哪块网卡都行的本地的那一头。
+    fn anywhere(dscp: u8) -> Local {
+        Local { address: Ipv4Addr::UNSPECIFIED, interface: None, port: 0, dscp }
     }
 
     /// 一条连好的连接上，TOS 那个字节现在的值。
@@ -118,9 +125,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_mark_is_on_what_goes_out_and_on_what_is_let_in() {
-        let anywhere = Local { address: Ipv4Addr::UNSPECIFIED, port: 0, dscp: 10 };
-        let listener = listen(anywhere).unwrap();
-        let local = Local { port: listener.local_addr().unwrap().port(), ..anywhere };
+        let listener = listen(anywhere(10)).unwrap();
+        let local = Local { port: listener.local_addr().unwrap().port(), ..anywhere(10) };
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         let leaving = connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
@@ -135,8 +141,9 @@ mod tests {
     #[tokio::test]
     async fn everything_stays_on_the_address_it_was_given() {
         let home = Ipv4Addr::new(127, 0, 0, 3);
-        let listener = listen(Local { address: home, port: 0, dscp: 0 }).unwrap();
-        let local = Local { address: home, port: listener.local_addr().unwrap().port(), dscp: 0 };
+        let listener = listen(Local { address: home, ..anywhere(0) }).unwrap();
+        let local =
+            Local { address: home, port: listener.local_addr().unwrap().port(), ..anywhere(0) };
         let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
@@ -146,5 +153,30 @@ mod tests {
         // 别的地址上没有人在听
         assert!(TcpStream::connect(("127.0.0.1", local.port)).await.is_err());
         TcpStream::connect((home, local.port)).await.unwrap();
+    }
+
+    /// 一条连好的连接拴在哪块网卡上。
+    fn device(stream: TcpStream) -> Option<Vec<u8>> {
+        TcpSocket::from_std_stream(stream.into_std().unwrap()).device().unwrap()
+    }
+
+    #[tokio::test]
+    async fn everything_is_tied_to_the_interface_it_was_given() {
+        let tied = Local { interface: Some("lo"), ..anywhere(0) };
+        let listener = listen(tied).unwrap();
+        let local = Local { port: listener.local_addr().unwrap().port(), ..tied };
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let leaving = connect(local, &peer.local_addr().unwrap().to_string(), 80).await.unwrap();
+        assert_eq!(device(leaving), Some(b"lo".to_vec()));
+
+        // 接进来的连接随监听的套接字
+        let visitor = TcpStream::connect(("127.0.0.1", local.port)).await.unwrap();
+        let (arrived, _) = listener.accept().await.unwrap();
+        assert_eq!(device(arrived), Some(b"lo".to_vec()));
+        assert_eq!(device(visitor), None);
+
+        let nowhere = Local { interface: Some("no-such-nic0"), ..anywhere(0) };
+        assert!(listen(nowhere).is_err());
     }
 }

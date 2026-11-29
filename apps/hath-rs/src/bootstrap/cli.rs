@@ -31,6 +31,16 @@ Network:
   --host=ADDRESS             Listen on this IPv4 address only, and make outgoing
                              connections from it (default: any address). The
                              client does not start when ADDRESS is not one
+  --interface=NAME           Linux only: use this network interface and no
+                             other. Connections are accepted on it and leave
+                             through it whatever route the system would pick,
+                             so that several clients on one machine can each
+                             have a line of their own, even on the same port.
+                             The interface needs a route of its own to where
+                             the packets go, and reverse path filtering on it
+                             must not be strict (rp_filter 0 or 2, not 1). The
+                             client does not start when the interface cannot
+                             be used
   --max-connections=N        Limit on simultaneous incoming connections
   --disable-ip-origin-check  Accept server commands from any address; needed
                              when a proxy or NAT rewrites the source address
@@ -143,6 +153,8 @@ pub(super) struct Options {
     image_proxy_port: Option<u16>,
     /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
     pub host: Option<Ipv4Addr>,
+    /// 只走这块网卡：监听拴在它上面，向外连也从它出门；None 是由系统挑。
+    pub interface: Option<&'static str>,
     /// 命令行上写错了、又不能当作没写的地方；有的话客户端不启动。
     pub mistake: Option<String>,
     /// 给发出去的包打的 DSCP 标记；0 是不打。
@@ -186,6 +198,7 @@ impl Default for Options {
             image_proxy_kind: ProxyKind::Socks,
             image_proxy_port: None,
             host: None,
+            interface: None,
             mistake: None,
             dscp: 0,
             disable_server_header: false,
@@ -237,6 +250,11 @@ impl Options {
                     ));
                 }
             },
+            // 这个名字一直用到客户端退出，开每一个套接字都要拿它：留成 'static 的，各处照抄就行。
+            // 空着就是不挑
+            "interface" => {
+                self.interface = (!value.is_empty()).then(|| &*value.to_owned().leak());
+            }
             "disable_server_header" => self.disable_server_header = value == "true",
             "sni_strict" => self.sni_strict = value == "true",
             "enable_metrics" => self.enable_metrics = value == "true",
@@ -283,10 +301,14 @@ impl Options {
         Some(format!("{scheme}://{host}:{port}"))
     }
 
-    /// 向外的连接在本机的这一头。
+    /// 监听的套接字和向外的连接在本机的这一头。
     pub(super) fn local(&self) -> Local {
-        // 监听可以不挑地址，出门时“不挑”就是交给系统去挑
-        Local { address: self.host.filter(|host| !host.is_unspecified()), dscp: self.dscp }
+        Local {
+            // 监听可以不挑地址，出门时“不挑”就是交给系统去挑
+            address: self.host.filter(|host| !host.is_unspecified()),
+            interface: self.interface,
+            dscp: self.dscp,
+        }
     }
 
     /// 打洞用的配置；没有要求打洞时是 None。
@@ -295,6 +317,7 @@ impl Options {
             return None;
         }
         let mut config = HoleConfig {
+            interface: self.interface,
             local_port: self.nat_local_port,
             dscp: self.dscp,
             ..HoleConfig::default()
@@ -316,8 +339,10 @@ impl Options {
         ForwardConfig {
             protocol,
             port,
-            // 找路由器的搜索是多播，照系统挑的路走不一定出得了局域网；从 --host 出门就出得去
-            upnp_search_from: self.host.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            // 路由器把端口转给它看到的那个地址，所以跟它说话也从 --host 出门。找路由器的搜索是
+            // 多播，照系统挑的路走不一定出得了局域网；从 --host 出门就出得去
+            local_address: self.host.unwrap_or(Ipv4Addr::UNSPECIFIED),
+            interface: self.interface,
             ..ForwardConfig::default()
         }
     }
@@ -504,18 +529,35 @@ mod tests {
 
         let options = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
         assert_eq!(options.host, Some(Ipv4Addr::new(192, 0, 2, 7)));
-        assert_eq!(options.local(), Local { address: options.host, dscp: 10 });
+        assert_eq!(options.local(), Local { address: options.host, interface: None, dscp: 10 });
         assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::new(192, 0, 2, 7));
         let forward = options.forward(Protocol::Udp, 4443);
         assert_eq!((forward.protocol, forward.port), (Protocol::Udp, 4443));
-        assert_eq!(forward.upnp_search_from, Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!(forward.local_address, Ipv4Addr::new(192, 0, 2, 7));
 
         // 在所有地址上监听，不等于从“所有地址”出门
         let options = parsed(&["--host=0.0.0.0", "--nat-punch"]);
         assert_eq!(options.local(), Local::default());
         assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
-        assert_eq!(options.forward(Protocol::Tcp, 4443).upnp_search_from, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(options.forward(Protocol::Tcp, 4443).local_address, Ipv4Addr::UNSPECIFIED);
         assert_eq!(options.mistake, None);
+    }
+
+    #[test]
+    fn the_interface_is_for_every_socket_the_client_opens() {
+        let (options, _) = parse(["--interface=eth1", "--nat-punch"].map(String::from));
+        assert_eq!(options.interface, Some("eth1"));
+        assert_eq!(options.local().interface, Some("eth1"));
+        assert_eq!(options.nat().unwrap().interface, Some("eth1"));
+        assert_eq!(options.forward(Protocol::Tcp, 4443).interface, Some("eth1"));
+
+        for unset in ["--nat-punch", "--interface="] {
+            assert_eq!(parse([unset.to_owned()]).0.interface, None, "{unset}");
+        }
+        let (options, _) = parse(["--nat-punch".to_owned()]);
+        assert_eq!(options.local().interface, None);
+        assert_eq!(options.nat().unwrap().interface, None);
+        assert_eq!(options.forward(Protocol::Tcp, 4443).interface, None);
     }
 
     #[test]

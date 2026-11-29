@@ -99,6 +99,11 @@ async fn run_client(args: Vec<String>, logs: &Logs) -> Result<(), Box<dyn Error>
     if let Some(mistake) = &options.mistake {
         return Err(mistake.as_str().into());
     }
+    if let Some(interface) = options.interface
+        && let Err(error) = listener::try_interface(interface)
+    {
+        return Err(format!("--interface={interface} cannot be used: {error}").into());
+    }
     storage::create_directories(&options)?;
     logs.write_out(!settings.disable_logging);
     if let Err(error) = logs.open(&options.log_dir) {
@@ -221,11 +226,11 @@ impl Client {
         let port = settings.read().port;
         let listener = match punched {
             Some(listener) => listener,
-            None => listener::listen(options.host, port, options.dscp)?,
+            None => listener::listen(options.local(), port)?,
         };
         let quic = match (options.enable_h3, &mapping) {
             (false, _) => None,
-            (true, None) => listener::listen_http3(&listener, options.dscp).await,
+            (true, None) => listener::listen_http3(&listener, options.local()),
             (true, Some(_)) => {
                 warn!(
                     "--enable-h3 does nothing with --nat-punch: the hole through the NAT lets in TCP only."
