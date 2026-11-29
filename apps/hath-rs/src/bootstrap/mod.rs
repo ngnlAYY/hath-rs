@@ -47,6 +47,10 @@ const STARTUP_BLACKLIST_WINDOW: Duration = Duration::from_secs(3 * 24 * 3600);
 /// 告诉服务器要下线之后，它还会有一小会儿把请求派过来：这段时间里继续接受连接。
 const LINGER: Duration = Duration::from_secs(5);
 
+/// 向服务器道别最多等这么久。它迟迟不答的话，收尾也得接着往下走：还有连接要等、路由器上的
+/// 转发要撤，而守着本程序的东西（docker、systemd）不会一直等下去。
+const FAREWELL_WAIT: Duration = Duration::from_secs(10);
+
 /// 没法继续的时候，说完缘故歇这么久才退，与 hath-rust 一样。守着本程序的东西（docker、
 /// systemd）多半立刻把它再拉起来，而接连启动几次，服务器就把这个客户端关在门外。
 const FAILURE_PAUSE: Duration = Duration::from_secs(5);
@@ -431,8 +435,13 @@ impl Client {
         // 先存清单：等不到下面这些做完就被杀掉的话，至少它已经落盘了
         let cache_state = storage::cache_state_file(&self.options);
         upkeep::save_cache_state(&self.cache, &cache_state).await;
-        if let Err(error) = self.rpc.stop().await {
-            warn!("Could not notify the server of the shutdown: {error}");
+        match tokio::time::timeout(FAREWELL_WAIT, self.rpc.stop()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!("Could not notify the server of the shutdown: {error}"),
+            Err(_) => warn!(
+                "The server did not acknowledge the shutdown within {} seconds; going on without it.",
+                FAREWELL_WAIT.as_secs()
+            ),
         }
         info!("Shutdown in progress - please wait up to 30 seconds");
         tokio::time::sleep(LINGER).await;
