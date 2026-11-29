@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::iter;
-use std::net::{IpAddr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -52,10 +52,9 @@ impl Mapping {
         loop {
             let (host, port) = {
                 let settings = settings.read();
-                (settings.host.clone(), settings.port)
+                (settings.host_address(), settings.port)
             };
-            let seen = host.parse::<IpAddr>().map(|ip| ip.to_canonical());
-            if seen.is_ok_and(|ip| ip != IpAddr::V4(*self.public.ip())) {
+            if let Some(host) = host.filter(|host| host != self.public.ip()) {
                 warn!(
                     "The server sees this client at {host}, but the NAT mapping is at {}. The server can only connect when both are the same address.",
                     self.public.ip()

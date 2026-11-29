@@ -1,7 +1,7 @@
 //! 与 H@H 服务器之间的 RPC：选择服务器、发出带签名的请求、校验带签名的响应。
 
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,15 +35,15 @@ const QUEUE_LIMITS: Limits =
 /// RPC 服务器的选择：一直用同一台，直到它失败。
 #[derive(Default)]
 struct ServerPick {
-    current: Option<IpAddr>,
-    last_failed: Option<IpAddr>,
+    current: Option<Ipv4Addr>,
+    last_failed: Option<Ipv4Addr>,
 }
 
 impl ServerPick {
     /// 当前应当使用的服务器；列表为空时是 None。
-    fn pick(&mut self, servers: &[IpAddr]) -> Option<IpAddr> {
+    fn pick(&mut self, servers: &[Ipv4Addr]) -> Option<Ipv4Addr> {
         if !self.current.is_some_and(|ip| servers.contains(&ip)) {
-            let healthy: Vec<IpAddr> =
+            let healthy: Vec<Ipv4Addr> =
                 servers.iter().copied().filter(|&ip| Some(ip) != self.last_failed).collect();
             // 只剩刚失败的那一台时，仍然用它
             let pool = if healthy.is_empty() { servers } else { &healthy };
@@ -53,7 +53,7 @@ impl ServerPick {
     }
 
     /// 记下这台服务器刚刚失败，下次换一台。
-    fn mark_failed(&mut self, server: IpAddr) {
+    fn mark_failed(&mut self, server: Ipv4Addr) {
         self.last_failed = Some(server);
         if self.current == Some(server) {
             self.current = None;
@@ -261,17 +261,17 @@ impl RpcClient {
     }
 
     /// 选一台服务器，拼出带签名的请求地址。
-    fn url(&self, act: &str, add: &str) -> (Option<IpAddr>, String) {
+    fn url(&self, act: &str, add: &str) -> (Option<Ipv4Addr>, String) {
         let path = self.settings.read().rpc_path.clone();
         self.url_at(&path, act, add)
     }
 
     /// 同上，但请求的是 path 这个接口。
-    fn url_at(&self, path: &str, act: &str, add: &str) -> (Option<IpAddr>, String) {
+    fn url_at(&self, path: &str, act: &str, add: &str) -> (Option<Ipv4Addr>, String) {
         let settings = self.settings.read();
         let server = self.servers.lock().pick(&settings.rpc_servers);
         let host = match server {
-            Some(ip) => SocketAddr::new(ip, settings.rpc_port).to_string(),
+            Some(ip) => SocketAddrV4::new(ip, settings.rpc_port).to_string(),
             None => DEFAULT_RPC_HOST.to_owned(),
         };
         let query = self.credentials.rpc_query(act, add, settings.server_time());
@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(seconds_on_the_way(Duration::from_secs(10)), 2);
     }
 
-    fn ips(list: &[&str]) -> Vec<IpAddr> {
+    fn ips(list: &[&str]) -> Vec<Ipv4Addr> {
         list.iter().map(|ip| ip.parse().unwrap()).collect()
     }
 

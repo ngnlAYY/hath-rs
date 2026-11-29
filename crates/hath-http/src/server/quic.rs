@@ -114,7 +114,7 @@ async fn stopped(stopping: &mut watch::Receiver<bool>) {
 
 /// 服务一条 QUIC 连接：握手，然后把上面来的请求各自交给一个任务去答复。
 async fn serve(shared: Arc<Shared>, incoming: Incoming) {
-    let address = incoming.remote_address().ip().to_canonical();
+    let address = incoming.remote_address().ip();
     let opening = async {
         let connection = handshake(incoming).await?;
         let mut builder = h3::server::builder();

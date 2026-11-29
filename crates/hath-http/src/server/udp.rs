@@ -1,7 +1,7 @@
 //! 给 QUIC 用的 UDP 套接字里，发出去的包留得住套接字上设的 DSCP 标记的那一种。
 //!
-//! quinn 自己发包时，每个包都附一条控制消息去写 TOS（IPv6 里是 Traffic Class）那个字节里的
-//! ECN 两位，同一个字节里套接字上设的标记就被盖成了 0。这里发包不附控制消息，标记留得住。
+//! quinn 自己发包时，每个包都附一条控制消息去写 TOS 那个字节里的 ECN 两位，同一个字节里
+//! 套接字上设的标记就被盖成了 0。这里发包不附控制消息，标记留得住。
 //! 代价是没有 ECN；几个包不能合成一次系统调用发；在不止一个地址上听的时候，回包从哪个地址
 //! 出门由系统照路由去挑。收包照旧。
 
@@ -21,9 +21,7 @@ use tracing::debug;
 
 /// socket 上设了标记没有。
 pub(super) fn is_marked(socket: &UdpSocket) -> io::Result<bool> {
-    // IPv6 的套接字也发 IPv4 的包，两样都要看
-    let marked_v6 = socket.local_addr()?.is_ipv6() && socket.tclass_v6()? != 0;
-    Ok(marked_v6 || socket.tos_v4()? != 0)
+    Ok(socket.tos_v4()? != 0)
 }
 
 /// 发出去的包带着套接字上的标记的 UDP 套接字。

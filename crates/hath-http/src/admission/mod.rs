@@ -1,7 +1,7 @@
 //! 连接准入：对端属于哪一类，现在该不该接受它的新连接。对应官方 HTTPServer 的接受循环。
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -28,19 +28,21 @@ pub(crate) struct Peer {
 
 impl Peer {
     pub(crate) fn classify(ip: IpAddr, settings: &Settings) -> Self {
-        let ip = ip.to_canonical();
-        let own_address =
-            settings.host.parse::<IpAddr>().is_ok_and(|host| host.to_canonical() == ip);
-        Self { ip, rpc_server: settings.is_rpc_server(ip), local: own_address || is_local(ip) }
+        let (rpc_server, local) = match ip {
+            IpAddr::V4(ip) => {
+                let own_address = settings.host_address() == Some(ip);
+                (settings.is_rpc_server(ip), own_address || is_local(ip))
+            }
+            // H@H 只走 IPv4：别的地址哪一类都不是
+            IpAddr::V6(_) => (false, false),
+        };
+        Self { ip, rpc_server, local }
     }
 }
 
-/// 回环、私有和链路本地地址，范围与官方客户端的 localNetworkPattern 相同。
-fn is_local(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    }
+/// 回环、私有和链路本地地址，范围与官方客户端的 localNetworkPattern 里 IPv4 的那些相同。
+fn is_local(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
 
 /// 接受连接的闸门。
@@ -212,29 +214,13 @@ mod tests {
 
     #[test]
     fn local_addresses_match_the_official_pattern() {
-        for local in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "192.168.0.9",
-            "172.16.0.1",
-            "172.31.255.255",
-            "169.254.1.1",
-            "::1",
-            "fc00::1",
-            "fd12:3456::1",
-        ] {
-            assert!(is_local(ip(local)), "{local}");
+        for local in
+            ["127.0.0.1", "10.1.2.3", "192.168.0.9", "172.16.0.1", "172.31.255.255", "169.254.1.1"]
+        {
+            assert!(is_local(local.parse().unwrap()), "{local}");
         }
-        for remote in [
-            "8.8.8.8",
-            "11.0.0.1",
-            "172.15.0.1",
-            "172.32.0.1",
-            "192.169.0.1",
-            "2001:db8::1",
-            "fe80::1",
-        ] {
-            assert!(!is_local(ip(remote)), "{remote}");
+        for remote in ["8.8.8.8", "11.0.0.1", "172.15.0.1", "172.32.0.1", "192.169.0.1"] {
+            assert!(!is_local(remote.parse().unwrap()), "{remote}");
         }
     }
 
@@ -244,8 +230,7 @@ mod tests {
         settings.apply("rpc_server_ip", "198.51.100.1").unwrap();
         settings.apply("host", "::ffff:203.0.113.7").unwrap();
 
-        let server = Peer::classify(ip("::ffff:198.51.100.1"), &settings);
-        assert_eq!(server.ip, ip("198.51.100.1"));
+        let server = Peer::classify(ip("198.51.100.1"), &settings);
         assert!(server.rpc_server && !server.local);
         // 自己的公网地址：经路由器绕回来访问自己
         let own = Peer::classify(ip("203.0.113.7"), &settings);
@@ -254,6 +239,10 @@ mod tests {
         assert!(!other.local && !other.rpc_server);
         let neighbour = Peer::classify(ip("192.168.1.2"), &settings);
         assert!(neighbour.local && !neighbour.rpc_server);
+        // H@H 只走 IPv4：别的地址哪一类都不是，说不查来路也一样
+        settings.apply("disable-ip-origin-check", "true").unwrap();
+        let beyond = Peer::classify(ip("::1"), &settings);
+        assert!(!beyond.local && !beyond.rpc_server);
     }
 
     #[test]

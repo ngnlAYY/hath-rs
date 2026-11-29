@@ -1,7 +1,7 @@
-//! 建一条出门的 TCP 连接：解析名字，打上标记，连上。
+//! 建一条出门的 TCP 连接：解析名字，打上标记，连上。H@H 只走 IPv4，这里也一样。
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
@@ -9,19 +9,18 @@ use tokio::net::{TcpSocket, TcpStream, lookup_host};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Local {
     /// 从这个地址出门；None 是由系统挑。
-    pub address: Option<IpAddr>,
+    pub address: Option<Ipv4Addr>,
     /// 给出门的包打的 DSCP 标记；0 是不打。
     pub dscp: u8,
 }
 
-/// 连到 host:port。名字有几个地址就挨个试，直到连上一个。
+/// 连到 host:port。名字有几个 IPv4 地址就挨个试，直到连上一个。
 pub(crate) async fn dial(host: &str, port: u16, local: Local) -> io::Result<TcpStream> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address to go to");
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
     for address in lookup_host((host, port)).await? {
-        // 从 IPv4 的地址出门，到不了 IPv6 的地方；反过来也一样
-        if local.address.is_some_and(|from| from.is_ipv4() != address.is_ipv4()) {
+        let SocketAddr::V4(address) = address else {
             continue;
-        }
+        };
         match connect(address, local).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
@@ -30,31 +29,18 @@ pub(crate) async fn dial(host: &str, port: u16, local: Local) -> io::Result<TcpS
     Err(last)
 }
 
-async fn connect(address: SocketAddr, local: Local) -> io::Result<TcpStream> {
-    let socket = match address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    mark(&socket, address, local.dscp)?;
-    if let Some(from) = local.address {
-        socket.bind(SocketAddr::new(from, 0))?;
+async fn connect(address: SocketAddrV4, local: Local) -> io::Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    if local.dscp != 0 {
+        // 标记占 TOS 那个字节的高六位。要在连接之前打，握手的包才带着它
+        socket.set_tos_v4(u32::from(local.dscp) << 2)?;
     }
-    let stream = socket.connect(address).await?;
+    if let Some(from) = local.address {
+        socket.bind(SocketAddrV4::new(from, 0).into())?;
+    }
+    let stream = socket.connect(address.into()).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
-}
-
-/// 给套接字打上 DSCP 标记：它占 TOS（IPv6 里是 Traffic Class）那个字节的高六位。要在连接
-/// 之前打，握手的包才带着它；0 是不打。
-fn mark(socket: &TcpSocket, address: SocketAddr, dscp: u8) -> io::Result<()> {
-    if dscp == 0 {
-        return Ok(());
-    }
-    let tos = u32::from(dscp) << 2;
-    match address {
-        SocketAddr::V4(_) => socket.set_tos_v4(tos),
-        SocketAddr::V6(_) => socket.set_tclass_v6(tos),
-    }
 }
 
 #[cfg(test)]
@@ -80,12 +66,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_address_of_a_name_is_tried() {
-        // localhost 多半先解析出 ::1，那边没有人在听
+    async fn a_name_is_reached_at_its_ipv4_address_and_no_other() {
+        // localhost 多半先解析出 ::1，那个地址不去
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let stream = dial("localhost", port, Local::default()).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+
+        let error = dial("::1", port, Local::default()).await.unwrap_err();
+        assert_eq!(error.to_string(), "the host has no IPv4 address");
     }
 
     #[tokio::test]
@@ -96,10 +85,6 @@ mod tests {
 
         dial("127.0.0.1", port, local).await.unwrap();
         let (_, peer) = listener.accept().await.unwrap();
-        assert_eq!(peer.ip(), IpAddr::from([127, 0, 0, 2]));
-
-        // 这个名字只剩下 IPv6 的地址可去的话，从 IPv4 的地址是出不了门的
-        let error = dial("::1", port, local).await.unwrap_err();
-        assert_eq!(error.to_string(), "the host has no address to go to");
+        assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 2));
     }
 }

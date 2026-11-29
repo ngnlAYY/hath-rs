@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -45,7 +45,7 @@ pub struct Settings {
     /// 服务器时间减去本机时间（秒）。
     pub server_time_delta: i64,
     /// 可用的 RPC 服务器；为空时使用默认域名。
-    pub rpc_servers: Vec<IpAddr>,
+    pub rpc_servers: Vec<Ipv4Addr>,
     /// RPC 服务器的端口。
     pub rpc_port: u16,
     /// RPC 请求的地址里，主机后面、各项参数前面的那一段。
@@ -132,13 +132,7 @@ impl Settings {
                 self.server_time_delta = parse::<i64>(value)?.saturating_sub(unix_now());
             }
             "rpc_server_port" => self.rpc_port = parse(value)?,
-            "rpc_server_ip" => {
-                self.rpc_servers = value
-                    .split(';')
-                    .filter_map(|s| s.parse::<IpAddr>().ok())
-                    .map(|ip| ip.to_canonical())
-                    .collect();
-            }
+            "rpc_server_ip" => self.rpc_servers = value.split(';').filter_map(ipv4).collect(),
             "rpc_path" => self.rpc_path = value.to_owned(),
             "host" => self.host = value.to_owned(),
             "port" => {
@@ -222,8 +216,13 @@ impl Settings {
     }
 
     /// 来自 ip 的连接是不是 RPC 服务器发起的。
-    pub fn is_rpc_server(&self, ip: IpAddr) -> bool {
-        self.disable_ip_origin_check || self.rpc_servers.contains(&ip.to_canonical())
+    pub fn is_rpc_server(&self, ip: Ipv4Addr) -> bool {
+        self.disable_ip_origin_check || self.rpc_servers.contains(&ip)
+    }
+
+    /// 服务器看到的本客户端公网地址；它还没有说，或者说的不是 IPv4 地址时是 None。
+    pub fn host_address(&self) -> Option<Ipv4Addr> {
+        ipv4(&self.host)
     }
 
     /// 文件是否落在分配给本客户端的 static range 内。
@@ -246,6 +245,12 @@ pub fn setting_key(key: &str) -> String {
 pub fn unix_now() -> i64 {
     let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// 服务器给的 IPv4 地址。它有时写成 ::ffff:1.2.3.4 的样子，官方客户端也认。H@H 只走 IPv4，
+/// 别的地址用不上。
+fn ipv4(value: &str) -> Option<Ipv4Addr> {
+    value.strip_prefix("::ffff:").unwrap_or(value).parse().ok()
 }
 
 fn parse<T: FromStr>(value: &str) -> Result<T, ApplyError> {
@@ -285,21 +290,32 @@ mod tests {
     }
 
     #[test]
-    fn rpc_servers_are_canonical_and_skip_garbage() {
+    fn rpc_servers_are_ipv4_addresses_and_the_rest_is_skipped() {
         let mut settings = Settings::default();
         settings.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
-        let expected: Vec<IpAddr> =
-            ["1.2.3.4", "5.6.7.8", "2001:db8::1"].iter().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(settings.rpc_servers, expected);
+        assert_eq!(settings.rpc_servers, [Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)]);
+    }
+
+    #[test]
+    fn the_host_is_an_ipv4_address_however_the_server_writes_it() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.host_address(), None);
+        for (host, address) in [
+            ("203.0.113.7", Some(Ipv4Addr::new(203, 0, 113, 7))),
+            ("::ffff:203.0.113.7", Some(Ipv4Addr::new(203, 0, 113, 7))),
+            ("2001:db8::1", None),
+        ] {
+            settings.apply("host", host).unwrap();
+            assert_eq!(settings.host_address(), address, "{host}");
+        }
     }
 
     #[test]
     fn rpc_servers_are_recognised_by_address() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
         let mut settings = Settings::default();
         settings.apply("rpc_server_ip", "1.2.3.4").unwrap();
         assert!(settings.is_rpc_server(ip("1.2.3.4")));
-        assert!(settings.is_rpc_server(ip("::ffff:1.2.3.4")));
         assert!(!settings.is_rpc_server(ip("1.2.3.5")));
 
         settings.apply("disable-ip-origin-check", "true").unwrap();

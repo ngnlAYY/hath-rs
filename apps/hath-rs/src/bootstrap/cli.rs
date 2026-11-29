@@ -1,7 +1,7 @@
 //! 命令行。沿用官方客户端的写法：--key=value，--flag 等同于 --flag=true。
 
 use std::mem;
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use hath_fetch::Local;
@@ -28,9 +28,8 @@ Logging:
 Network:
   --port=PORT                Listen on this port instead of the one set on the
                              H@H settings page (for port forwarding to another port)
-  --host=ADDRESS             Listen on this address only, and make outgoing
-                             connections from it (default: any IPv4 address;
-                             :: listens on IPv6 as well)
+  --host=ADDRESS             Listen on this IPv4 address only, and make outgoing
+                             connections from it (default: any address)
   --max-connections=N        Limit on simultaneous incoming connections
   --disable-ip-origin-check  Accept server commands from any address; needed
                              when a proxy or NAT rewrites the source address
@@ -142,7 +141,7 @@ pub(super) struct Options {
     image_proxy_kind: ProxyKind,
     image_proxy_port: Option<u16>,
     /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
-    pub host: Option<IpAddr>,
+    pub host: Option<Ipv4Addr>,
     /// 给发出去的包打的 DSCP 标记；0 是不打。
     pub dscp: u8,
     /// 响应里不带 Server 头。
@@ -288,8 +287,7 @@ impl Options {
             dscp: self.dscp,
             ..HoleConfig::default()
         };
-        // 映射是 IPv4 上的事，IPv6 的地址在这里用不上
-        if let Some(IpAddr::V4(host)) = self.host {
+        if let Some(host) = self.host {
             config.local_address = host;
         }
         if !self.nat_stun_servers.is_empty() {
@@ -481,15 +479,17 @@ mod tests {
         assert_eq!(parsed(&[]).local(), Local::default());
 
         let options = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
-        assert_eq!(options.host, Some(IpAddr::from([192, 0, 2, 7])));
+        assert_eq!(options.host, Some(Ipv4Addr::new(192, 0, 2, 7)));
         assert_eq!(options.local(), Local { address: options.host, dscp: 10 });
-        assert_eq!(options.nat().unwrap().local_address, std::net::Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::new(192, 0, 2, 7));
 
         // 在所有地址上监听，不等于从“所有地址”出门
-        let options = parsed(&["--host=::", "--nat-punch"]);
+        let options = parsed(&["--host=0.0.0.0", "--nat-punch"]);
         assert_eq!(options.local(), Local::default());
-        assert_eq!(options.nat().unwrap().local_address, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
 
+        // H@H 只走 IPv4
+        assert_eq!(parsed(&["--host=::"]).host, None);
         assert_eq!(parsed(&["--host=example.org"]).host, None);
     }
 

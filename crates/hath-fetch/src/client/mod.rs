@@ -114,7 +114,6 @@ pub struct Limits {
 struct Target {
     uri: Uri,
     secure: bool,
-    /// 主机，不带 IPv6 地址外面的方括号。
     host: String,
     port: u16,
 }
@@ -131,7 +130,7 @@ impl Target {
             "https" => true,
             _ => return None,
         };
-        let host = uri.host()?.trim_start_matches('[').trim_end_matches(']').to_owned();
+        let host = uri.host()?.to_owned();
         let port = uri.port_u16().unwrap_or_else(|| default_port(secure));
         Some(Self { uri, secure, host, port })
     }
@@ -499,7 +498,6 @@ mod tests {
             ("http://files.example:80/x", "files.example"),
             ("https://files.example:443/x", "files.example"),
             ("http://files.example:443/x", "files.example:443"),
-            ("https://[::1]:8443/x", "[::1]:8443"),
         ] {
             let request = Target::parse(url).unwrap().request(&[], false).unwrap();
             assert_eq!(request.headers()[HOST], host, "{url}");

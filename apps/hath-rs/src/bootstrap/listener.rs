@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tracing::{info, warn};
@@ -12,17 +12,17 @@ use super::notice;
 /// 监听队列的长度，与 tokio 的 TcpListener::bind 相同。
 const BACKLOG: u32 = 1024;
 
-/// 在 port 上开始监听。host 是只在哪个地址上听，None 是所有的 IPv4 地址；dscp 是给发出去的
-/// 包打的标记，0 是不打。
+/// 在 port 上开始监听。H@H 只走 IPv4：host 是只在哪个地址上听，None 是所有的地址；dscp 是
+/// 给发出去的包打的标记，0 是不打。
 pub(super) fn listen(
-    host: Option<IpAddr>,
+    host: Option<Ipv4Addr>,
     port: u16,
     dscp: u8,
 ) -> Result<TcpListener, Box<dyn Error>> {
     if port == 0 {
         return Err("The server did not tell us which port to listen on.".into());
     }
-    let address = SocketAddr::new(host.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), port);
+    let address = SocketAddrV4::new(host.unwrap_or(Ipv4Addr::UNSPECIFIED), port);
     bind(address, dscp).map_err(|error| {
         notice(&[
             "Could not start the internal HTTP server.",
@@ -37,25 +37,18 @@ pub(super) fn listen(
 }
 
 /// 接进来的连接随监听的套接字，带着同样的标记。
-fn bind(address: SocketAddr, dscp: u8) -> io::Result<TcpListener> {
-    let socket = match address {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
+fn bind(address: SocketAddrV4, dscp: u8) -> io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
     // 与 TcpListener::bind 一样：重启时不必等上一个进程留下的连接散尽
     socket.set_reuseaddr(true)?;
     if dscp != 0 {
-        if address.is_ipv6() {
-            socket.set_tclass_v6(tos(dscp))?;
-        }
-        // IPv6 的套接字也接 IPv4 的连接，所以这一样两种都要设
         socket.set_tos_v4(tos(dscp))?;
     }
-    socket.bind(address)?;
+    socket.bind(address.into())?;
     socket.listen(BACKLOG)
 }
 
-/// 标记占 TOS（IPv6 里是 Traffic Class）那个字节的高六位。
+/// 标记占 TOS 那个字节的高六位。
 fn tos(dscp: u8) -> u32 {
     u32::from(dscp) << 2
 }
@@ -67,9 +60,6 @@ pub(super) async fn listen_http3(listener: &TcpListener, dscp: u8) -> Option<Udp
         let address = listener.local_addr()?;
         let socket = UdpSocket::bind(address).await?;
         if dscp != 0 {
-            if address.is_ipv6() {
-                socket.set_tclass_v6(tos(dscp))?;
-            }
             socket.set_tos_v4(tos(dscp))?;
         }
         io::Result::Ok((socket, address.port()))
@@ -90,8 +80,6 @@ pub(super) async fn listen_http3(listener: &TcpListener, dscp: u8) -> Option<Udp
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv6Addr;
-
     use tokio::net::TcpStream;
 
     use super::*;
@@ -102,7 +90,7 @@ mod tests {
     }
 
     /// 从 from 连到 listener，返回它接进来的那条连接上 TOS 字节的值。
-    async fn accepted_tos(listener: &TcpListener, from: IpAddr) -> u32 {
+    async fn accepted_tos(listener: &TcpListener, from: Ipv4Addr) -> u32 {
         let port = listener.local_addr().unwrap().port();
         let _visitor = TcpStream::connect((from, port)).await.unwrap();
         let (accepted, _) = listener.accept().await.unwrap();
@@ -111,23 +99,14 @@ mod tests {
 
     #[tokio::test]
     async fn connections_that_are_let_in_carry_the_mark() {
-        let home = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let home = Ipv4Addr::LOCALHOST;
         assert_eq!(accepted_tos(&listen(None, free_port(), 10).unwrap(), home).await, 40);
         assert_eq!(accepted_tos(&listen(None, free_port(), 0).unwrap(), home).await, 0);
     }
 
     #[tokio::test]
-    async fn listening_on_every_ipv6_address_lets_ipv4_visitors_in_too() {
-        let everywhere = Some(IpAddr::from(Ipv6Addr::UNSPECIFIED));
-        let listener = listen(everywhere, free_port(), 10).unwrap();
-
-        assert_eq!(accepted_tos(&listener, Ipv4Addr::LOCALHOST.into()).await, 40);
-        accepted_tos(&listener, Ipv6Addr::LOCALHOST.into()).await;
-    }
-
-    #[tokio::test]
     async fn a_host_narrows_the_listening_down_to_its_address() {
-        let home = IpAddr::from([127, 0, 0, 4]);
+        let home = Ipv4Addr::new(127, 0, 0, 4);
         let listener = listen(Some(home), free_port(), 0).unwrap();
         let port = listener.local_addr().unwrap().port();
 
@@ -137,7 +116,7 @@ mod tests {
 
     #[tokio::test]
     async fn http3_gets_the_udp_port_of_the_same_number_and_the_same_mark() {
-        let home = IpAddr::from([127, 0, 0, 4]);
+        let home = Ipv4Addr::new(127, 0, 0, 4);
         let listener = listen(Some(home), free_port(), 10).unwrap();
 
         let socket = listen_http3(&listener, 10).await.unwrap();

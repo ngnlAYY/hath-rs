@@ -315,11 +315,8 @@ fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    // 去掉端口。方括号里的 IPv6 地址自己也带冒号
-    match host.rfind(':') {
-        Some(colon) if !host[colon..].contains(']') => &host[..colon],
-        _ => host,
-    }
+    // 去掉端口
+    host.rsplit_once(':').map_or(host, |(host, _)| host)
 }
 
 #[cfg(test)]
@@ -366,7 +363,5 @@ mod tests {
         assert_eq!(host_of("http://example.org/a/b?c"), "example.org");
         assert_eq!(host_of("https://example.org:8443/a"), "example.org");
         assert_eq!(host_of("http://user:secret@example.org:80"), "example.org");
-        assert_eq!(host_of("http://[::1]:8080/a"), "[::1]");
-        assert_eq!(host_of("http://[::1]/a"), "[::1]");
     }
 }

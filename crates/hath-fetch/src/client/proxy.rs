@@ -1,7 +1,7 @@
 //! 图片代理：SOCKS5（名字交给代理去解析）和 HTTP 代理的隧道。
 
 use std::io;
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,8 +44,6 @@ impl Proxy {
             None => (None, rest),
         };
         let (host, port) = address.rsplit_once(':')?;
-        // IPv6 的地址在这里是带着方括号写的
-        let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
         if host.is_empty() {
             return None;
         }
@@ -77,13 +75,9 @@ impl Proxy {
         }
 
         let mut request = vec![5, 1, 0];
-        match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(ip)) => {
+        match host.parse::<Ipv4Addr>() {
+            Ok(ip) => {
                 request.push(1);
-                request.extend(ip.octets());
-            }
-            Ok(IpAddr::V6(ip)) => {
-                request.push(4);
                 request.extend(ip.octets());
             }
             Err(_) => {
@@ -123,8 +117,7 @@ impl Proxy {
         host: &str,
         port: u16,
     ) -> io::Result<()> {
-        let authority =
-            if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let authority = format!("{host}:{port}");
         let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(authorization) = self.authorization() {
             request.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
@@ -207,7 +200,6 @@ mod tests {
         assert_eq!(Proxy::parse("socks5h://proxy.local:1080"), socks);
         assert_eq!(Proxy::parse("socks5://proxy.local:1080/"), socks);
         assert_eq!(Proxy::parse("http://10.0.0.1:8080"), proxy(Kind::Http, "10.0.0.1", 8080, None));
-        assert_eq!(Proxy::parse("socks5://[::1]:1080"), proxy(Kind::Socks, "::1", 1080, None));
         for odd in [
             "ftp://10.0.0.1:21",
             "https://10.0.0.1:443",
