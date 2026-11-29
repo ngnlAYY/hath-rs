@@ -104,6 +104,8 @@ pub struct Server {
     local_addr: SocketAddr,
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
+    /// 接收的那一头在接受连接的任务手里：任务没了，那一头就没了。
+    listening: watch::Sender<()>,
     /// 开了 HTTP/3 时接 QUIC 连接的那一头。
     quic: Option<Endpoint>,
 }
@@ -179,11 +181,19 @@ impl Server {
             metrics,
             metrics_access,
         });
-        let accepting = tokio::spawn(accept(shared.clone(), listener));
+        let (listening, held) = watch::channel(());
+        let accepting = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                // 任务不管是怎么没的，这一头都跟着没
+                let _held = held;
+                accept(shared, listener).await;
+            }
+        });
         if let Some(endpoint) = &quic {
             tokio::spawn(quic::accept(shared.clone(), endpoint.clone()));
         }
-        Ok(Self { local_addr, shared, accepting, quic })
+        Ok(Self { local_addr, shared, accepting, listening, quic })
     }
 
     /// 实际监听的地址。
@@ -210,6 +220,11 @@ impl Server {
     pub fn stop_listening(&self) {
         self.accepting.abort();
         self.shared.stopping.send_replace(true);
+    }
+
+    /// 等到不再接受新连接为止：被 stop_listening 叫停了，或者接受连接的任务自己半路没了。
+    pub async fn stopped_listening(&self) {
+        self.listening.closed().await;
     }
 
     /// 正在处理的连接数。

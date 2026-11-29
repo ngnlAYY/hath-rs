@@ -1185,6 +1185,19 @@ async fn an_http3_connection_is_seen_out_when_the_server_stops_listening() {
 }
 
 #[tokio::test]
+async fn it_can_be_waited_for_that_connections_are_no_longer_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let server = &fixture.server;
+    let accepting = tokio::time::timeout(Duration::from_millis(200), server.stopped_listening());
+    assert!(accepting.await.is_err(), "connections are still accepted");
+
+    server.stop_listening();
+
+    tokio::time::timeout(Duration::from_secs(5), server.stopped_listening()).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_visitor_that_says_goodbye_over_http3_still_gets_what_it_asked_for() {
     // 大到访客不读就送不完
     const SIZE: u32 = 8_000_000;

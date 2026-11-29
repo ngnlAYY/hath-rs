@@ -396,6 +396,7 @@ impl Client {
             reason = upkeep.run() => reason,
             reason = self.mapping_lost() => reason,
             reason = scanned => reason,
+            reason = self.listening_lost() => reason,
             never = self.download_galleries() => match never {},
         }
     }
@@ -407,6 +408,12 @@ impl Client {
             Some(mapping) => mapping.lost().await,
             None => std::future::pending().await,
         }
+    }
+
+    /// 接受连接的任务半路没了，就没有人连得进来了：等到那时，返回原因。
+    async fn listening_lost(&self) -> String {
+        self.server.stopped_listening().await;
+        "The task that accepts incoming connections has stopped; nobody can connect to this client any more.".to_owned()
     }
 
     /// 服务器每叫一次，就把排着队的画廊下载完。
