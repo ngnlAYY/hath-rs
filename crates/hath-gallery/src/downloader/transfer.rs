@@ -176,6 +176,9 @@ impl Transfers {
             }
         }
         output.flush().await?;
+        // 内容先落盘，调用的那一边才把它改成正式的名字：不然断电之后，画廊里会留下一个名字对、
+        // 内容却没写全的文件
+        output.sync_all().await?;
         Ok(hex::encode(digest.finalize()))
     }
 }
