@@ -9,8 +9,17 @@ use hath_nat::{ForwardConfig, HoleConfig, Protocol};
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 use tracing::warn;
 
+use super::config;
+
 pub(crate) const HELP: &str = "\
 Usage: hath-rs [--option=value]...
+
+  --config=FILE              Read options from the TOML file FILE first, written
+                             there without the leading --, as in port = 4443,
+                             enable-h3 = true or cache-dir = \"/srv/hath/cache\".
+                             Options on the command line take precedence. A
+                             mistake on the command line is only warned about;
+                             one in FILE keeps the client from starting
 
 Directories:
   --data-dir=DIR             Holds client_login (default: data)
@@ -371,11 +380,54 @@ fn split_arg(arg: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// 解析命令行参数。与官方客户端一样，不认识或取值无效的参数只告警，不中止启动；不能这样
-/// 放过去的记在 Options::mistake 里。
+/// 命令行上 --config 给的配置文件；给了好几个的话，听最后一个的。
+fn config_path(args: &[String]) -> Option<&str> {
+    args.iter()
+        .rev()
+        .filter_map(|arg| split_arg(arg))
+        .find(|(key, _)| setting_key(key) == "config")
+        // 与别的选项一样，没有写值就是 true：叫这个名字的文件读不到，客户端不启动
+        .map(|(_, value)| value.unwrap_or("true"))
+}
+
+/// 应用一个选项：先当作只能在本地指定的选项，不认识再当作设置。
+fn apply(
+    options: &mut Options,
+    settings: &mut Settings,
+    key: &str,
+    value: &str,
+) -> Result<(), ApplyError> {
+    match options.apply(key, value) {
+        Err(ApplyError::Unknown) => settings.apply(key, value),
+        result => result,
+    }
+}
+
+/// 把配置文件里的选项应用上去。与命令行不同，有一处不对就整个不算数：把写错的地方当作
+/// 没写，客户端就会带着默认值跑起来，用的是别的目录、别的端口。
+fn apply_config(path: &str, options: &mut Options, settings: &mut Settings) -> Result<(), String> {
+    for (key, value) in config::read(path)? {
+        apply(options, settings, &key, &value).map_err(|error| format!("{key}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// 解析命令行参数，连同 --config 给的配置文件。与官方客户端一样，命令行上不认识或取值无效的
+/// 参数只告警，不中止启动；不能这样放过去的记在 Options::mistake 里。
 pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Settings) {
+    let args: Vec<String> = args.into_iter().collect();
     let mut options = Options::default();
     let mut settings = Settings::default();
+    if let Some(path) = config_path(&args)
+        && let Err(reason) = apply_config(path, &mut options, &mut settings)
+    {
+        options.mistake = Some(format!(
+            "--config={path} cannot be used ({reason}); refusing to start without it."
+        ));
+    }
+    // 设置里的端口是先设置的生效，好让命令行压过服务器。命令行也要压过配置文件：文件给的
+    // 先让开，命令行上没有再放回去
+    let configured_port = mem::take(&mut settings.port);
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         // hath-rust 的写法：-q 有几个 q，就略去几级
@@ -391,6 +443,10 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Setting
             warn!("Invalid command argument: {arg}");
             continue;
         };
+        // 配置文件在前面已经读过了
+        if setting_key(key) == "config" {
+            continue;
+        }
         // hath-rust 的写法：值另起一个参数
         let apart = match value {
             None if VALUE_APART.contains(&setting_key(key).as_str()) => {
@@ -400,13 +456,12 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Setting
         };
         // 与官方客户端一样，没有写值就是 true
         let value = value.or(apart.as_deref()).unwrap_or("true");
-        let result = match options.apply(key, value) {
-            Err(ApplyError::Unknown) => settings.apply(key, value),
-            result => result,
-        };
-        if let Err(error) = result {
+        if let Err(error) = apply(&mut options, &mut settings, key, value) {
             warn!("Ignoring {arg}: {error}");
         }
+    }
+    if settings.port == 0 {
+        settings.port = configured_port;
     }
     if options.nat_punch {
         // 打洞时 --port 指的是本地端口。设置里的那个位置让出来，留给服务器登记的端口：
@@ -418,7 +473,140 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> (Options, Setting
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::iter;
+
     use super::*;
+
+    /// 仓库里那份包含全部选项的配置示例。
+    const EXAMPLE: &str = include_str!("../../../../ops/config/examples/hath-rs.toml");
+
+    /// 把 text 写成配置文件，连同 args 一起解析。
+    fn parsed_with_config(text: &str, args: &[&str]) -> (Options, Settings) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        let config = format!("--config={}", file.path().display());
+        parse(iter::once(config).chain(args.iter().map(|&arg| arg.to_owned())))
+    }
+
+    /// 示例里注释掉的各个选项：# 后面紧跟着名字的那些行，去掉了 #。说明文字的 # 后面有空格。
+    fn example_options() -> impl Iterator<Item = &'static str> {
+        EXAMPLE
+            .lines()
+            .filter_map(|line| line.strip_prefix('#'))
+            .filter(|option| option.starts_with(|first: char| first.is_ascii_lowercase()))
+    }
+
+    #[test]
+    fn the_config_file_comes_first_and_the_command_line_has_the_last_word() {
+        let text = "port = 4443\ncache-dir = \"/var/cache/hath\"\nenable-h3 = true\nquiet = 2\nmax_connections = 77\n";
+        let (options, settings) = parsed_with_config(text, &[]);
+        assert_eq!(options.mistake, None);
+        assert_eq!(settings.port, 4443);
+        assert_eq!(options.cache_dir, PathBuf::from("/var/cache/hath"));
+        assert!(options.enable_h3);
+        assert_eq!(options.quiet, 2);
+        assert_eq!(settings.max_connections(), 77);
+
+        let args = ["--port=5555", "--enable-h3=false", "--cache-dir=elsewhere"];
+        let (options, settings) = parsed_with_config(text, &args);
+        assert_eq!(settings.port, 5555);
+        assert_eq!(options.cache_dir, PathBuf::from("elsewhere"));
+        assert!(!options.enable_h3);
+        // 命令行上没有提的，还是文件里的
+        assert_eq!(options.quiet, 2);
+        assert_eq!(settings.max_connections(), 77);
+    }
+
+    #[test]
+    fn with_nat_punching_the_port_in_the_config_file_names_the_local_port_too() {
+        let (options, settings) = parsed_with_config("nat-punch = true\nport = 4443\n", &[]);
+        assert_eq!(options.nat().unwrap().local_port, 4443);
+        assert_eq!(settings.port, 0);
+
+        let (options, _) = parsed_with_config("port = 4443\n", &["--nat-punch", "--port=5555"]);
+        assert_eq!(options.nat().unwrap().local_port, 5555);
+    }
+
+    #[test]
+    fn a_config_file_with_a_mistake_in_it_keeps_the_client_from_starting() {
+        let mistakes = [
+            ("cach-dir = \"cache\"", "(cach-dir: unknown setting)"),
+            ("port = \"https\"", "(port: invalid value)"),
+            ("dscp = 64", "(dscp: invalid value)"),
+            ("port = [4443]", "(port has to be a string, an integer or true/false)"),
+            ("port = 4443\nenable-h3\n", "(line 2: "),
+            // 配置文件里不能再指别的配置文件
+            ("config = \"other.toml\"", "(config: unknown setting)"),
+        ];
+        for (text, reason) in mistakes {
+            let mistake = parsed_with_config(text, &[]).0.mistake.unwrap();
+            assert!(mistake.contains(reason), "{mistake}");
+            assert!(mistake.ends_with("refusing to start without it."), "{mistake}");
+        }
+        // 文件里的 host 写错了，说的是 host 的事
+        let mistake = parsed_with_config("host = \"example.org\"", &[]).0.mistake.unwrap();
+        assert!(mistake.contains("is not an IPv4 address"), "{mistake}");
+
+        for missing in ["--config=/no/such/dir/hath-rs.toml", "--config"] {
+            let mistake = parse([missing.to_owned()]).0.mistake.unwrap();
+            assert!(mistake.contains("No such file"), "{mistake}");
+        }
+    }
+
+    #[test]
+    fn of_several_config_files_the_last_one_is_read() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "port = 4443\n").unwrap();
+        let last = format!("--Config={}", file.path().display());
+
+        let (options, settings) = parse(["--config=/no/such/file".to_owned(), last]);
+        assert_eq!(options.mistake, None);
+        assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn the_example_config_sets_nothing_as_it_is_and_every_option_in_it_is_understood() {
+        let (options, settings) = parsed_with_config(EXAMPLE, &[]);
+        assert_eq!(options, Options::default());
+        assert_eq!(settings.port, 0);
+        assert_eq!(settings.max_connections(), Settings::default().max_connections());
+
+        // 把注释掉的选项全都打开
+        let enabled: String = example_options().flat_map(|option| [option, "\n"]).collect();
+        let (options, settings) = parsed_with_config(&enabled, &[]);
+        assert_eq!(options.mistake, None);
+        assert_eq!(options.interface, Some("eth1"));
+        assert_eq!(options.image_proxy().as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert!(settings.disable_bwm && settings.verify_cache);
+        // 打洞时 port 指的是本地端口
+        assert_eq!(options.nat().unwrap().local_port, 4443);
+    }
+
+    #[test]
+    fn the_example_config_has_every_option_the_help_lists_each_explained_right_above() {
+        let name_of = |written: &'static str| {
+            let end = written.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            &written[..end.unwrap_or(written.len())]
+        };
+        let listed: BTreeSet<&str> = HELP
+            .lines()
+            .filter_map(|line| line.strip_prefix("  --"))
+            .map(name_of)
+            // 这三个只在命令行上才有意思
+            .filter(|name| !["config", "help", "version"].contains(name))
+            .collect();
+        let shown: BTreeSet<&str> = example_options().map(name_of).collect();
+        assert_eq!(shown, listed);
+        assert_eq!(example_options().count(), shown.len(), "an option is shown twice");
+
+        let lines: Vec<&str> = EXAMPLE.lines().collect();
+        for pair in lines.windows(2) {
+            if pair[1].starts_with('#') && example_options().any(|option| option == &pair[1][1..]) {
+                assert!(pair[0].starts_with("# 可选"), "{} is not explained", pair[1]);
+            }
+        }
+    }
 
     #[test]
     fn splits_arguments_like_the_official_client() {

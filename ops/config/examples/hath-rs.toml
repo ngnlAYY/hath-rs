@@ -1,0 +1,101 @@
+# hath-rs 的配置示例。用法：hath-rs --config=<本文件的副本>
+#
+# 每个选项就是命令行上去掉 -- 的那个名字，写成“名字 = 值”；命令行上同名的选项压过这里的。
+# 所有选项都是可选的，下面都注释掉了：原样使用等于什么都没有设置。要用哪一个，删掉那一行
+# 行首的 #，把值改成自己的。与命令行不同，这里有一处写错（不认识的名字、不合适的值），
+# 客户端就不启动。开关只认 true 和 false：与命令行上一样，写成别的（1、"yes"）等于 false。
+#
+# 客户端 ID 和密钥不写在这里：从环境变量 HATH_CLIENT_ID、HATH_CLIENT_KEY 读，没有的话读
+# data-dir 下的 client_login。相对路径相对于启动时的工作目录，不是本文件所在的目录。
+#
+# 一台机器上跑几个客户端时，每个客户端一份配置，五个目录各用各的（可以都在同一块盘上）；
+# 要各走各的线路，再各写一个 interface。
+
+# ---- 目录 ----
+
+# 可选：存放 client_login（客户端 ID 和密钥）和缓存清单的目录；默认 data。每个客户端各用各的。
+#data-dir = "/srv/hath/1/data"
+# 可选：缓存文件的目录；默认 cache。每个客户端各用各的：启动清点时，不在自己 static range 里的文件会被删掉，共用一个目录就是互相删。
+#cache-dir = "/srv/hath/1/cache"
+# 可选：从上游取来的文件收进缓存之前放在这里；默认 tmp。每个客户端各用各的，并且与 cache-dir 放在同一个文件系统上：收进缓存时只用改名，不用复制。
+#temp-dir = "/srv/hath/1/tmp"
+# 可选：下载的画廊放在这里；默认 download。
+#download-dir = "/srv/hath/1/download"
+# 可选：日志文件 log_out 和 log_err 放在这里；默认 log。每个客户端各用各的。
+#log-dir = "/srv/hath/1/log"
+
+# ---- 日志 ----
+
+# 可选：只把告警和错误记进日志文件，即只写 log_err、不写 log_out；默认 false。
+#disable-logging = true
+# 可选：控制台上少打一些：1 只打告警和错误，2 只打错误，3 什么都不打；默认 0。
+#quiet = 1
+
+# ---- 网络 ----
+
+# 可选：监听的端口；默认用 H@H 设置页上登记的那个，路由器把登记的端口转到另一个端口上时才需要写。启用 nat-punch 时指的是本地端口，默认由系统挑。
+#port = 4443
+# 可选：只在这个 IPv4 地址上监听，向外的连接也从它出门；默认不挑地址。
+#host = "192.168.1.10"
+# 可选，只在 Linux 上有：只走这块网卡，连进来的只收它上面的，向外的连接也只从它出门，不管路由表怎么选；默认由系统挑。这块网卡要有自己的路由（比如一条默认路由，跃点数大也行），它的 rp_filter 不能是 1。几个客户端各拴一块网卡时，可以用同一个端口号。
+#interface = "eth1"
+# 可选：同时接受的入站连接数；默认按服务器给的限速算，20 + 限速（字节/秒）/ 10000，最多 500。
+#max-connections = 500
+# 可选：接受任何地址发来的服务器指令；默认 false。代理或者 NAT 改写了来源地址时才需要。
+#disable-ip-origin-check = true
+# 可选：不封连得太频繁的地址；默认 false。
+#disable-flood-control = true
+# 可选：不限制上传速度，画廊的下载速度也跟着不限；默认 false。
+#disable-bwm = true
+# 可选：不限制画廊的下载速度；默认 false。不限速时一个画廊同时下载四个文件，限速时一次一个。
+#disable-download-bwm = true
+# 可选：响应里不带 Server 头，免得扫描器认出这是 H@H 客户端；默认 false。
+#disable-server-header = true
+# 可选：证书只出示给要对了名字的对端，扫描器拿地址直接来试时看不到；默认 false。可能把本来能服务的访问者挡在外面。
+#sni-strict = true
+# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。
+#enable-metrics = true
+# 可选，实验性：在同号的 UDP 端口上也用 HTTP/3 答复；默认 false。那个 UDP 端口得从外面以同一个号连得进来；与 nat-punch 同用时不起作用。
+#enable-h3 = true
+# 可选：经这个代理向上游取文件，socks5://[用户:口令@]主机:端口 或者 http://...；默认不用代理。代理连不上时、以及下载的最后一次重试，改为直连。
+#proxy = "socks5://127.0.0.1:1080"
+# 可选：同一个代理，官方客户端的写法；写了 proxy 就听 proxy 的。
+#image-proxy-host = "127.0.0.1"
+# 可选：image-proxy-host 那个代理的类型，socks 或者 http；默认 socks。
+#image-proxy-type = "socks"
+# 可选：image-proxy-host 那个代理的端口；默认 socks 是 1080，http 是 8080。
+#image-proxy-port = 1080
+# 可选：给本客户端发出去的和接进来的每一条连接的包打上 DSCP 标记（1-63），好让路由器或者代理认出这些流量；默认 0，不打。
+#dscp = 10
+
+# ---- NAT 穿透 ----
+
+# 可选：请路由器经 NAT-PMP 或者 UPnP 把监听的端口转给本机，客户端运行期间一直续着；默认 false。启用 enable-h3 时 UDP 端口也转。在 Docker 里要用 --network host。
+#nat-forward = true
+# 可选：用于转发不了端口的完全锥形 NAT（NAT1），比如运营商的：在 NAT 上守住一个端口并在上面监听；默认 false。公网端口由 NAT 挑，启动时打在日志里，要填到 H@H 设置页上。自家的路由器也隔在中间时，同时启用 nat-forward。
+#nat-punch = true
+# 可选：端口打通之后执行“这个程序 <公网 IP> <公网端口>”并等它结束，好让脚本去改设置页；默认不执行。
+#nat-notify-command = "/usr/local/bin/hath-port-opened"
+# 可选：nat-punch 用的 STUN 服务器，逗号分隔的 主机[:端口]，得支持 TCP；默认用内置的列表。
+#nat-stun-servers = "stun.example.org,stun.example.net:3479"
+# 可选：nat-punch 用来维持映射的 HTTP 服务器，主机[:端口]；默认 www.baidu.com。
+#nat-keepalive-host = "www.baidu.com"
+
+# ---- 缓存 ----
+
+# 可选：开始服务之前核对每个缓存文件的 SHA-1；默认 false。
+#verify-cache = true
+# 可选：与 verify-cache 同用时立刻开始服务，文件放到后台去核对；默认 false。
+#force-background-scan = true
+# 可选：启动时每个缓存文件都重新看一遍，不信上次运行存下的清单；默认 false。
+#rescan-cache = true
+# 可选：发送缓存文件时不核对内容；默认 false。
+#disable-file-verification = true
+# 可选：不检查磁盘的剩余空间；默认 false。
+#skip-free-space-check = true
+# 可选：估算磁盘占用时用的块大小，以字节计；默认 4096。
+#filesystem-blocksize = 4096
+# 可选：从上游接受的最大文件，以字节计；默认 1073741824。
+#max-allowed-filesize = 1073741824
+# 可选：画廊目录名的最大长度；默认 125。
+#max-filename-length = 125

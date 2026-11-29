@@ -2,6 +2,7 @@
 //! 直到被要求退出，或者出了没法继续的错。对应官方客户端的 HentaiAtHomeClient。
 
 pub(crate) mod cli;
+mod config;
 mod handshake;
 mod listener;
 mod login;
