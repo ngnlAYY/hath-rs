@@ -7,6 +7,9 @@ FROM debian:bookworm-slim AS base
 # rust-toolchain.toml 装好工具链，再执行 build 任务。mise 自己也固定在一版上：同一份源码
 # 隔多久再构建，用的都是同一个 mise。升级时改下面的标签；它不能比 mise.toml 的 min_version
 # 旧，旧了 mise 会拒绝执行。
+#
+# build 任务做的是按剖面优化的构建：中途要把一个插了桩的程序练一遍，访客和服务器都是假的，
+# 只在本机回环上，用不着外面的网络。
 FROM base AS builder
 # ca-certificates 和 curl：mise 经 rustup 的安装脚本下载工具链时要用；
 # gcc 和 libc6-dev：链接，以及编译依赖里的 C 代码。
