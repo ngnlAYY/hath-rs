@@ -1,6 +1,8 @@
 //! 客户端凭据的来源：环境变量、数据目录里的 client_login 文件、终端输入。
 
 use std::io::{self, BufRead, IsTerminal, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::{env, fs};
 
@@ -50,10 +52,20 @@ async fn enter(path: &Path) -> io::Result<Option<Credentials>> {
     // 等人输入的时候不能占着运行时的线程，不然这期间按 Ctrl+C 没有人理
     let asking = task::spawn_blocking(|| prompt(&mut io::stdin().lock(), &mut io::stdout()));
     let credentials = asking.await.map_err(io::Error::other)??;
-    if let Err(error) = fs::write(path, credentials.client_login()) {
+    if let Err(error) = save(path, &credentials) {
         warn!("Could not write {}: {error}", path.display());
     }
     Ok(Some(credentials))
+}
+
+/// 把凭据存进 path。里面有密钥：文件是这里新建的话，只有本用户读得了；原来就有的，权限
+/// 是用户自己定的，不动它。
+fn save(path: &Path, credentials: &Credentials) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)?.write_all(credentials.client_login().as_bytes())
 }
 
 /// 环境变量里的凭据。两个变量都没有设置时是 None；只设置了一个或取值不合规是错误。
@@ -159,6 +171,48 @@ mod tests {
 
         fs::write(&path, LOGIN).unwrap();
         assert_eq!(from_file(&path).unwrap().client_login(), LOGIN);
+    }
+
+    #[test]
+    fn the_saved_login_can_be_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
+        // 原来的内容更长：存完不能留着它的尾巴
+        fs::write(&path, format!("{LOGIN} and something left over")).unwrap();
+
+        save(&path, &Credentials::parse(LOGIN).unwrap()).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), LOGIN);
+        assert_eq!(from_file(&path).unwrap().client_login(), LOGIN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newly_saved_login_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
+
+        save(&path, &Credentials::parse(LOGIN).unwrap()).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the file is open to others: {mode:o}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_the_permissions_of_a_file_that_was_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
+        fs::write(&path, "an old login").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        save(&path, &Credentials::parse(LOGIN).unwrap()).unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
     }
 
     #[test]
