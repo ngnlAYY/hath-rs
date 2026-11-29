@@ -359,6 +359,21 @@ async fn the_gateway_is_asked_again_in_step_with_the_time_it_grants() {
 }
 
 #[tokio::test]
+async fn a_gateway_that_grants_no_time_at_all_has_not_granted_anything() {
+    let gateway = gateway(0).await;
+    gateway.longest.store(0, Ordering::Relaxed);
+    let (_socket, search) = nobody().await;
+
+    let (forward, outcome) = Forward::open(config(gateway.address, search, SLOW)).await;
+    let error = outcome.unwrap_err().to_string();
+    assert!(
+        error.contains("NAT-PMP: the gateway granted the mapping for no time at all"),
+        "{error}"
+    );
+    forward.close().await;
+}
+
+#[tokio::test]
 async fn dropping_the_forward_withdraws_it_in_the_background() {
     let gateway = gateway(0).await;
     let (_socket, search) = nobody().await;

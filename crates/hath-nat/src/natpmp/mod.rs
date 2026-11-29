@@ -41,12 +41,16 @@ pub(crate) async fn map(
 ) -> Result<Duration, String> {
     let Grant { external, lifetime } =
         ask(origin, gateway, operation(protocol), port, port, lifetime).await?;
-    if external == port {
-        return Ok(Duration::from_secs(lifetime.into()));
+    if external != port {
+        // 网关可以改派别的端口，可是连进来的人只认说好的那一个：改派的用不上，退掉
+        let _ = unmap(origin, gateway, protocol, port).await;
+        return Err(format!("the gateway offered port {external} instead"));
     }
-    // 网关可以改派别的端口，可是连进来的人只认说好的那一个：改派的用不上，退掉
-    let _ = unmap(origin, gateway, protocol, port).await;
-    Err(format!("the gateway offered port {external} instead"))
+    // 租期是 0 的转发等于没有：这是撤销时才该有的答复
+    if lifetime == 0 {
+        return Err("the gateway granted the mapping for no time at all".to_owned());
+    }
+    Ok(Duration::from_secs(lifetime.into()))
 }
 
 /// 撤销 map 建立的转发。

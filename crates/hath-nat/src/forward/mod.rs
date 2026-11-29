@@ -147,7 +147,7 @@ impl Forward {
     }
 }
 
-/// 路由器给的租期再短，也不比这更勤地去续：不然一个把租期答成 0 的网关会叫这里转个不停。
+/// 路由器给的租期再短，也不比这更勤地去续。
 const SHORTEST_RENEWAL: Duration = Duration::from_secs(1);
 
 /// 转发是经谁、用哪种协议办成的。
