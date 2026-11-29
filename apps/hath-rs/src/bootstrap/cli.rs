@@ -285,12 +285,17 @@ impl Options {
             "nat_forward" => self.nat_forward = typed(value)?,
             "nat_punch" => self.nat_punch = typed(value)?,
             "nat_stun_servers" => {
-                self.nat_stun_servers = value
+                let servers: Vec<String> = value
                     .split(',')
                     .map(str::trim)
                     .filter(|server| !server.is_empty())
                     .map(str::to_owned)
                     .collect();
+                // 一个都没有写出来的话，用上的就是内置的那些公共服务器了
+                if servers.is_empty() {
+                    return Err(ApplyError::Invalid);
+                }
+                self.nat_stun_servers = servers;
             }
             "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
             "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
@@ -836,6 +841,15 @@ mod tests {
         let (options, settings) = parsed(&["--port=4443"]);
         assert!(options.nat().is_none());
         assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn a_list_of_stun_servers_names_at_least_one() {
+        for empty in ["--nat-stun-servers=", "--nat-stun-servers=,", "--nat-stun-servers= , "] {
+            let said = format!("{empty} cannot be used (invalid value)");
+            assert!(refused(&["--nat-punch", empty]).starts_with(&said), "{empty}");
+        }
+        assert!(parsed_with_config("nat-stun-servers = \",\"", &[]).is_err());
     }
 
     #[test]
