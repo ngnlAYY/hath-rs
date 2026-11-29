@@ -16,6 +16,8 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use super::cli::Options;
+#[cfg(unix)]
+use super::descriptors;
 use super::handshake::log_in;
 use super::notice;
 
@@ -141,13 +143,15 @@ async fn forward_port(config: ForwardConfig) -> (Forward, bool) {
 async fn run(command: &Path, public: SocketAddrV4) {
     let command_line = format!("{} {} {}", command.display(), public.ip(), public.port());
     info!("Running {command_line}");
-    let status = Command::new(command)
+    let mut program = Command::new(command);
+    program
         .arg(public.ip().to_string())
         .arg(public.port().to_string())
         .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    descriptors::restore_for(&mut program);
+    let status = program.status().await;
     match status {
         Ok(status) if status.success() => {}
         Ok(status) => warn!("{command_line} failed: {status}"),
