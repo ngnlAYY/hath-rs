@@ -125,14 +125,24 @@ impl Forward {
             Err(error) => (None, Err(error)),
         };
         let (stop, stopped) = oneshot::channel();
+        let (protocol, port) = (config.protocol, config.port);
         let keeper = Keeper { config, failing: route.is_none(), route };
-        (Self { stop, keeper: tokio::spawn(keeper.run(stopped)) }, outcome)
+        let renewing = tokio::spawn(keeper.run(stopped));
+        let keeper = tokio::spawn(async move {
+            // 续租的任务半路出了岔子：从此没有人续，退出时也没有人去撤
+            if renewing.await.is_err_and(|ended| ended.is_panic()) {
+                warn!(
+                    "The task that keeps {protocol} port {port} forwarded has stopped: the router drops the forwarding when its lease runs out. Start the client again to have the port forwarded."
+                );
+            }
+        });
+        (Self { stop, keeper }, outcome)
     }
 
     /// 撤销转发，等路由器答复了才返回。
     pub async fn close(self) {
         drop(self.stop);
-        // 后台任务不会 panic，也没有人取消它
+        // 等的是盯着续租的那个任务：它不会 panic，也没有人取消它
         let _ = self.keeper.await;
     }
 }
