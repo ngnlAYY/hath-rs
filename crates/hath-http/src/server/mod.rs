@@ -40,6 +40,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+pub use self::kx::X25519MlKem768;
 pub use self::metrics_access::MetricsAccess;
 use self::relay::Relays;
 pub use self::relay::TEMP_FILE_PREFIX;

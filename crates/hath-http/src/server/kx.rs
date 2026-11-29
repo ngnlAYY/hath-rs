@@ -21,9 +21,9 @@ const CIPHERTEXT_LEN: usize = 1088;
 /// 对端送来的那一份不成样子。
 const INVALID_SHARE: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
 
-/// X25519MLKEM768 这一组。
+/// X25519MLKEM768 这一组。服务用它答复握手；扮访客来压测的程序拿它发起握手。
 #[derive(Debug)]
-pub(super) struct X25519MlKem768;
+pub struct X25519MlKem768;
 
 impl SupportedKxGroup for X25519MlKem768 {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {

@@ -697,6 +697,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hath-train"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "fastrand",
+ "h3",
+ "h3-quinn",
+ "hath-http",
+ "hath-protocol",
+ "hyper",
+ "p12",
+ "quinn",
+ "rcgen",
+ "rustix",
+ "rustls",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
