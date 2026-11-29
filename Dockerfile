@@ -4,15 +4,16 @@
 FROM debian:bookworm-slim AS base
 
 # 构建。工具链的版本和构建命令都不写在这里：mise 按仓库里的 mise.toml、mise.lock 和
-# rust-toolchain.toml 装好工具链，再执行 build 任务。mise 取最新版，下限由 mise.toml 的
-# min_version 把关。
+# rust-toolchain.toml 装好工具链，再执行 build 任务。mise 自己也固定在一版上：同一份源码
+# 隔多久再构建，用的都是同一个 mise。升级时改下面的标签；它不能比 mise.toml 的 min_version
+# 旧，旧了 mise 会拒绝执行。
 FROM base AS builder
 # ca-certificates 和 curl：mise 经 rustup 的安装脚本下载工具链时要用；
 # gcc 和 libc6-dev：链接，以及编译依赖里的 C 代码。
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=jdxcode/mise:latest /usr/local/bin/mise /usr/local/bin/mise
+COPY --from=jdxcode/mise:2026.11.12 /usr/local/bin/mise /usr/local/bin/mise
 WORKDIR /src
 COPY mise.toml mise.lock rust-toolchain.toml ./
 RUN mise trust && mise install --locked
