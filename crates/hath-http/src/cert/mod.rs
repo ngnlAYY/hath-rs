@@ -1,6 +1,6 @@
 //! 服务器为本客户端签发的 TLS 证书。
 
-mod validity;
+mod x509;
 
 use std::error::Error;
 use std::fmt;
@@ -69,7 +69,7 @@ pub(crate) fn parse(
         .collect();
     // 链上的第一张是本客户端自己的证书
     let not_after =
-        chain.first().and_then(|leaf| validity::not_after(leaf)).ok_or(CertError::Undated)?;
+        chain.first().and_then(|leaf| x509::not_after(leaf)).ok_or(CertError::Undated)?;
     let key = CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
         .map_err(CertError::Unusable)?;
     Ok(Issued { key: Arc::new(key), not_after })
@@ -110,12 +110,32 @@ impl ResolvesServerCert for Identity {
 
 /// 证书上有没有对端要的这个名字。对端没说要哪个名字，就是没有。
 fn names(key: &CertifiedKey, wanted: Option<&str>) -> bool {
-    let Some(wanted) = wanted.and_then(|wanted| ServerName::try_from(wanted).ok()) else {
+    let (Some(wanted), Ok(leaf)) = (wanted, key.end_entity_cert()) else {
         return false;
     };
-    key.end_entity_cert()
-        .and_then(ParsedCertificate::try_from)
+    // 名字平常写在 SAN 里；老式的证书没有 SAN，只把它写在 CN 里
+    alternative_names_cover(leaf, wanted)
+        || x509::common_names(leaf).into_iter().any(|name| covers(name, wanted))
+}
+
+/// 证书的 SAN 里有没有管着 wanted 的名字。
+fn alternative_names_cover(leaf: &CertificateDer<'_>, wanted: &str) -> bool {
+    let Ok(wanted) = ServerName::try_from(wanted) else {
+        return false;
+    };
+    ParsedCertificate::try_from(leaf)
         .is_ok_and(|certificate| verify_server_name(&certificate, &wanted).is_ok())
+}
+
+/// 证书上写的 pattern 管不管 name。开头的 `*.` 管它后面那个域紧底下的各个名字：星号只顶
+/// 一段，也不能是空的。
+fn covers(pattern: &str, name: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(parent) => name
+            .split_once('.')
+            .is_some_and(|(label, rest)| !label.is_empty() && rest.eq_ignore_ascii_case(parent)),
+        None => pattern.eq_ignore_ascii_case(name),
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +176,38 @@ mod tests {
         assert!(names(&parsed.key, Some("hath.network")));
         assert!(!names(&parsed.key, Some("scanner.example")));
         assert!(!names(&parsed.key, None));
+    }
+
+    /// 一张老式的自签名证书和它的私钥：名字只写在 CN 里，没有 SAN。
+    fn named_in_the_subject(name: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        (params.self_signed(&key).unwrap().der().to_vec(), key.serialize_der())
+    }
+
+    #[test]
+    fn a_name_written_only_as_the_common_name_counts_as_a_name_on_the_certificate() {
+        let (cert, key) = named_in_the_subject("client.hath.network");
+        let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
+        assert!(names(&parsed.key, Some("client.hath.network")));
+        assert!(names(&parsed.key, Some("Client.Hath.Network")));
+        assert!(!names(&parsed.key, Some("other.hath.network")));
+        assert!(!names(&parsed.key, Some("hath.network")));
+        assert!(!names(&parsed.key, None));
+    }
+
+    #[test]
+    fn a_wildcard_common_name_stands_for_one_label() {
+        let (cert, key) = named_in_the_subject("*.hath.network");
+        let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
+        assert!(names(&parsed.key, Some("client.hath.network")));
+        assert!(names(&parsed.key, Some("CLIENT.HATH.NETWORK")));
+        assert!(!names(&parsed.key, Some("hath.network")));
+        assert!(!covers("*.hath.network", ".hath.network"));
+        assert!(!names(&parsed.key, Some("a.client.hath.network")));
+        assert!(!names(&parsed.key, Some("client.hath.network.example")));
+        assert!(!names(&parsed.key, Some("scanner.example")));
     }
 
     #[test]
