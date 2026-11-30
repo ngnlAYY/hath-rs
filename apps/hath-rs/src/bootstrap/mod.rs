@@ -226,7 +226,7 @@ impl Client {
         let (punched, mapping) = match options.nat() {
             Some(config) => {
                 let notify = options.nat_notify_command.as_deref();
-                Some(Mapping::open(config, notify, site.as_ref()).await?)
+                Some(Mapping::open(config, notify, &site).await?)
             }
             None => None,
         }

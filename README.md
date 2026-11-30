@@ -75,7 +75,7 @@ docker run --detach --name hath --stop-timeout 60 \
 | [crates/hath-fetch/README.md](crates/hath-fetch/README.md) | 向外发起的 HTTP 请求 | `hath-protocol` |
 | [crates/hath-cache/README.md](crates/hath-cache/README.md) | 磁盘上的文件缓存 | `hath-protocol` |
 | [crates/hath-rpc/README.md](crates/hath-rpc/README.md) | 与 H@H 服务器之间的 RPC | `hath-fetch`、`hath-protocol` |
-| [crates/hath-site/README.md](crates/hath-site/README.md) | E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个 | `hath-fetch` |
+| [crates/hath-site/README.md](crates/hath-site/README.md) | E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个；看网站够不够得着 | `hath-fetch` |
 | [crates/hath-gallery/README.md](crates/hath-gallery/README.md) | 画廊下载器 | `hath-fetch`、`hath-metrics`、`hath-protocol`、`hath-rpc`、`hath-throttle` |
 | [crates/hath-http/README.md](crates/hath-http/README.md) | 对外提供文件的 HTTPS 服务 | `hath-cache`、`hath-fetch`、`hath-metrics`、`hath-protocol`、`hath-rpc`、`hath-throttle` |
 

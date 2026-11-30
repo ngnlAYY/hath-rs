@@ -1,11 +1,11 @@
-//! 设置页没读成、没改成的缘故。
+//! 网站够不着，设置页没读成、没改成的缘故。
 
 use std::error::Error;
 use std::fmt;
 
 use hath_fetch::FetchError;
 
-/// 设置页没读成、没改成的缘故。
+/// 网站够不着，设置页没读成、没改成的缘故。
 #[derive(Debug)]
 pub enum SiteError {
     /// 请求没有做成：没连上，或者网站拒绝了。

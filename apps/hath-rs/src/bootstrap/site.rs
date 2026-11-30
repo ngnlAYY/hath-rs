@@ -1,5 +1,5 @@
-//! 网站上的设置页在启动流程里的那一段：账号从哪里来；打洞之前先看设置页读不读得到；洞打好
-//! 之后把上面登记的端口改成公网端口。
+//! 网站在启动流程里的那一段：账号从哪里来；打洞之前先看网站够不够得着，给了账号的话看的是设置
+//! 页读不读得到；洞打好之后把设置页上登记的端口改成公网端口。
 
 use std::env;
 use std::error::Error;
@@ -21,33 +21,72 @@ const ROUNDS: u32 = 4;
 /// 两回之间歇这么久。服务器听说客户端停了之后，网站要过一阵才把端口那一栏解开。
 const PAUSE: Duration = Duration::from_secs(15);
 
+/// 打洞时网站的两种用法。
+pub(super) enum Site {
+    /// 没有给网站的账号：端口由人或者用户的脚本去登记，这里只看网站够不够得着。
+    Anonymous { fetcher: Arc<Fetcher>, site: String },
+    /// 给了账号：客户端自己登记。
+    Signed(Registrar),
+}
+
+impl Site {
+    /// 环境变量里给了网站的账号，就是要客户端自己去改设置页。两个变量只设置了一个、值不合规，
+    /// 或者没有要求打洞（给了也用不上），是错误。
+    pub(super) fn from_env(
+        punching: bool,
+        fetcher: &Arc<Fetcher>,
+        rpc: &Arc<RpcClient>,
+        client_id: u32,
+    ) -> Result<Self, String> {
+        let account = account(env::var(MEMBER_VAR).ok(), env::var(HASH_VAR).ok(), punching)?;
+        Ok(match account {
+            Some(account) => Self::Signed(Registrar {
+                page: SettingsPage::new(fetcher.clone(), SITE, account, client_id),
+                rpc: rpc.clone(),
+                pause: PAUSE,
+            }),
+            None => Self::Anonymous { fetcher: fetcher.clone(), site: SITE.to_owned() },
+        })
+    }
+
+    /// 打洞之前先看一眼：网站够不着的话，NAT 挑的端口登记不上，洞打了、登录了也是白费，不如
+    /// 现在就停下。
+    pub(super) async fn reach(&self) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Anonymous { fetcher, site } => {
+                info!("Checking that e-hentai.org can be reached...");
+                hath_site::reach(fetcher, site).await.map_err(|error| {
+                    format!(
+                        "Could not reach e-hentai.org: {error}. The port that the NAT picks has to be set on the H@H settings page there, so no hole is punched; check that the site can be reached from here, or name a proxy that reaches it with --proxy."
+                    )
+                })?;
+                Ok(())
+            }
+            Self::Signed(registrar) => registrar.reach().await,
+        }
+    }
+
+    /// 洞打好之后：给了账号的话，把设置页上登记的端口改成 port；没给的话，那是人或者用户的
+    /// 脚本的事。
+    pub(super) async fn register(&self, port: u16) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Anonymous { .. } => Ok(()),
+            Self::Signed(registrar) => registrar.register(port).await,
+        }
+    }
+}
+
 /// 替用户改设置页上的端口用得着的东西。
-pub(super) struct Site {
+pub(super) struct Registrar {
     page: SettingsPage,
     /// 端口那一栏锁着的时候，靠它告诉服务器客户端没在跑。
     rpc: Arc<RpcClient>,
     pause: Duration,
 }
 
-impl Site {
-    /// 环境变量里给了网站的账号，就是要客户端自己去改设置页：返回改它用得着的东西。两个变量都
-    /// 没有设置时是 None；只设置了一个、值不合规，或者没有要求打洞（给了也用不上），是错误。
-    pub(super) fn from_env(
-        punching: bool,
-        fetcher: &Arc<Fetcher>,
-        rpc: &Arc<RpcClient>,
-        client_id: u32,
-    ) -> Result<Option<Self>, String> {
-        let account = account(env::var(MEMBER_VAR).ok(), env::var(HASH_VAR).ok(), punching)?;
-        Ok(account.map(|account| Self {
-            page: SettingsPage::new(fetcher.clone(), SITE, account, client_id),
-            rpc: rpc.clone(),
-            pause: PAUSE,
-        }))
-    }
-
-    /// 打洞之前先看一眼：设置页读不到的话，洞打了、登录了也是白费，不如现在就停下。
-    pub(super) async fn reach(&self) -> Result<(), Box<dyn Error>> {
+impl Registrar {
+    /// 设置页读不读得到。
+    async fn reach(&self) -> Result<(), Box<dyn Error>> {
         info!("Reading the H@H settings page of this client at e-hentai.org...");
         let form = self.page.read().await.map_err(|error| {
             format!(
@@ -59,7 +98,7 @@ impl Site {
     }
 
     /// 把设置页上登记的端口改成 port；已经是它的话，什么都不动。
-    pub(super) async fn register(&self, port: u16) -> Result<(), Box<dyn Error>> {
+    async fn register(&self, port: u16) -> Result<(), Box<dyn Error>> {
         let mut told_server = false;
         let mut failure = String::new();
         for round in 0..ROUNDS {
@@ -247,7 +286,14 @@ mod tests {
         let rpc = RpcClient::new(credentials, Arc::new(RwLock::new(settings)), fetcher.clone());
         let account = Account::new("7654321", "0123456789abcdef").unwrap();
         let page = SettingsPage::new(fetcher, &format!("http://{site}"), account, 12345);
-        (Site { page, rpc: Arc::new(rpc), pause: Duration::from_millis(10) }, world)
+        let registrar = Registrar { page, rpc: Arc::new(rpc), pause: Duration::from_millis(10) };
+        (Site::Signed(registrar), world)
+    }
+
+    /// 没有给账号的时候，address 那台网站。
+    fn anonymous_at(address: SocketAddr) -> Site {
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        Site::Anonymous { fetcher, site: format!("http://{address}") }
     }
 
     const GET: &str = "GET /hentaiathome.php?cid=12345&act=settings HTTP/1.1";
@@ -330,6 +376,31 @@ mod tests {
         let world = world.lock();
         assert_eq!(world.site_requests, [GET]);
         assert!(world.rpc_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_an_account_the_site_only_has_to_answer() {
+        // 没有登录的，网站让去登录页：那也是答了
+        let world = Arc::new(Mutex::new(World { signed_out: true, ..World::default() }));
+        let site = anonymous_at(serve(world.clone(), site_answer).await);
+
+        site.reach().await.unwrap();
+        // 端口由人或者用户的脚本去登记：这里什么都不发
+        site.register(50001).await.unwrap();
+
+        assert_eq!(world.lock().site_requests, ["GET /hentaiathome.php HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn without_an_account_a_site_that_cannot_be_reached_stops_the_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let error = anonymous_at(address).reach().await.unwrap_err().to_string();
+
+        assert!(error.starts_with("Could not reach e-hentai.org"), "{error}");
+        assert!(error.contains("--proxy"), "{error}");
     }
 
     #[test]

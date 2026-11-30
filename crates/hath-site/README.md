@@ -2,7 +2,7 @@
 
 [README.md](../../README.md) · [apps/hath-rs/README.md](../../apps/hath-rs/README.md#nat-穿透) · [crates/hath-fetch/README.md](../hath-fetch/README.md) · [crates/hath-nat/README.md](../hath-nat/README.md)
 
-E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个。打洞穿过 NAT 时公网端口由 NAT 挑，服务器却只照设置页上登记的那个端口来连；RPC 里没有改它的动作，只能像浏览器那样把设置页的表单交回去。官方客户端和 hath-rust 都没有这一块。内部只依赖 `hath-fetch`。
+E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个。打洞穿过 NAT 时公网端口由 NAT 挑，服务器却只照设置页上登记的那个端口来连；RPC 里没有改它的动作，只能像浏览器那样把设置页的表单交回去。另有一个不带 cookie 的检测，看网站够不够得着：没给账号的时候，打洞之前靠它。官方客户端和 hath-rust 都没有这一块。内部只依赖 `hath-fetch`。
 
 ## 接口
 
@@ -13,7 +13,8 @@ E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，
 | `SettingsPage::read()` | 读设置页，返回上面的表单 `Form` |
 | `SettingsPage::submit(form, port)` | 把 `form` 里的端口换成 `port` 提交回去，别的项原样 |
 | `Form::port()`、`locked()` | 页面上登记的端口；端口那一栏是不是锁着 |
-| `SiteError` | 没读成、没改成的缘故 |
+| `reach(fetcher, site)` | 看网站够不够得着：不带 cookie 要一下 `{site}/hentaiathome.php`。网站答了（2xx，或者让去登录页的 3xx）就是够得着；没连上，或者答的是 4xx、5xx，是 `SiteError::Fetch` |
+| `SiteError` | 网站够不着，设置页没读成、没改成的缘故 |
 
 ## 行为
 
@@ -23,7 +24,7 @@ E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，
 - 服务器当客户端还在线的时候，网站把端口那一栏锁着（`disabled`）：`Form::locked()` 为真，`submit` 报 `Locked`，什么都不发。解锁要先让服务器知道客户端停了，那是调用方的事。
 - 网站收下了表单不等于改成了：`submit` 之后再 `read` 一遍，看端口是不是新的那个。
 - 网站不认 cookie 时让去登录页（302）。这里不跟过去，报 `Redirected`：cookie 只交给设置页。
-- 有图片代理（`--proxy`）就经它去，连不上代理时直接去。读一回、交一回各自最多 30 秒。
+- 有图片代理（`--proxy`）就经它去，连不上代理时直接去。看一回、读一回、交一回各自最多 30 秒。
 - 账号的 cookie 只放在请求头里，不进日志，`SiteError` 里也没有它。
 
 ## 依据与没有验证过的
@@ -31,7 +32,7 @@ E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，
 设置页要登录了才看得到，写这个 crate 时没有见过真实的那一页，也没有对着真实的网站改过端口。依据是两样：
 
 - 两个改这一页的脚本的写法，[hath-with-natter](https://github.com/taskmgr818/hath-with-natter)（用正则收所有带值的 `<input>`、勾上的勾选框，`f_port` 带 `disabled` 时等着）和 [HatH-STUN-Docker](https://github.com/Oniicyan/HatH-STUN-Docker)（逐栏取值，交回去的是 `settings=1` 加各栏）。地址、cookie 的名字、栏的名字出自它们。
-- 不带 cookie 向真实的网站要这一页时看到的：答的是 302，让去同一台主机上的登录页；网页不声明长度，分块发。
+- 不带 cookie 向真实的网站要这一页时看到的：答的是 302，让去同一台主机上的登录页；网页不声明长度，分块发。不带 `cid` 要 `/hentaiathome.php` 答的也是这个 302，`reach` 把它算作够得着，依据就在这里。
 
 所以两头都留了余地：凡是照浏览器的规矩能读的表单都读得了，不靠栏的名字和先后；认不准的宁可不提交。测试里的设置页是照上面的依据拼出来的，不是抓来的。
 

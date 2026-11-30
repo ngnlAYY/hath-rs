@@ -93,7 +93,7 @@
 
 # 可选：请路由器经 NAT-PMP 或者 UPnP 把监听的端口转给本机，客户端运行期间一直续着；默认 false。启用 enable-h3 时 UDP 端口也转。在 Docker 里要用 --network host。
 #nat-forward = true
-# 可选：用于转发不了端口的完全锥形 NAT（NAT1），比如运营商的：在 NAT 上守住一个端口并在上面监听；默认 false。公网端口由 NAT 挑，启动时打在日志里，要填到 H@H 设置页上；环境变量 HATH_IPB_MEMBER_ID、HATH_IPB_PASS_HASH 给了网站账号的 cookie（ipb_member_id、ipb_pass_hash）时，客户端自己去填。自家的路由器也隔在中间时，同时启用 nat-forward。
+# 可选：用于转发不了端口的完全锥形 NAT（NAT1），比如运营商的：在 NAT 上守住一个端口并在上面监听；默认 false。公网端口由 NAT 挑，启动时打在日志里，要填到 H@H 设置页上；环境变量 HATH_IPB_MEMBER_ID、HATH_IPB_PASS_HASH 给了网站账号的 cookie（ipb_member_id、ipb_pass_hash）时，客户端自己去填。打洞之前先看 e-hentai.org 够不够得着（有 proxy 就经它），够不着客户端就不启动。自家的路由器也隔在中间时，同时启用 nat-forward。
 #nat-punch = true
 # 可选：端口打通之后执行“这个程序 <公网 IP> <公网端口>”并等它结束，好让脚本去改设置页；默认不执行。
 #nat-notify-command = "/usr/local/bin/hath-port-opened"

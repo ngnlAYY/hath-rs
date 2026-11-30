@@ -1,4 +1,5 @@
-//! 与网站的往来：带着账号的 cookie 读设置页，把改过端口的表单提交回去。
+//! 与网站的往来：带着账号的 cookie 读设置页，把改过端口的表单提交回去；不带 cookie 看网站够不够
+//! 得着。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,8 +12,18 @@ use crate::form::Form;
 /// 网站的地址。
 pub const SITE: &str = "https://e-hentai.org";
 
-/// 读一回、交一回各自的时限。
+/// 看一回、读一回、交一回各自的时限。
 const LIMITS: Limits = Limits { stall: Duration::from_secs(15), total: Duration::from_secs(30) };
+
+/// 看网站够不够得着：不带 cookie 要一下 H@H 的那一页。网站答了就算数：没有登录的，它让去登录页，
+/// 那也是答了。没连上，或者答的是出了错（4xx、5xx），才是够不着。
+pub async fn reach(fetcher: &Fetcher, site: &str) -> Result<(), SiteError> {
+    let url = format!("{site}/hentaiathome.php");
+    match fetcher.page(&url, &[], None, LIMITS, true).await {
+        Err(error) if !matches!(error.status(), Some(300..=399)) => Err(SiteError::Fetch(error)),
+        _ => Ok(()),
+    }
+}
 
 /// 网站的账号：登录之后浏览器里存着的两个 cookie，ipb_member_id 和 ipb_pass_hash。
 pub struct Account {

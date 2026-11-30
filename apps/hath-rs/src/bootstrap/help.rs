@@ -105,10 +105,12 @@ NAT traversal:
                              public port: it is logged at startup and has to be
                              set on the H@H settings page, by you, by a script
                              (--nat-notify-command) or by the client itself
-                             (HATH_IPB_MEMBER_ID, below). --port then names the
-                             local port (default: any). With a router of your
-                             own between this machine and that NAT, add
-                             --nat-forward so that it lets the connections in
+                             (HATH_IPB_MEMBER_ID, below). The client exits when
+                             it cannot reach e-hentai.org, where that page is.
+                             --port then names the local port (default: any).
+                             With a router of your own between this machine and
+                             that NAT, add --nat-forward so that it lets the
+                             connections in
   --nat-notify-command=PATH  Run PATH <public-ip> <public-port> once the port is
                              open and wait for it to finish, so that a script
                              can update the settings page
@@ -154,13 +156,15 @@ The client ID and key are read from the environment variables HATH_CLIENT_ID
 and HATH_CLIENT_KEY, or else from <data-dir>/client_login. When neither exists
 and a terminal is attached, they are asked for and saved to that file.
 
-With --nat-punch, the client sets the port on the H@H settings page itself when
-the environment variables HATH_IPB_MEMBER_ID and HATH_IPB_PASS_HASH hold the
-cookies ipb_member_id and ipb_pass_hash of the account at e-hentai.org that the
-client belongs to. It reads that page before it punches the hole, and exits
-when it cannot; it also exits when it cannot set the port afterwards. Only the
-port is changed. The page is reached through --proxy when there is one. The
-client does not start when the two are set without --nat-punch.
+With --nat-punch, the client checks that e-hentai.org can be reached before it
+punches the hole, through --proxy when there is one, and exits when it cannot:
+the port that the NAT picks has to be set on the H@H settings page there. The
+client sets it itself when the environment variables HATH_IPB_MEMBER_ID and
+HATH_IPB_PASS_HASH hold the cookies ipb_member_id and ipb_pass_hash of the
+account at e-hentai.org that the client belongs to. What it checks then is that
+it can read that page, and it also exits when it cannot set the port once the
+hole is punched. Only the port is changed. The client does not start when the
+two are set without --nat-punch.
 
 Each of the five directories is for one running client: a client pointed at
 one that another running client is using does not start.

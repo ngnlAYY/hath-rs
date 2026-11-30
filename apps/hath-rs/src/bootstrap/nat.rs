@@ -1,6 +1,6 @@
-//! 内置的 NAT 穿透在启动流程里的那一段：打洞，把公网地址告诉用户或者用户的脚本，给了网站的
-//! 账号就自己把它登记到设置页上，再等服务器那边登记的端口与公网端口对上；以及请路由器转发
-//! 端口。还有不启动、只把网络看一遍的那一种跑法。
+//! 内置的 NAT 穿透在启动流程里的那一段：先看网站够不够得着，打洞，把公网地址告诉用户或者用户
+//! 的脚本，给了网站的账号就自己把它登记到设置页上，再等服务器那边登记的端口与公网端口对上；
+//! 以及请路由器转发端口。还有不启动、只把网络看一遍的那一种跑法。
 
 use std::error::Error;
 use std::iter;
@@ -31,16 +31,15 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    /// 打洞。洞打好之后执行用户给的程序，等它结束才返回。给了网站的账号（site）的话，打洞之前
-    /// 先看设置页读不读得到，读不到就不往下走；洞打好之后把上面登记的端口改成公网端口。
+    /// 打洞。打洞之前先看网站（site）够不够得着，够不着就不往下走：公网端口得登记到它上面的
+    /// 设置页里。洞打好之后执行用户给的程序，等它结束；给了网站的账号的话，再把设置页上登记的
+    /// 端口改成公网端口。
     pub(super) async fn open(
         config: HoleConfig,
         notify: Option<&Path>,
-        site: Option<&Site>,
+        site: &Site,
     ) -> Result<(TcpListener, Self), Box<dyn Error>> {
-        if let Some(site) = site {
-            site.reach().await?;
-        }
+        site.reach().await?;
         info!("Punching a hole through the NAT...");
         let (listener, hole) = Hole::punch(config)
             .await
@@ -50,9 +49,7 @@ impl Mapping {
         if let Some(command) = notify {
             run(command, public).await;
         }
-        if let Some(site) = site {
-            site.register(public.port()).await?;
-        }
+        site.register(public.port()).await?;
         Ok((listener, Self { hole, public }))
     }
 
