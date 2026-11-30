@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use parking_lot::Mutex;
 use tracing::level_filters::LevelFilter;
 use tracing::{error, warn};
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Layer, Registry, fmt, reload};
@@ -20,6 +21,9 @@ const OUT_LIMIT: u32 = 100_000;
 
 /// log_err 里写满这么多条就换一个新的，与官方客户端一致。
 const ERR_LIMIT: u32 = 10_000;
+
+/// 这个程序自己的几个 crate，名字都以它开头。
+const OWN: &str = "hath_";
 
 /// 一个日志文件。写满 limit 条就换一个新的，原来的改名为 .old 留着。每一条都直接落进
 /// 文件，不攒着：进程怎么结束都丢不了。
@@ -102,13 +106,18 @@ pub(crate) fn init() -> Logs {
     tracing_subscriber::registry()
         .with(fmt::layer().with_ansi(ansi).with_filter(shown))
         // 与官方客户端一样：调试信息只进文件，警告和错误另外再记一份
-        .with(
-            fmt::layer().with_ansi(false).with_writer(out.clone()).with_filter(LevelFilter::DEBUG),
-        )
+        .with(fmt::layer().with_ansi(false).with_writer(out.clone()).with_filter(recorded()))
         .with(fmt::layer().with_ansi(false).with_writer(err.clone()).with_filter(LevelFilter::WARN))
         .init();
     record_panics();
     Logs { out, err, console }
+}
+
+/// log_out 里记什么：调试信息只要这个程序自己的，依赖的库的从平常的那一级记起。库的调试
+/// 信息是给开发它的人看的，量又大（quinn 的每条连接每动一下都有一条），而只要有一处要，
+/// 它们每一条就都得先造出来。
+fn recorded() -> Targets {
+    Targets::new().with_default(LevelFilter::INFO).with_target(OWN, LevelFilter::DEBUG)
 }
 
 /// 程序里哪一处出了岔子（panic），除了照旧打在 stderr 上，也记进日志：只看日志文件的人，也
@@ -221,6 +230,37 @@ mod tests {
         assert!(written.contains("ERROR"), "{written}");
         let place = format!("at {}:", file!());
         assert!(written.contains(&place) && written.contains(": the roof fell in"), "{written}");
+    }
+
+    #[test]
+    fn of_what_the_libraries_say_the_details_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(LogFile::new(10));
+        log.open(dir.path().join("log_out")).unwrap();
+        let logging = tracing_subscriber::registry()
+            .with(fmt::layer().with_ansi(false).with_writer(log).with_filter(recorded()));
+
+        tracing::subscriber::with_default(logging, || {
+            tracing::debug!("ours, in detail");
+            tracing::debug!(target: "hath_cache::store", "from another crate of ours, in detail");
+            tracing::debug!(target: "quinn_proto::connection", "theirs, in detail");
+            tracing::info!(target: "quinn_proto::connection", "theirs, in passing");
+            tracing::warn!(target: "rustls::conn", "theirs, in alarm");
+        });
+
+        let written = fs::read_to_string(dir.path().join("log_out")).unwrap();
+        let said: Vec<&str> = written
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .map(|(_, said)| said)
+            .collect();
+        let expected = [
+            "ours, in detail",
+            "from another crate of ours, in detail",
+            "theirs, in passing",
+            "theirs, in alarm",
+        ];
+        assert_eq!(said, expected, "{written}");
     }
 
     #[test]

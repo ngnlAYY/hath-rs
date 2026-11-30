@@ -88,7 +88,7 @@
 | `<cache-dir>` | 缓存的文件，布局见 [crates/hath-cache/README.md](../../crates/hath-cache/README.md) |
 | `<temp-dir>` | 正在从上游取的文件（`proxyfile_` 开头）；与缓存放在同一个文件系统上，收进缓存时只用改名 |
 | `<download-dir>` | 下载的画廊，一个画廊一个目录 |
-| `<log-dir>/log_out`、`log_err` | 日志：`log_out` 写满 100000 条、`log_err` 写满 10000 条就换新的，原来的改名为 `.old`；上一次运行留下的也改名为 `.old` |
+| `<log-dir>/log_out`、`log_err` | 日志：`log_out` 写满 100000 条、`log_err` 写满 10000 条就换新的，原来的改名为 `.old`；上一次运行留下的也改名为 `.old`。`log_out` 里的调试信息只记这个程序自己的，依赖的库的从 INFO 记起 |
 
 启动时会删掉官方客户端留在数据目录里的 `pcache_info`、`pcache_ages`、`pcache_lru`，以及临时目录里上次运行留下的 `proxyfile_` 文件。缓存目录里的东西比分配到的 static range 还多时，先告警并等 30 秒给用户反悔，然后才清点（清点会删掉不该留的文件）。
 
