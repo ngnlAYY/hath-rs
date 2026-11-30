@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, timeout, timeout_at};
 use tracing::{debug, info, warn};
 
 use crate::keepalive::KeepAlive;
@@ -134,6 +134,8 @@ impl Hole {
             interval: config.keepalive_interval,
             stun_servers: config.stun_servers,
             next_server: 0,
+            unanswered: 0,
+            suspect: None,
         };
         keeper.keepalive.beat().await.map_err(PunchError::KeepAlive)?;
         // 问两台不同的服务器：完全锥形的 NAT 不管连到哪里都用同一个映射
@@ -187,14 +189,19 @@ struct Keeper {
     stun_servers: Vec<String>,
     /// 下一次先问哪台 STUN 服务器。
     next_server: usize,
+    /// 接连有几台 STUN 服务器没有答复。
+    unanswered: usize,
+    /// 有一台服务器说地址变成了它，还等着另一台来证实。
+    suspect: Option<SocketAddrV4>,
 }
 
 impl Keeper {
     /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止，返回答复的是
-    /// 第几台、它看到的地址。都没有答复时，返回的是最后问的那台出的错。
+    /// 第几台、它看到的地址。接连问了一圈都没有答复时，返回的是最后问的那台出的错。问到一半被
+    /// 放下的话（见 run），问到了哪一台、接连几台没有答复都记着，下一回接着来。
     async fn observe(&mut self) -> io::Result<(usize, SocketAddrV4)> {
         let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no STUN server was given");
-        for _ in 0..self.stun_servers.len() {
+        while self.unanswered < self.stun_servers.len() {
             let asked = self.next_server;
             let server = &self.stun_servers[asked];
             self.next_server = (asked + 1) % self.stun_servers.len();
@@ -204,20 +211,35 @@ impl Keeper {
             match answer {
                 Ok(address) => {
                     debug!("STUN server {server} sees this client at {address}");
+                    self.unanswered = 0;
                     return Ok((asked, address));
                 }
                 Err(error) => {
                     debug!("STUN server {server} did not answer: {error}");
+                    self.unanswered += 1;
                     last = error;
                 }
             }
         }
+        self.unanswered = 0;
         Err(last)
     }
 
-    /// 换一台服务器再问一次，两台都说地址是 address 才算数：单独一台答错了，不该让客户端下线。
-    async fn confirm(&mut self, address: SocketAddrV4) -> bool {
-        self.observe().await.is_ok_and(|(_, seen)| seen == address)
+    /// 复查公网地址，返回现在的地址；None 是服务器们的说法对不上。看到地址不是 known 了，要换
+    /// 一台服务器再问一次，两台都这么说才算数：单独一台答错了，不该让客户端下线。
+    async fn check(&mut self, known: SocketAddrV4) -> io::Result<Option<SocketAddrV4>> {
+        let seen = match self.suspect.take() {
+            Some(seen) => seen,
+            None => self.observe().await?.1,
+        };
+        if seen == known {
+            return Ok(Some(known));
+        }
+        // 等证实的时候被放下的话（见 run），下一回从这里接着来，不从头问起
+        self.suspect = Some(seen);
+        let again = self.observe().await;
+        self.suspect = None;
+        Ok(again.is_ok_and(|(_, again)| again == seen).then_some(seen))
     }
 
     async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
@@ -228,6 +250,7 @@ impl Keeper {
         let mut check_due = false;
         loop {
             beat.tick().await;
+            let next_beat = Instant::now() + self.interval;
             match self.keepalive.beat().await {
                 Ok(reconnected) => {
                     if mem::take(&mut broken) {
@@ -252,8 +275,20 @@ impl Keeper {
             if !check_due {
                 continue;
             }
-            let address = match self.observe().await {
-                Ok((_, address)) => address,
+            let known = *announce.borrow();
+            // 复查做到下一拍为止，问不完就先放下，下一拍接着问：守住映射的是心跳，不能让它等着
+            // 服务器一台一台地超时
+            let Ok(checked) = timeout_at(next_beat, self.check(known)).await else {
+                continue;
+            };
+            let address = match checked {
+                Ok(Some(address)) => address,
+                Ok(None) => {
+                    warn!(
+                        "The STUN servers disagree about the public address; checking again shortly"
+                    );
+                    continue;
+                }
                 Err(error) => {
                     warn!(
                         "None of the STUN servers answered (the last one: {error}); the public address was not checked"
@@ -261,10 +296,6 @@ impl Keeper {
                     continue;
                 }
             };
-            if address != *announce.borrow() && !self.confirm(address).await {
-                warn!("The STUN servers disagree about the public address; checking again shortly");
-                continue;
-            }
             check_due = false;
             if announce.send_if_modified(|public| mem::replace(public, address) != address) {
                 warn!("The NAT now maps this client to {address}");

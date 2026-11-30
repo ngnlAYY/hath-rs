@@ -6,7 +6,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hath_nat::{Hole, HoleConfig, PunchError};
@@ -18,9 +18,15 @@ const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
 /// 一台 STUN 服务器，报回来的端口比看到的大 skew。
 async fn stun_server(skew: Arc<AtomicU16>) -> String {
+    stun_server_until(skew, Arc::new(AtomicBool::new(false))).await
+}
+
+/// 同上；silent 之后它接了连接却不答复，让对方一直等着。
+async fn stun_server_until(skew: Arc<AtomicU16>, silent: Arc<AtomicBool>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
+        let mut waiting = Vec::new();
         loop {
             let (mut stream, peer) = listener.accept().await.unwrap();
             let SocketAddr::V4(peer) = peer else {
@@ -28,6 +34,10 @@ async fn stun_server(skew: Arc<AtomicU16>) -> String {
             };
             let mut request = [0; 20];
             if stream.read_exact(&mut request).await.is_err() {
+                continue;
+            }
+            if silent.load(Ordering::Relaxed) {
+                waiting.push(stream);
                 continue;
             }
             let port = (peer.port() + skew.load(Ordering::Relaxed)).to_be_bytes();
@@ -212,6 +222,46 @@ async fn a_change_of_the_public_address_is_noticed() {
     let moved = timeout(Duration::from_secs(10), hole.moved(original)).await.unwrap().unwrap();
     assert_eq!(moved.port(), original.port() + 7);
     assert_eq!(hole.public_addr(), moved);
+}
+
+#[tokio::test]
+async fn stun_servers_that_keep_it_waiting_do_not_hold_up_the_keepalive() {
+    let silent = Arc::new(AtomicBool::new(false));
+    let stun = vec![
+        stun_server_until(no_skew(), silent.clone()).await,
+        stun_server_until(no_skew(), silent.clone()).await,
+    ];
+    let (http, requests) = http_server(usize::MAX).await;
+
+    let (_listener, hole) = Hole::punch(config(stun, http)).await.unwrap();
+    silent.store(true, Ordering::Relaxed);
+    // 每发 20 个请求复查一次地址。服务器让它等着（一台要等上 5 秒）的时候，请求照样按时发
+    let kept_up = async {
+        while requests.load(Ordering::Relaxed) < 100 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(4), kept_up).await.unwrap();
+    assert_eq!(hole.public_addr().port(), hole.local_port());
+}
+
+#[tokio::test]
+async fn a_change_is_noticed_while_another_stun_server_keeps_it_waiting() {
+    let (skew, silent) = (no_skew(), Arc::new(AtomicBool::new(false)));
+    let stun = vec![
+        stun_server(skew.clone()).await,
+        stun_server_until(skew.clone(), silent.clone()).await,
+    ];
+    let (http, _) = http_server(usize::MAX).await;
+
+    let (_listener, hole) = Hole::punch(config(stun, http)).await.unwrap();
+    let original = hole.public_addr();
+    silent.store(true, Ordering::Relaxed);
+    skew.store(7, Ordering::Relaxed);
+
+    // 去证实的那一问落在不答复的那台上，被放下了；下一拍接着证实，不从头问起
+    let moved = timeout(Duration::from_secs(4), hole.moved(original)).await.unwrap().unwrap();
+    assert_eq!(moved.port(), original.port() + 7);
 }
 
 #[tokio::test]
