@@ -11,6 +11,7 @@ mod listener;
 mod login;
 mod nat;
 mod signals;
+mod site;
 mod storage;
 mod survive;
 
@@ -37,6 +38,7 @@ use tracing::{error, info, warn};
 use self::cli::Options;
 use self::nat::Mapping;
 use self::signals::exit_requested;
+use self::site::Site;
 use self::storage::Scan;
 use self::survive::surviving;
 use crate::logging::Logs;
@@ -215,6 +217,7 @@ impl Client {
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
         let mut rpc =
             Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+        let site = Site::from_env(options.nat().is_some(), &fetcher, &rpc, credentials.id())?;
         info!(
             "Connecting to the Hentai@Home Server to register client with ID {}...",
             credentials.id()
@@ -222,7 +225,8 @@ impl Client {
         handshake::contact(&rpc, &settings).await?;
         let (punched, mapping) = match options.nat() {
             Some(config) => {
-                Some(Mapping::open(config, options.nat_notify_command.as_deref()).await?)
+                let notify = options.nat_notify_command.as_deref();
+                Some(Mapping::open(config, notify, site.as_ref()).await?)
             }
             None => None,
         }

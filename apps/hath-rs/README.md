@@ -1,6 +1,6 @@
 # hath-rs
 
-[README.md](../../README.md) · [ops/README.md](../../ops/README.md) · [ops/config/examples/hath-rs.toml](../../ops/config/examples/hath-rs.toml) · [crates/hath-http/README.md](../../crates/hath-http/README.md) · [crates/hath-nat/README.md](../../crates/hath-nat/README.md)
+[README.md](../../README.md) · [ops/README.md](../../ops/README.md) · [ops/config/examples/hath-rs.toml](../../ops/config/examples/hath-rs.toml) · [crates/hath-http/README.md](../../crates/hath-http/README.md) · [crates/hath-nat/README.md](../../crates/hath-nat/README.md) · [crates/hath-site/README.md](../../crates/hath-site/README.md)
 
 客户端进程，对应官方客户端的 `HentaiAtHomeClient`、`ServerHandler` 和 `Out`。本 crate 只做装配：读命令行、配置文件和凭据，备好目录与日志，照官方客户端的顺序走完启动流程，把缓存、RPC、HTTPS 服务和画廊下载器接在一起，然后跑例行事务，直到被要求退出。协议、缓存、服务各自的规矩在对应的 crate 里。
 
@@ -11,6 +11,7 @@
 - 命令行沿用官方客户端的写法：`--key=value`，`--flag` 等于 `--flag=true`；选项名不分大小写，`-` 与 `_` 可以互换。`--config=FILE` 先读一份 TOML（键是去掉 `--` 的选项名），命令行上同名的压过它。hath-rust 的写法（`-p PORT`、值另起一个参数）照样认。
 - 人写下的选项有一处不认识、值不合适，或者写了却不可能起作用（比如给了代理的类型却没给代理），客户端就不启动，并说明错在哪里。服务器下发的设置照官方客户端的宽松办法：读不懂的跳过。
 - 凭据依次从三处找：环境变量 `HATH_CLIENT_ID` 和 `HATH_CLIENT_KEY`；`<data-dir>/client_login`（内容是 `{id}-{key}`）；有终端时询问，并存进这个文件（新建时权限 0600）。服务器不认这份凭据时，到终端另问一份再试。
+- 网站的账号只在 `--nat-punch` 时用得着，给了就是让客户端自己改设置页上的端口（见 [NAT 穿透](#nat-穿透)）：环境变量 `HATH_IPB_MEMBER_ID` 和 `HATH_IPB_PASS_HASH`，值是登录 e-hentai.org 之后浏览器里 `ipb_member_id`、`ipb_pass_hash` 两个 cookie 的值。这是整个账号的凭据，所以只从环境变量读，不上命令行、不进配置文件，也不进日志。只给了一个、值不合规，或者没有 `--nat-punch`（给了也用不上），客户端不启动。
 
 ## 启动
 
@@ -19,7 +20,7 @@
 | 1 | 解析选项；指定了 `--interface` 就先试这块网卡能不能用。`--nat-probe` 时把网络看一遍、打印结果就退出，不登录 |
 | 2 | 建好五个目录并各自占住：其中哪一个正被另一个运行着的客户端占着，就不启动。开日志文件，把能同时打开的描述符数提到硬上限 |
 | 3 | 读凭据，向服务器对时（`server_stat`）；服务器要求的 build 比 181 新就不启动 |
-| 4 | `--nat-punch` 时打洞，见下面的 [NAT 穿透](#nat-穿透) |
+| 4 | `--nat-punch` 时打洞，见下面的 [NAT 穿透](#nat-穿透)。给了网站的账号的话，打洞之前先读设置页，读不到就不启动；洞打好之后把上面登记的端口改成公网端口，改不成也不启动 |
 | 5 | 登录（`client_login`），领到服务器下发的设置 |
 | 6 | 打开缓存，读回上次存下的清单（`--rescan-cache` 时不读）。清点放在后台做，这里只数到缓存里确有文件为止；要核对内容（`--verify-cache` 而没有 `--force-background-scan`）或者磁盘剩余不到 100 MiB 时，清点完才往下走。分到了 20 个以上的 static range 而缓存是空的，就不启动 |
 | 7 | 向服务器取证书（PKCS#12），在登记的端口上监听，起 HTTPS 服务；这时只接受 RPC 服务器的连接。取到的证书已经过期（多半是系统时间不对）就不启动 |
@@ -39,7 +40,13 @@
 | 两个都给 | 自家路由器外面还隔着运营商的 NAT | 洞打在外面那一层上，转发让自家的路由器放行从洞里进来的连接 |
 | `--nat-probe` | 不知道该用哪一个 | 只看不改：问路由器肯不肯转发、外面的地址是什么，问两台 STUN 服务器看到的地址，说出上面哪个选项用得上，然后退出 |
 
-打洞之后端口对不上时，客户端把该登记的端口醒目地打出来，然后等着。在设置页上改好端口，发 `SIGUSR1` 让它接着走（`kill -USR1 <pid>` 或 `docker kill --signal=USR1 <容器>`）；不要重启，重启后 NAT 可能另挑一个端口。要让脚本代劳，用 `--nat-notify-command=PATH`：洞打好之后执行 `PATH <公网 IP> <公网端口>` 并等它结束。运行中映射变了，或者守着它的任务没了，客户端就收尾退出：新的地址要重新启动才登记得上。`--enable-h3` 与 `--nat-punch` 同用时不起作用（只告警）：洞里只进得来 TCP。
+公网端口怎么登记到设置页上，有三条路：
+
+- **客户端自己改**：环境变量里给了网站的账号（`HATH_IPB_MEMBER_ID`、`HATH_IPB_PASS_HASH`）时。打洞之前先读一遍设置页，读不到（网站连不上、不认这两个 cookie、页面上没有这个客户端的表单）就说明缘故退出：这时洞还没打、也没登录，什么都没动。洞打好之后、登录之前再读一遍：端口已经对了就不动；不对就把整张表单原样交回去，只换端口，再读一遍确认。端口那一栏锁着（上一回没有好好退出，服务器还当客户端在线）时，先向服务器报一次下线（`client_stop`），隔 15 秒再试；总共试 4 回，还是不成就退出。有 `--proxy` 就经它访问网站。实现和它的依据见 [crates/hath-site/README.md](../../crates/hath-site/README.md)：写它时没有见过真实的设置页，认不准的表单它不提交。
+- **脚本改**：`--nat-notify-command=PATH`，洞打好之后执行 `PATH <公网 IP> <公网端口>` 并等它结束。
+- **人改**：见下。
+
+登录之后端口还是对不上时，客户端把该登记的端口醒目地打出来，然后等着。在设置页上改好端口，发 `SIGUSR1` 让它接着走（`kill -USR1 <pid>` 或 `docker kill --signal=USR1 <容器>`）；不要重启，重启后 NAT 可能另挑一个端口。运行中映射变了，或者守着它的任务没了，客户端就收尾退出：新的地址要重新启动才登记得上。`--enable-h3` 与 `--nat-punch` 同用时不起作用（只告警）：洞里只进得来 TCP。
 
 ## 正常运行
 
@@ -95,6 +102,7 @@
 | `src/bootstrap/storage.rs` | 目录、上次运行的残留、缓存的清点、放不放得下的检查 |
 | `src/bootstrap/listener.rs` | 监听；答 HTTP/3 时同号的 UDP 端口 |
 | `src/bootstrap/nat.rs` | NAT 穿透在启动流程里的那一段，以及 `--nat-probe` |
+| `src/bootstrap/site.rs` | 网站的账号从哪里来；打洞前后读、改设置页上的端口 |
 | `src/bootstrap/descriptors.rs`、`signals.rs`、`survive.rs` | 描述符上限、信号、接住 panic |
 | `src/logging/mod.rs` | 控制台与日志文件 |
 | `src/upkeep/mod.rs` | 正常运行阶段的例行事务 |

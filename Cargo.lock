@@ -673,6 +673,7 @@ dependencies = [
  "hath-nat",
  "hath-protocol",
  "hath-rpc",
+ "hath-site",
  "parking_lot",
  "rustix",
  "socket2",

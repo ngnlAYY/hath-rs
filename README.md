@@ -4,7 +4,7 @@
 
 - **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。
 - **兼容**：命令行沿用官方客户端的写法（`--key=value`），为 hath-rust 写的命令行原样可用；缓存目录的布局、`client_login` 文件和日志文件的名字都与官方客户端相同。
-- **官方客户端之外**：条件请求与范围请求、HTTP/3（实验性）、后量子密钥交换 X25519MLKEM768 与证书压缩、给 Prometheus 的 `/metrics`、不靠中转服务器的 NAT 穿透（打洞、NAT-PMP、UPnP）、本机自己定的连接数与上行限制、TOML 配置文件、绑定网卡与 DSCP 标记。
+- **官方客户端之外**：条件请求与范围请求、HTTP/3（实验性）、后量子密钥交换 X25519MLKEM768 与证书压缩、给 Prometheus 的 `/metrics`、不靠中转服务器的 NAT 穿透（打洞、NAT-PMP、UPnP；打洞之后可以自己把 H@H 设置页上的端口改过来）、本机自己定的连接数与上行限制、TOML 配置文件、绑定网卡与 DSCP 标记。
 - **平台**：只在 Linux x86_64 上构建和验证过；发布构建的程序动态链接 glibc，要 2.28 或更新的（RHEL 8、Debian 10 那一代起）；只走 IPv4。
 
 ## 从哪里开始
@@ -14,7 +14,7 @@
 | 把客户端跑起来 | 下面的[运行](#运行)；选项的全表是 `hath-rs --help` |
 | 写配置文件 | [ops/config/examples/hath-rs.toml](ops/config/examples/hath-rs.toml) |
 | 用 Docker 部署，停止客户端 | 下面的[运行](#运行)、[ops/README.md](ops/README.md) |
-| 在 NAT 后面运行 | [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)、[crates/hath-nat/README.md](crates/hath-nat/README.md) |
+| 在 NAT 后面运行 | [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)、[crates/hath-nat/README.md](crates/hath-nat/README.md)、[crates/hath-site/README.md](crates/hath-site/README.md) |
 | 了解启动流程、信号和磁盘上的文件 | [apps/hath-rs/README.md](apps/hath-rs/README.md) |
 | 了解某一块怎么实现 | 下面[仓库结构](#仓库结构)里各 crate 的 README |
 | 改代码 | 下面的[常用命令](#常用命令)与[开发约定](#开发约定) |
@@ -37,7 +37,7 @@ mise run build               # 发布构建，产物是 target/x86_64-unknown-li
 target/x86_64-unknown-linux-gnu/release/hath-rs
 ```
 
-客户端 ID 和密钥也可以经环境变量 `HATH_CLIENT_ID`、`HATH_CLIENT_KEY` 给；没有终端时（容器、systemd）只能这样给，或者事先放好 `client_login`。五个目录（`data`、`cache`、`tmp`、`download`、`log`）默认都相对于启动时的工作目录。
+客户端 ID 和密钥也可以经环境变量 `HATH_CLIENT_ID`、`HATH_CLIENT_KEY` 给；没有终端时（容器、systemd）只能这样给，或者事先放好 `client_login`。用 `--nat-punch` 而想让客户端自己把 H@H 设置页上的端口改过来，再经 `HATH_IPB_MEMBER_ID`、`HATH_IPB_PASS_HASH` 给网站账号的两个 cookie，见 [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)。五个目录（`data`、`cache`、`tmp`、`download`、`log`）默认都相对于启动时的工作目录。
 
 镜像：
 
@@ -100,7 +100,7 @@ cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 - 源码布局：`src/` 根下只有 `lib.rs` 或 `main.rs`，其余按职责分目录、以 `mod.rs` 为入口；每个源文件第一行是 `//!` 写的职责说明；一个文件里的生产代码不超过 600 行，`mod.rs` 不超过 500 行。
 - 注释用中文；日志和帮助文本是给用户看的，用英文。
 - 必须与官方客户端逐字节一致的那些（文件标识、签名、设置、请求的去向）由 [crates/hath-protocol/README.md](crates/hath-protocol/README.md) 的对照测试守着。
-- 测试只同本机回环上的假服务器、假路由器、假 STUN 服务器说话：不连真实的 H@H 服务器，不动真实的路由器。
+- 测试只同本机回环上的假服务器、假路由器、假 STUN 服务器、假网站说话：不连真实的 H@H 服务器和网站，不动真实的路由器。
 
 ## CI
 

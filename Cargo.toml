@@ -23,6 +23,7 @@ hath-metrics = { path = "crates/hath-metrics" }
 hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
 hath-rpc = { path = "crates/hath-rpc" }
+hath-site = { path = "crates/hath-site" }
 hath-throttle = { path = "crates/hath-throttle" }
 
 # 只用它算 SHA-1；TLS 那边的密码学也是它（见 rustls）。在没有 SHA 指令的 CPU 上它比纯 Rust 的 sha1

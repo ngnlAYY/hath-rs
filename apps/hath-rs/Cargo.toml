@@ -18,6 +18,7 @@ hath-metrics.workspace = true
 hath-nat.workspace = true
 hath-protocol.workspace = true
 hath-rpc.workspace = true
+hath-site.workspace = true
 parking_lot.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["net", "process", "signal", "sync", "time"] }
