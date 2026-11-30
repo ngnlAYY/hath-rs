@@ -123,11 +123,12 @@ NAT traversal:
                              this machine, say which of the options above can
                              be used, and exit. It only looks: the router is
                              asked whether it forwards ports and what its outer
-                             address is, and two STUN servers what address they
-                             see. Nothing is changed on the router, and the
-                             client does not log in. Goes by --host,
-                             --interface and --nat-stun-servers. Only on the
-                             command line
+                             address is, two STUN servers what address they
+                             see, and e-hentai.org for a page, as --nat-punch
+                             has to reach it. Nothing is changed on the router,
+                             and the client does not log in. Goes by --host,
+                             --interface, --proxy and --nat-stun-servers. Only
+                             on the command line
 
 Cache:
   --verify-cache             Check the SHA-1 of every cached file before the

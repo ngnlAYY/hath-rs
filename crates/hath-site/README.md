@@ -2,7 +2,7 @@
 
 [README.md](../../README.md) · [apps/hath-rs/README.md](../../apps/hath-rs/README.md#nat-穿透) · [crates/hath-fetch/README.md](../hath-fetch/README.md) · [crates/hath-nat/README.md](../hath-nat/README.md)
 
-E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个。打洞穿过 NAT 时公网端口由 NAT 挑，服务器却只照设置页上登记的那个端口来连；RPC 里没有改它的动作，只能像浏览器那样把设置页的表单交回去。另有一个不带 cookie 的检测，看网站够不够得着：没给账号的时候，打洞之前靠它。官方客户端和 hath-rust 都没有这一块。内部只依赖 `hath-fetch`。
+E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个。打洞穿过 NAT 时公网端口由 NAT 挑，服务器却只照设置页上登记的那个端口来连；RPC 里没有改它的动作，只能像浏览器那样把设置页的表单交回去。另有一个不带 cookie 的检测，看网站够不够得着：没给账号的时候，打洞之前靠它，`--nat-probe` 也靠它。官方客户端和 hath-rust 都没有这一块。内部只依赖 `hath-fetch`。
 
 ## 接口
 

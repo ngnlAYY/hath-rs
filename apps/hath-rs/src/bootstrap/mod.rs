@@ -123,8 +123,7 @@ async fn run_client(
         return Err(format!("--interface={interface} cannot be used: {error}").into());
     }
     if options.nat_probe {
-        nat::probe(&options).await;
-        return Ok(());
+        return nat::probe(&options).await;
     }
     storage::create_directories(&options)?;
     // 占着这几个目录，直到退出

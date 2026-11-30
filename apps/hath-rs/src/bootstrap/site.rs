@@ -45,8 +45,13 @@ impl Site {
                 rpc: rpc.clone(),
                 pause: PAUSE,
             }),
-            None => Self::Anonymous { fetcher: fetcher.clone(), site: SITE.to_owned() },
+            None => Self::anonymous(fetcher.clone()),
         })
+    }
+
+    /// 没有账号时的网站：只看它够不够得着。
+    pub(super) fn anonymous(fetcher: Arc<Fetcher>) -> Self {
+        Self::Anonymous { fetcher, site: SITE.to_owned() }
     }
 
     /// 打洞之前先看一眼：网站够不着的话，NAT 挑的端口登记不上，洞打了、登录了也是白费，不如

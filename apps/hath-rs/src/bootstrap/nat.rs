@@ -1,13 +1,15 @@
 //! 内置的 NAT 穿透在启动流程里的那一段：先看网站够不够得着，打洞，把公网地址告诉用户或者用户
 //! 的脚本，给了网站的账号就自己把它登记到设置页上，再等服务器那边登记的端口与公网端口对上；
-//! 以及请路由器转发端口。还有不启动、只把网络看一遍的那一种跑法。
+//! 以及请路由器转发端口。还有不启动、只把网络和网站看一遍的那一种跑法。
 
 use std::error::Error;
 use std::iter;
 use std::net::SocketAddrV4;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 
+use hath_fetch::Fetcher;
 use hath_nat::{Forward, ForwardConfig, Hole, HoleConfig, Protocol, survey};
 use hath_protocol::settings::Settings;
 use hath_rpc::RpcClient;
@@ -122,12 +124,28 @@ impl Mapping {
     }
 }
 
-/// 把这台机器的网络看一遍，说出外面的连接有哪几条路进得来。只看不改。说出来的那一页打在标准
-/// 输出上，不进日志：要的就是它。
-pub(super) async fn probe(options: &Options) {
+/// 把这台机器的网络看一遍，说出外面的连接有哪几条路进得来；再照打洞之前的办法看一眼网站够不够
+/// 得着。只看不改。说出来的那一页打在标准输出上，不进日志：要的就是它。
+pub(super) async fn probe(options: &Options) -> Result<(), Box<dyn Error>> {
     info!("Looking at the network. This takes a few seconds, and changes nothing on the router...");
+    let fetcher = Fetcher::new(options.image_proxy().as_deref(), options.local())?;
+    let site = Site::anonymous(Arc::new(fetcher));
     // 端口用不着：只问路由器肯不肯转，不叫它转哪一个
-    print!("{}", survey(&options.forward(Protocol::Tcp, 0), &options.hole()).await);
+    let (forward, hole) = (options.forward(Protocol::Tcp, 0), options.hole());
+    let reached = async { site.reach().await.map_err(|error| error.to_string()) };
+    let (network, reached) = tokio::join!(survey(&forward, &hole), reached);
+    print!("{network}{}", site_line(reached));
+    Ok(())
+}
+
+/// 探测结果里说网站的那一行：正式启动时，打洞之前要过的就是这一关。
+fn site_line(reached: Result<(), String>) -> String {
+    match reached {
+        Ok(()) => "e-hentai.org can be reached from here. --nat-punch needs that: the client checks it before it punches the hole.\n".to_owned(),
+        Err(failure) => {
+            format!("With --nat-punch the client would stop before it punches the hole: {failure}\n")
+        }
+    }
 }
 
 /// 请路由器把它 WAN 口上的 port 转给本机的同一个端口：TCP 的，http3 的话还有 UDP 的。返回的
@@ -175,5 +193,21 @@ async fn run(command: &Path, public: SocketAddrV4) {
         Ok(status) if status.success() => {}
         Ok(status) => warn!("{command_line} failed: {status}"),
         Err(error) => warn!("Could not run {}: {error}", command.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_says_whether_the_site_stands_in_the_way_of_punching() {
+        let line = site_line(Ok(()));
+        assert!(line.starts_with("e-hentai.org can be reached from here."), "{line}");
+        assert!(line.ends_with('\n'), "{line}");
+
+        let line = site_line(Err("Could not reach e-hentai.org: no route.".to_owned()));
+        assert!(line.starts_with("With --nat-punch the client would stop"), "{line}");
+        assert!(line.ends_with("Could not reach e-hentai.org: no route.\n"), "{line}");
     }
 }
