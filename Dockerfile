@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # 两个阶段用同一个基础镜像。程序是静态链接的，运行阶段换成别的基础镜像也起得来；留着 Debian 是
-# 为了那里有建用户、建目录的工具，进容器里看的时候也有 shell。
-FROM debian:bookworm-slim AS base
+# 为了那里有建用户、建目录的工具，进容器里看的时候也有 shell。嵌进程序的 glibc 是构建阶段这一版
+# Debian 的：要用上它的修复，得拉新的基础镜像（docker build --pull）重新构建。
+FROM debian:trixie-slim AS base
 
 # 构建。工具链的版本和构建命令都不写在这里：mise 按仓库里的 mise.toml、mise.lock 和
 # rust-toolchain.toml 装好工具链，再执行 build 任务。mise 自己也固定在一版上：同一份源码
