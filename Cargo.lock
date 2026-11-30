@@ -564,6 +564,7 @@ dependencies = [
  "base64",
  "bytes",
  "hath-protocol",
+ "hath-resolve",
  "hyper",
  "hyper-util",
  "rcgen",
@@ -634,6 +635,7 @@ name = "hath-nat"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "hath-resolve",
  "tokio",
  "tracing",
 ]
@@ -645,6 +647,14 @@ dependencies = [
  "aws-lc-rs",
  "hex",
  "subtle",
+]
+
+[[package]]
+name = "hath-resolve"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "tokio",
 ]
 
 [[package]]

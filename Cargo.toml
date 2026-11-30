@@ -22,6 +22,7 @@ hath-http = { path = "crates/hath-http" }
 hath-metrics = { path = "crates/hath-metrics" }
 hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
+hath-resolve = { path = "crates/hath-resolve" }
 hath-rpc = { path = "crates/hath-rpc" }
 hath-site = { path = "crates/hath-site" }
 hath-throttle = { path = "crates/hath-throttle" }

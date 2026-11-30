@@ -1,0 +1,16 @@
+[package]
+name = "hath-resolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Host names to IPv4 addresses by the system's hosts file and DNS servers, without the C library"
+
+[dependencies]
+fastrand.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "time"] }
+
+[lints]
+# 照工作区统一的 lint 来，不在单个包里放宽。
+workspace = true

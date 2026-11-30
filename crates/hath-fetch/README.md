@@ -2,7 +2,7 @@
 
 [README.md](../../README.md) · [crates/hath-rpc/README.md](../hath-rpc/README.md) · [crates/hath-http/README.md](../hath-http/README.md) · [crates/hath-gallery/README.md](../hath-gallery/README.md) · [crates/hath-site/README.md](../hath-site/README.md)
 
-向外发起的 HTTP 请求：上游的图片服务器、别的客户端的测速数据、画廊里的文件、RPC，还有网站上的网页。各处共用一个 `Fetcher`：TLS 的配置、代理和本地地址的设定都在它身上。内部只依赖 `hath-protocol`（`User-Agent` 里的版本号）。
+向外发起的 HTTP 请求：上游的图片服务器、别的客户端的测速数据、画廊里的文件、RPC，还有网站上的网页。各处共用一个 `Fetcher`：TLS 的配置、代理和本地地址的设定都在它身上。内部只依赖 `hath-protocol`（`User-Agent` 里的版本号）和 `hath-resolve`（把主机名解析成地址）。
 
 ## 接口
 

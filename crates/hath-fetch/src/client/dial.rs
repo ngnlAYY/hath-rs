@@ -1,9 +1,10 @@
 //! 建一条出门的 TCP 连接：解析名字，打上标记，连上。H@H 只走 IPv4，这里也一样。
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
-use tokio::net::{TcpSocket, TcpStream, lookup_host};
+use hath_resolve::lookup;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// 出门的连接在本机的这一头。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,11 +20,8 @@ pub struct Local {
 /// 连到 host:port。名字有几个 IPv4 地址就挨个试，直到连上一个。
 pub(crate) async fn dial(host: &str, port: u16, local: Local) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
-    for address in lookup_host((host, port)).await? {
-        let SocketAddr::V4(address) = address else {
-            continue;
-        };
-        match connect(address, local).await {
+    for address in lookup(host).await? {
+        match connect(SocketAddrV4::new(address, port), local).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,
         }
@@ -78,7 +76,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_is_reached_at_its_ipv4_address_and_no_other() {
-        // localhost 多半先解析出 ::1，那个地址不去
+        // localhost 名下还有 ::1，那个地址不去
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let stream = dial("localhost", port, Local::default()).await.unwrap();

@@ -4,7 +4,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use tokio::net::{TcpListener, TcpSocket, TcpStream, lookup_host};
+use hath_resolve::lookup;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 use crate::origin;
@@ -83,14 +84,21 @@ fn made_up(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
-/// 映射是 IPv4 上的事，所以只要 IPv4 地址。
+/// target 的地址：“主机”或者“主机:端口”，没写端口时用 default_port。映射是 IPv4 上的事，所以
+/// 只要 IPv4 地址。
 async fn resolve(target: &str, default_port: u16) -> io::Result<SocketAddr> {
-    let found = if target.contains(':') {
-        lookup_host(target).await?.find(SocketAddr::is_ipv4)
-    } else {
-        lookup_host((target, default_port)).await?.find(SocketAddr::is_ipv4)
+    let (host, port) = match target.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().map_err(|_| invalid_port())?),
+        None => (target, default_port),
     };
-    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address"))
+    let found = lookup(host).await?.into_iter().next();
+    found
+        .map(|address| SocketAddr::from((address, port)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address"))
+}
+
+fn invalid_port() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid port value")
 }
 
 #[cfg(test)]
@@ -105,6 +113,16 @@ mod tests {
         for ip in ["198.17.255.255", "198.20.0.0", "192.168.18.1", "127.0.0.1", "::1"] {
             assert!(!made_up(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_target_carries_its_own_port_or_gets_the_usual_one() {
+        let at = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        assert_eq!(resolve("192.0.2.1", 3478).await.unwrap(), at(3478));
+        assert_eq!(resolve("192.0.2.1:19302", 3478).await.unwrap(), at(19302));
+
+        let error = resolve("192.0.2.1:stun", 3478).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

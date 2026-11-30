@@ -57,7 +57,7 @@ docker run --detach --name hath --stop-timeout 60 \
 | 路径 | 内容 |
 | --- | --- |
 | `apps/` | 两个可执行程序 |
-| `crates/` | 十个库 crate，见下表 |
+| `crates/` | 十一个库 crate，见下表 |
 | `ops/` | 运维说明与配置示例 |
 | `Dockerfile`、`.dockerignore` | 镜像：构建阶段执行 `mise run build`，运行阶段只有程序本身 |
 | `.github/workflows/ci.yml` | CI |
@@ -70,8 +70,9 @@ docker run --detach --name hath --stop-timeout 60 \
 | [crates/hath-protocol/README.md](crates/hath-protocol/README.md) | 协议里不涉及 I/O 的部分：文件标识、签名、设置、入站请求和 RPC 答复的解析 | — |
 | [crates/hath-throttle/README.md](crates/hath-throttle/README.md) | 限速：几路传输共用的一个漏桶 | — |
 | [crates/hath-metrics/README.md](crates/hath-metrics/README.md) | 运行中的各种读数，按 OpenMetrics 的格式给出去 | — |
-| [crates/hath-nat/README.md](crates/hath-nat/README.md) | 不靠中转服务器，让 NAT 后面的机器接受公网连进来的连接：打洞、NAT-PMP、UPnP | — |
-| [crates/hath-fetch/README.md](crates/hath-fetch/README.md) | 向外发起的 HTTP 请求 | `hath-protocol` |
+| [crates/hath-resolve/README.md](crates/hath-resolve/README.md) | 把主机名解析成 IPv4 地址：照 `/etc/hosts` 和 `/etc/resolv.conf`，不经 C 库 | — |
+| [crates/hath-nat/README.md](crates/hath-nat/README.md) | 不靠中转服务器，让 NAT 后面的机器接受公网连进来的连接：打洞、NAT-PMP、UPnP | `hath-resolve` |
+| [crates/hath-fetch/README.md](crates/hath-fetch/README.md) | 向外发起的 HTTP 请求 | `hath-protocol`、`hath-resolve` |
 | [crates/hath-cache/README.md](crates/hath-cache/README.md) | 磁盘上的文件缓存 | `hath-protocol` |
 | [crates/hath-rpc/README.md](crates/hath-rpc/README.md) | 与 H@H 服务器之间的 RPC | `hath-fetch`、`hath-protocol` |
 | [crates/hath-site/README.md](crates/hath-site/README.md) | E-Hentai 网站上本客户端的 H@H 设置页：读出上面登记的端口，把它改成另一个；看网站够不够得着 | `hath-fetch` |

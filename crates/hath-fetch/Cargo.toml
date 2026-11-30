@@ -11,6 +11,7 @@ description = "Outgoing HTTP requests of the Hentai@Home client"
 base64.workspace = true
 bytes.workspace = true
 hath-protocol.workspace = true
+hath-resolve.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 rustls.workspace = true

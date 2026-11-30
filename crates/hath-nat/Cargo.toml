@@ -9,6 +9,7 @@ description = "Incoming TCP connections behind a NAT without a relay: hole punch
 
 [dependencies]
 fastrand.workspace = true
+hath-resolve.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tracing.workspace = true
 

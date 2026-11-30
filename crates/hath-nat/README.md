@@ -7,7 +7,7 @@
 - **打洞**（`Hole`），对付完全锥形的 NAT（NAT1）。做法与 Natter 相同：在同一个本地端口上既监听又向外连。向外的那条连接让 NAT 建立映射，完全锥形的 NAT 会把发到映射地址的连接不问来源地转进来；那条连接活着，映射就一直在。映射出来的公网地址向 STUN 服务器打听。
 - **请路由器转发端口**（`Forward`），用 NAT-PMP 或者 UPnP。路由器自己有公网地址时，单靠它就够了；路由器外面还隔着运营商的 NAT 时，洞打在外面那一层上，转发让自家的路由器放行从洞里进来的连接。
 
-本 crate 不知道 H@H 的任何事：不依赖内部 crate，只用 tokio。NAT-PMP、UPnP、STUN 都只实现了用得到的那一点，只走 IPv4。选项怎样接到这里、启动时什么时候打洞和转发，见 [apps/hath-rs/README.md#nat-穿透](../../apps/hath-rs/README.md#nat-穿透)。
+本 crate 不知道 H@H 的任何事：内部只依赖 `hath-resolve`（把服务器的名字解析成地址），此外只用 tokio。NAT-PMP、UPnP、STUN 都只实现了用得到的那一点，只走 IPv4。选项怎样接到这里、启动时什么时候打洞和转发，见 [apps/hath-rs/README.md#nat-穿透](../../apps/hath-rs/README.md#nat-穿透)。
 
 ## 接口
 
