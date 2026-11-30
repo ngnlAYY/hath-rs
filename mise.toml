@@ -63,9 +63,10 @@ description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/
 # glibc，拿到别的 x86_64 的 Linux 上就能用。实测它花的 CPU 同动态链接的没有差别，程序大 1.2 MB。
 # 链接时要有 glibc 的静态库：Debian、Ubuntu 的 libc6-dev 里就有，Fedora 那一系要另装 glibc-static。
 # 静态链接的 glibc 有一样做不好：它的域名解析（getaddrinfo）要到运行时去加载机器上的 glibc。所以
-# 域名解析不经它，见 crates/hath-resolve 和 clippy.toml。链接器仍然会为 getaddrinfo 告警一回：引用它
+# 域名解析不经它，见 crates/hath-resolve 和 clippy.toml。getaddrinfo 的代码仍然链在产物里：引用它
 # 的是 quinn-udp 里拿写死的地址（"[::]:0"）绑定套接字的那两处，std 给字符串地址留着解析名字的那
-# 一支，写死的地址走不到那里。
+# 一支，写死的地址走不到那里。经 GNU ld 链接时还会看到它为 getaddrinfo、getpwuid_r 告警：那是冲着
+# std 的目标文件说的，不看这些函数最后留没留在产物里；rustc 自带的 lld（默认的链接器）不告警。
 #
 # 两遍构建除了 -Cprofile-* 之外要一模一样（同一个包，同一个 --target），剖面里的函数才对得上号：
 # cargo 给各个 crate 的符号加的哈希不看 rustflags，别的都看。对没对上，最后一步会核对。
