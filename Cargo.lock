@@ -684,6 +684,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hath-site"
+version = "0.1.0"
+dependencies = [
+ "hath-fetch",
+ "tokio",
+]
+
+[[package]]
 name = "hath-throttle"
 version = "0.1.0"
 dependencies = [
