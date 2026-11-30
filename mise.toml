@@ -76,7 +76,7 @@ description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/
 #
 # 两遍构建除了 rustflags 之外要一模一样（同一个包，同一个 --target，都经 cargo zigbuild，同样的
 # profile 设置），剖面里的函数才对得上号：cargo 给各个 crate 的符号加的哈希不看 rustflags，别的
-# 都看，cargo zigbuild 在背后给 cargo 打开的设置也在里面。
+# 都看，cargo zigbuild 在背后给 cargo 打开的设置也在里面。对没对上，最后一步会核对。
 # rustflags 经 CARGO_ENCODED_RUSTFLAGS 给：参数之间用 \037 这个字符隔开，路径里有空格也不怕；
 # 它还盖过环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
 env = { PGO = "{{config_root}}/target/pgo", TRIPLE = "x86_64-unknown-linux-gnu", GLIBC = "2.28", CARGO_PROFILE_RELEASE_STRIP = "none" }
@@ -90,4 +90,16 @@ run = [
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata" merge --output "$PGO/hath-rs.profdata" "$PGO/raw"',
     'CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PGO/hath-rs.profdata" cargo zigbuild --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE.$GLIBC"',
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-strip" --strip-debug "target/$TRIPLE/release/hath-rs"',
+    # 核对剖面对上了号。两遍构建在 cargo 眼里只要有一处不一样，各个 crate 的符号哈希就变了，剖面
+    # 一个函数也对不上，构建却照样成功，只是产物白白慢了。hath-rs 依赖着所有别的 crate，哪一个的
+    # 哈希变了它的都跟着变，所以只比它的：剖面里记的，和产物的符号表里的。
+    '''
+tools="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin"
+profiled=$("$tools/llvm-profdata" show --all-functions "$PGO/hath-rs.profdata" | grep -o "Cs[0-9A-Za-z]*_7hath_rs" | sort -u)
+built=$("$tools/llvm-nm" "target/$TRIPLE/release/hath-rs" | grep -o "Cs[0-9A-Za-z]*_7hath_rs" | sort -u)
+if [ -z "$profiled" ] || [ "$profiled" != "$built" ]; then
+    echo "剖面里 hath-rs 的符号哈希是 '$profiled'，产物里是 '$built'：两遍构建在 cargo 眼里不一样，剖面没有用上" >&2
+    exit 1
+fi
+''',
 ]
