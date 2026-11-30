@@ -16,8 +16,8 @@ use bytes::Bytes;
 use hath_protocol::CLIENT_VERSION;
 use hyper::body::Body;
 use hyper::client::conn::http1;
-use hyper::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, LOCATION, USER_AGENT};
-use hyper::{Request, Response, StatusCode, Uri};
+use hyper::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, USER_AGENT};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
@@ -39,6 +39,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 对方让去别处取的话，最多跟这么多次；官方客户端用的是 Java 的默认值，也是这个数。
 const MAX_REDIRECTS: usize = 20;
 
+/// 一页网页最多读这么多字节。
+const MAX_PAGE: usize = 1 << 20;
+
 /// 一次请求没有成功的原因。地址里往往带着签名，所以这里面从不写地址。
 #[derive(Debug)]
 pub struct FetchError {
@@ -56,6 +59,12 @@ impl FetchError {
     /// 建连接的时候出的岔子。
     fn while_connecting(error: io::Error) -> Self {
         Self { unreached: true, ..Self::from(error) }
+    }
+
+    /// 对方答复了，但不是成功。
+    fn refused(status: StatusCode) -> Self {
+        let reason = format!("the remote host answered {status}");
+        Self { status: Some(status.as_u16()), ..Self::new(reason) }
     }
 
     /// 对方用来拒绝这次请求的 HTTP 状态码；因为别的缘故没成时是 None。
@@ -137,10 +146,12 @@ impl Target {
         Some(Self { uri, secure, host, port })
     }
 
-    /// 到这里去取的请求。absolute 表示请求行里写完整的地址：经 HTTP 代理取明文地址时要这样。
+    /// 到这里去的请求：form 是 None 时是 GET，不然把它当作表单 POST 过去。absolute 表示请求行里
+    /// 写完整的地址：经 HTTP 代理取明文地址时要这样。
     fn request(
         &self,
         headers: &[(&str, &str)],
+        form: Option<&str>,
         absolute: bool,
     ) -> Result<Request<String>, FetchError> {
         // 端口是这种协议惯用的那个时不写，与官方客户端一样
@@ -153,15 +164,20 @@ impl Target {
             Some(path) => path.as_str().to_owned(),
             None => "/".to_owned(),
         };
-        let mut request = Request::get(target)
+        let mut request = Request::builder()
+            .method(if form.is_some() { Method::POST } else { Method::GET })
+            .uri(target)
             .header(HOST, host)
             .header(USER_AGENT, format!("Hentai@Home {CLIENT_VERSION}"))
             .header(ACCEPT, "*/*")
             .header(CONNECTION, "close");
+        if form.is_some() {
+            request = request.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        }
         for &(name, value) in headers {
             request = request.header(name, value);
         }
-        Ok(request.body(String::new())?)
+        Ok(request.body(form.unwrap_or_default().to_owned())?)
     }
 
     /// 对方要是让去别处取，返回那个地方。与官方客户端一样，换了协议的不跟。
@@ -259,41 +275,79 @@ impl Fetcher {
         let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
         let mut target = Target::parse(url)?;
         for _ in 0..=MAX_REDIRECTS {
-            let (response, driver) = loop {
-                let exchange = self.exchange(&target, headers, proxy, limits.stall);
-                let exchanged = timeout_at(deadline, exchange)
-                    .await
-                    .map_err(|_| FetchError::new("the request took too long"))?;
-                match exchanged {
-                    Err(error) if error.unreached && proxy.take().is_some() => {
-                        warn!(
-                            "Could not connect through the proxy ({error}); connecting directly."
-                        );
-                    }
-                    exchanged => break exchanged?,
-                }
-            };
+            let (response, driver) =
+                self.answer(&target, headers, None, &mut proxy, limits.stall, deadline).await?;
             if let Some(next) = target.redirected(&response) {
                 target = next;
                 continue;
             }
-            let status = response.status();
-            if !status.is_success() {
-                let reason = format!("the remote host answered {status}");
-                return Err(FetchError {
-                    status: Some(status.as_u16()),
-                    ..FetchError::new(reason)
-                });
+            if !response.status().is_success() {
+                return Err(FetchError::refused(response.status()));
             }
             let length = response
                 .headers()
                 .get(CONTENT_LENGTH)
                 .and_then(|length| length.to_str().ok()?.parse().ok())
                 .ok_or_else(|| FetchError::new("the remote host did not send Content-Length"))?;
-            let body = response.into_body();
-            return Ok(Incoming { body, length, deadline, stall: limits.stall, _driver: driver });
+            let body = Payload::of(response, driver, limits.stall, deadline);
+            return Ok(Incoming { length, body });
         }
         Err(FetchError::new("the remote host redirected too many times"))
+    }
+
+    /// 取一页网页：form 不是 None 时把它当作表单 POST 过去。返回对方答复的那一页。
+    ///
+    /// 同 get 有三处不一样。网页多半不声明长度，这里照收，只是最多读 1 MiB。对方让去别处的话
+    /// 不跟，当作拒绝：headers 里可以有登录用的 cookie，不能带到别处去。读回来的当作 UTF-8。
+    pub async fn page(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        form: Option<&str>,
+        limits: Limits,
+        via_proxy: bool,
+    ) -> Result<String, FetchError> {
+        let deadline = Instant::now() + limits.total;
+        let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
+        let target = Target::parse(url)?;
+        let (response, driver) =
+            self.answer(&target, headers, form, &mut proxy, limits.stall, deadline).await?;
+        if !response.status().is_success() {
+            return Err(FetchError::refused(response.status()));
+        }
+        let mut body = Payload::of(response, driver, limits.stall, deadline);
+        let mut page = Vec::new();
+        while let Some(chunk) = body.chunk().await? {
+            if page.len() + chunk.len() > MAX_PAGE {
+                return Err(FetchError::new("the page is too large"));
+            }
+            page.extend_from_slice(&chunk);
+        }
+        Ok(String::from_utf8_lossy(&page).into_owned())
+    }
+
+    /// 发出请求，等对方的响应头，最晚等到 deadline。经代理连不上就直接去，proxy 也从此空着。
+    async fn answer(
+        &self,
+        target: &Target,
+        headers: &[(&str, &str)],
+        form: Option<&str>,
+        proxy: &mut Option<&Proxy>,
+        stall: Duration,
+        deadline: Instant,
+    ) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError> {
+        loop {
+            let exchange = self.exchange(target, headers, form, *proxy, stall);
+            let exchanged = timeout_at(deadline, exchange)
+                .await
+                .map_err(|_| FetchError::new("the request took too long"))?;
+            match exchanged {
+                Err(error) if error.unreached && proxy.take().is_some() => {
+                    warn!("Could not connect through the proxy ({error}); connecting directly.");
+                }
+                exchanged => return exchanged,
+            }
+        }
     }
 
     /// 建一条连接，发出请求，等对方的响应头。
@@ -301,6 +355,7 @@ impl Fetcher {
         &self,
         target: &Target,
         headers: &[(&str, &str)],
+        form: Option<&str>,
         proxy: Option<&Proxy>,
         stall: Duration,
     ) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError> {
@@ -311,7 +366,7 @@ impl Fetcher {
         if let Some(authorization) = &authorization {
             headers.push(("Proxy-Authorization", authorization));
         }
-        let request = target.request(&headers, forwarder.is_some())?;
+        let request = target.request(&headers, form, forwarder.is_some())?;
         if !target.secure {
             let stream = within(CONNECT_TIMEOUT, self.reach(target, proxy)).await?;
             return converse(stream, request, stall).await;
@@ -374,11 +429,8 @@ where
 
 /// 一个正在到来的响应。
 pub struct Incoming {
-    body: hyper::body::Incoming,
     length: u64,
-    deadline: Instant,
-    stall: Duration,
-    _driver: Driver,
+    body: Payload,
 }
 
 impl Incoming {
@@ -389,6 +441,30 @@ impl Incoming {
 
     /// 正文的下一块；None 表示正文结束。
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
+        self.body.chunk().await
+    }
+}
+
+/// 正在到来的正文，和等它的两个时限。
+struct Payload {
+    body: hyper::body::Incoming,
+    deadline: Instant,
+    stall: Duration,
+    _driver: Driver,
+}
+
+impl Payload {
+    fn of(
+        response: Response<hyper::body::Incoming>,
+        driver: Driver,
+        stall: Duration,
+        deadline: Instant,
+    ) -> Self {
+        Self { body: response.into_body(), deadline, stall, _driver: driver }
+    }
+
+    /// 正文的下一块；None 表示正文结束。
+    async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
         loop {
             let patience = Instant::now() + self.stall;
             let (wait, reason) = if patience < self.deadline {
@@ -506,7 +582,7 @@ mod tests {
             ("https://files.example:443/x", "files.example"),
             ("http://files.example:443/x", "files.example:443"),
         ] {
-            let request = Target::parse(url).unwrap().request(&[], false).unwrap();
+            let request = Target::parse(url).unwrap().request(&[], None, false).unwrap();
             assert_eq!(request.headers()[HOST], host, "{url}");
         }
     }

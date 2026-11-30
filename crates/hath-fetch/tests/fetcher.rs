@@ -404,6 +404,100 @@ async fn a_host_that_refuses_is_not_asked_again_without_the_proxy() {
     assert!(requests.lock().unwrap().is_empty());
 }
 
+/// 一台假服务器：把请求的正文也读完（照 Content-Length），记在请求头后面，再答复 response。
+async fn taking_bodies(response: String) -> (SocketAddr, Requests) {
+    let bodies = Requests::default();
+    let seen = bodies.clone();
+    let (address, _) = serve(move |head, mut socket| {
+        let (response, seen) = (response.clone(), seen.clone());
+        async move {
+            let length = head
+                .split("\r\nContent-Length: ")
+                .nth(1)
+                .map_or(0, |rest| rest.split("\r\n").next().unwrap().parse().unwrap());
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            seen.lock().unwrap().push(head + &String::from_utf8(body).unwrap());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    })
+    .await;
+    (address, bodies)
+}
+
+/// 不经代理，取 url 那一页；form 不是 None 时把它提交过去。
+async fn page(url: &str, form: Option<&str>) -> Result<String, FetchError> {
+    let fetcher = Fetcher::new(None, Local::default()).unwrap();
+    fetcher.page(url, &[("Cookie", "a=1; b=2")], form, LIMITS, true).await
+}
+
+#[tokio::test]
+async fn a_page_that_does_not_say_how_long_it_is_is_read_to_its_end() {
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                   5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    let (server, requests) = answering(|_| chunked.to_owned()).await;
+    assert_eq!(page(&format!("http://{server}/a?x=1"), None).await.unwrap(), "hello world");
+    let expected = format!(
+        "GET /a?x=1 HTTP/1.1\r\nHost: {server}\r\nUser-Agent: Hentai@Home 1.6.6\r\n\
+         Accept: */*\r\nConnection: close\r\nCookie: a=1; b=2\r\n\r\n"
+    );
+    assert_eq!(*requests.lock().unwrap(), [expected]);
+
+    // 发完就挂断、靠挂断表示结束的也一样
+    let (server, _) = answering(|_| "HTTP/1.1 200 OK\r\n\r\nhello".to_owned()).await;
+    assert_eq!(page(&format!("http://{server}/"), None).await.unwrap(), "hello");
+
+    // 声明了长度的自然也收
+    let (server, _) = answering(|_| ok("hello")).await;
+    assert_eq!(page(&format!("http://{server}/"), None).await.unwrap(), "hello");
+}
+
+#[tokio::test]
+async fn a_form_is_posted_as_the_body_with_its_type_and_length() {
+    let (server, requests) = taking_bodies(ok("taken")).await;
+
+    let answer = page(&format!("http://{server}/a?x=1"), Some("f_port=4443&f_name=a+b")).await;
+
+    assert_eq!(answer.unwrap(), "taken");
+    let expected = format!(
+        "POST /a?x=1 HTTP/1.1\r\nHost: {server}\r\nUser-Agent: Hentai@Home 1.6.6\r\n\
+         Accept: */*\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\n\
+         Cookie: a=1; b=2\r\nContent-Length: 22\r\n\r\nf_port=4443&f_name=a+b"
+    );
+    assert_eq!(*requests.lock().unwrap(), [expected]);
+}
+
+#[tokio::test]
+async fn a_page_that_sends_the_caller_elsewhere_is_not_followed() {
+    // 跟过去的话，cookie 就带到别处去了
+    let (server, requests) = answering(|_| moved("/login")).await;
+
+    let error = page(&format!("http://{server}/settings"), None).await.unwrap_err();
+
+    assert_eq!(error.status(), Some(302));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_page_that_is_refused_carries_its_status() {
+    let (server, _) =
+        answering(|_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned()).await;
+
+    let error = page(&format!("http://{server}/"), None).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "the remote host answered 403 Forbidden");
+    assert_eq!(error.status(), Some(403));
+}
+
+#[tokio::test]
+async fn a_page_that_is_too_large_is_given_up_on() {
+    let (server, _) = answering(|_| ok(&"x".repeat((1 << 20) + 1))).await;
+
+    let error = page(&format!("http://{server}/"), None).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "the page is too large");
+}
+
 #[test]
 fn a_proxy_address_that_makes_no_sense_is_refused() {
     let error = Fetcher::new(Some("ftp://127.0.0.1:21"), Local::default()).err().unwrap();
