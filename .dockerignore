@@ -6,3 +6,8 @@ target
 **/README.md
 # 本机的 mise 覆盖配置不进镜像的构建。
 mise.local.toml
+# 配置示例只有测试拿来对照，许可证和两份检查用的配置也不参与构建：镜像里只构建、不跑测试和检查。
+ops
+LICENSE
+clippy.toml
+rustfmt.toml
