@@ -84,6 +84,14 @@ codegen-units = 1
 strip = "debuginfo"
 # panic 的处理不写在这里，照默认的 unwind：主流程出了岔子要接得住，才能把该收的尾收完。
 
+[profile.train]
+# 只给训练程序（apps/hath-train）用，见 mise.toml 的 build 任务。它只管把插了桩的 hath-rs 练一遍，
+# 自己快不快量不出差别，所以不做链接时优化、分开来并行编译：实测全新构建它从 68 秒变成 51 秒，
+# 练一遍用的时间不变（9 秒多）。
+inherits = "release"
+lto = false
+codegen-units = 16
+
 [workspace.lints.cargo]
 # 没用到的依赖在编译时就拒绝：普通依赖在 check/clippy 时报告，开发依赖在编译测试时报告。
 unused_dependencies = "deny"

@@ -78,8 +78,8 @@ run = [
     # 插桩的构建。上一回训练留下的剖面不要。
     'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-generate=$PGO/raw" cargo build --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE" --target-dir "$PGO"',
     'rm -rf "${PGO:?}/raw"',
-    # 训练。只在本机回环上，用不着外面的网络。
-    'cargo run --locked --release -p hath-train --target-dir "$PGO" -- "$PGO/$TRIPLE/release/hath-rs"',
+    # 训练。只在本机回环上，用不着外面的网络。训练程序自己用不着优化到头（Cargo.toml 的 profile.train）。
+    'cargo run --locked --profile train -p hath-train --target-dir "$PGO" -- "$PGO/$TRIPLE/release/hath-rs"',
     # 合并剖面的 llvm-profdata 要同 rustc 的 LLVM 是一版：用工具链自带的（llvm-tools 组件）。
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata" merge --output "$PGO/hath-rs.profdata" "$PGO/raw"',
     'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-use=$PGO/hath-rs.profdata" cargo build --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE"',
