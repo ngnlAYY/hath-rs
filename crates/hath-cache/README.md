@@ -16,6 +16,7 @@
 | `Cache::resume(dir, settings, state_file)` | 同上，另外读回上次存下的清单：清点到哪个 static range，它里面的东西个数还对得上，就照清单算，不再一个一个地看 |
 | `Cache::open(dir, settings)` | 打开，并且清点完才返回 |
 | `scan(settings, workers)`、`scan_next(settings)` | 把还没清点的目录都清点完，同时做 `workers` 个；只清点下一个 |
+| `scan_following(current, workers)` | 同 `scan`，只是每清点一个目录之前问 `current` 要一次现在的设置：一边服务一边清点时用，服务器中途新分配的 static range 不会照着旧设置被清掉 |
 | `save(state_file)` | 把清单存盘；清点完之前清单不全，不存 |
 | `open_file(file)` | 打开一个文件准备发送，同时记下这次访问；它不在、或者大小不对时是 `None` |
 | `holds(file)`、`import(temp, file)`、`delete(file)` | 有没有这个文件（不算一次访问）；把校验过的临时文件收进来；删掉 |

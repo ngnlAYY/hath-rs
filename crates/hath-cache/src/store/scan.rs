@@ -1,6 +1,7 @@
 //! 清点：数缓存目录里的文件、算大小，删掉不该留的。一个 static range 目录一个目录地做，几个
 //! 目录可以同时做。
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirEntry, File};
 use std::io::{self, Read};
@@ -22,6 +23,17 @@ const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
 impl Cache {
     /// 把还没有清点的目录都清点完，同时做 workers 个目录。
     pub fn scan(&self, settings: &Settings, workers: usize) -> io::Result<()> {
+        self.scan_following(|| settings, workers)
+    }
+
+    /// 同 scan，只是设置不是定死的一份：每清点一个目录之前，问 current 要一次现在的。一边服务
+    /// 一边清点时用它：那要做很久，服务器中途新分配下来的 static range，目录里的文件不该照着
+    /// 开始时的设置当成不归本客户端负责的删掉。
+    pub fn scan_following<S: Borrow<Settings>>(
+        &self,
+        current: impl Fn() -> S + Sync,
+        workers: usize,
+    ) -> io::Result<()> {
         let queue: VecDeque<u16> = self.state.lock().unscanned.iter().copied().collect();
         let queue = Mutex::new(queue);
         let failure = Mutex::new(None);
@@ -30,7 +42,7 @@ impl Cache {
                 let Some(range) = queue.lock().pop_front() else {
                     return;
                 };
-                if let Err(error) = self.scan_range(range, settings) {
+                if let Err(error) = self.scan_range(range, current().borrow()) {
                     // 余下的目录也不必再看了
                     queue.lock().clear();
                     failure.lock().get_or_insert(error);

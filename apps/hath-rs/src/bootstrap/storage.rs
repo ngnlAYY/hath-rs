@@ -173,10 +173,15 @@ pub(super) async fn open_cache(
     }
     let cache = Arc::new(cache);
     let scanning = {
-        let cache = cache.clone();
+        let (cache, settings) = (cache.clone(), settings.clone());
         tokio::task::spawn_blocking(move || {
             // 上面已经清点完了的话，没有剩下的事
-            if foreground { Ok(()) } else { cache.scan(&snapshot, BACKGROUND_SCAN_WORKERS) }
+            if foreground {
+                return Ok(());
+            }
+            // 余下的要做很久，服务器中途会改设置：每个目录照清点到它时的设置来。抄一份出来用，
+            // 不占着锁清点
+            cache.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS)
         })
     };
     Ok((cache, scanning))

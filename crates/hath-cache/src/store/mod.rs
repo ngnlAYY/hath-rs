@@ -491,6 +491,32 @@ mod tests {
     }
 
     #[test]
+    fn a_range_assigned_while_scanning_keeps_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = store_in(dir.path(), 0x0a00, 1, DAY);
+        let late = store_in(dir.path(), 0x0a01, 1, DAY);
+        let (before, after) = (settings_for(&[ours]), settings_for(&[ours, late]));
+        let cache = Cache::new(dir.path(), &before).unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+
+        // 清点到第二个目录的时候，服务器已经把它那个 range 分配下来了
+        let current = || match asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+            0 => &before,
+            _ => &after,
+        };
+        cache.scan_following(current, 1).unwrap();
+
+        assert_eq!(cache.count(), 2);
+        assert!(late.local_path(dir.path()).exists());
+
+        // 照开始时的那一份设置清点到底的话，它是要被删掉的
+        let cache = Cache::new(dir.path(), &before).unwrap();
+        cache.scan(&before, 1).unwrap();
+        assert_eq!(cache.count(), 1);
+        assert!(!late.local_path(dir.path()).exists());
+    }
+
+    #[test]
     fn a_directory_that_has_been_scanned_is_not_counted_again() {
         let dir = tempfile::tempdir().unwrap();
         let file = store_in(dir.path(), 0x0a1b, 1, DAY);
