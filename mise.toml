@@ -1,6 +1,6 @@
-# 本仓库的工具与命令入口。工具只有 Rust 工具链一样，版本在 rust-toolchain.toml 里维护，由
-# mise.lock 锁住；任务（`mise run <名字>`）总在这套工具链的环境里执行。
-# 第一次使用先 mise trust，再 mise install。改过工具链的版本之后跑 mise install 和 mise lock，
+# 本仓库的工具与命令入口。工具是 Rust 工具链（版本在 rust-toolchain.toml 里维护）和发布构建另外
+# 要的两样（见 [tools]），都由 mise.lock 锁住；任务（`mise run <名字>`）总在这些工具的环境里执行。
+# 第一次使用先 mise trust，再 mise install。改过工具的版本之后跑 mise install 和 mise lock，
 # 把 mise.lock 一并提交。
 #
 # 本文件的写法和 mise.lock 的格式是在这一版 mise 上生成并验证的，更早的版本没有试过。
@@ -9,6 +9,12 @@ min_version = "2026.11.12"
 [settings]
 # Rust 的版本和组件只在 rust-toolchain.toml 维护，这里不另写一份：rustup 和 cargo 读的也是那个文件。
 idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+# 发布构建对着一版固定的 glibc 链接（见 build 任务）：zig 带着各版 glibc 的符号表，能充当对着其中
+# 任何一版的 C 编译器和链接器；cargo-zigbuild 把它接到 cargo 上。
+zig = "0.17.1"
+"github:rust-cross/cargo-zigbuild" = "0.24.1"
 
 [tasks.rust-version]
 description = "Cargo.toml 的 rust-version 与 rust-toolchain.toml 固定的工具链是同一版"
@@ -50,26 +56,38 @@ run = [
 ]
 
 [tasks.build]
-description = "发布构建，产物是 target/release/hath-rs"
+description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/hath-rs"
 # Dockerfile 的构建阶段执行的就是这个任务，构建命令只写在这里。
 #
 # 构建是按剖面优化的（PGO）：先构建一个插了桩的 hath-rs，拿 apps/hath-train 练它一遍，再照它
 # 记下的剖面构建真正的产物。实测（量客户端自己花的 CPU）比不看剖面的构建：续上回会话的小请求少
 # 9%，发大文件少 5%，经 HTTP/3 发少 3%，完整握手的小请求少 2%；密码学那部分是 aws-lc 的汇编，
-# 剖面管不到。代价是全新的构建要将近三倍的时间（实测 51 秒变成 148 秒）；中间的产物都在
+# 剖面管不到。代价是全新的构建要将近三倍的时间（实测 80 秒变成 230 秒）；中间的产物都在
 # target/pgo 里。
 #
-# 两遍构建除了 -Cprofile-* 之外要一模一样（同一个包，都不带 --target），剖面里的函数才对得上号。
-# 这个参数经 CARGO_ENCODED_RUSTFLAGS 给：整个变量就是一个参数，路径里有空格也不怕；它还盖过
-# 环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
-env = { PGO = "{{config_root}}/target/pgo" }
+# 程序对着 glibc 2.28 链接（--target 末尾那一段），不随构建的机器变：照平常的办法链接，它会绑到
+# 构建机那一版 glibc 的符号上，拿到 glibc 旧一些的机器上就起不来。2.28 是 RHEL 8、Debian 10 那
+# 一代；最低只能到 2.26，发文件用的 preadv2 是那一版才有的。
+#
+# zig 有两处不顺手，都在这里绕开。它不认 rustc 给插桩的构建加的链接参数（分开写的 -u 和符号名），
+# 所以插桩的那遍交给系统的 cc 链接（-Clinker=cc）：那个程序只在本机练一遍，绑在本机的 glibc 上
+# 无妨。它也不会只去掉调试信息（--strip-debug 到了它手里，连函数名一起去掉），所以构建时不让 cargo
+# 去（CARGO_PROFILE_RELEASE_STRIP），最后用工具链自带的 llvm-strip 照 Cargo.toml 里的意思去一遍。
+#
+# 两遍构建除了 rustflags 之外要一模一样（同一个包，同一个 --target，都经 cargo zigbuild，同样的
+# profile 设置），剖面里的函数才对得上号：cargo 给各个 crate 的符号加的哈希不看 rustflags，别的
+# 都看，cargo zigbuild 在背后给 cargo 打开的设置也在里面。
+# rustflags 经 CARGO_ENCODED_RUSTFLAGS 给：参数之间用 \037 这个字符隔开，路径里有空格也不怕；
+# 它还盖过环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
+env = { PGO = "{{config_root}}/target/pgo", TRIPLE = "x86_64-unknown-linux-gnu", GLIBC = "2.28", CARGO_PROFILE_RELEASE_STRIP = "none" }
 run = [
-    # 插桩的构建。构建脚本也被插了桩，它们在构建时留下的剖面不要。
-    'CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$PGO/raw" cargo build --locked --release -p hath-rs --bin hath-rs --target-dir "$PGO"',
+    # 插桩的构建。上一回训练留下的剖面不要。
+    'CARGO_ENCODED_RUSTFLAGS="-Cprofile-generate=$PGO/raw$(printf "\037")-Clinker=cc" cargo zigbuild --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE.$GLIBC" --target-dir "$PGO"',
     'rm -rf "${PGO:?}/raw"',
     # 训练。只在本机回环上，用不着外面的网络。
-    'cargo run --locked --release -p hath-train --target-dir "$PGO" -- "$PGO/release/hath-rs"',
+    'cargo run --locked --release -p hath-train --target-dir "$PGO" -- "$PGO/$TRIPLE/release/hath-rs"',
     # 合并剖面的 llvm-profdata 要同 rustc 的 LLVM 是一版：用工具链自带的（llvm-tools 组件）。
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata" merge --output "$PGO/hath-rs.profdata" "$PGO/raw"',
-    'CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PGO/hath-rs.profdata" cargo build --locked --release -p hath-rs --bin hath-rs',
+    'CARGO_ENCODED_RUSTFLAGS="-Cprofile-use=$PGO/hath-rs.profdata" cargo zigbuild --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE.$GLIBC"',
+    '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-strip" --strip-debug "target/$TRIPLE/release/hath-rs"',
 ]
