@@ -1,0 +1,7 @@
+# 域名解析只经 hath-resolve。发布的程序是静态链接的，C 库的解析器（getaddrinfo）在那里要到运行时
+# 去加载机器上的 glibc；下面两个入口最后都落到它身上。拿字符串当地址交给 connect、bind 也会走到
+# 它，那个这里拦不住：生产代码里的地址一律是 SocketAddr。
+disallowed-methods = [
+    { path = "tokio::net::lookup_host", reason = "resolve host names with hath_resolve::lookup" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "resolve host names with hath_resolve::lookup" },
+]

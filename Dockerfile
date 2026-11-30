@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# 构建和运行用同一个基础镜像：程序动态链接 glibc，构建时的 glibc 不能比运行时的新。
+# 两个阶段用同一个基础镜像。程序是静态链接的，运行阶段换成别的基础镜像也起得来；留着 Debian 是
+# 为了那里有建用户、建目录的工具，进容器里看的时候也有 shell。
 FROM debian:bookworm-slim AS base
 
 # 构建。工具链的版本和构建命令都不写在这里：mise 按仓库里的 mise.toml、mise.lock 和
@@ -12,7 +13,7 @@ FROM debian:bookworm-slim AS base
 # 只在本机回环上，用不着外面的网络。
 FROM base AS builder
 # ca-certificates 和 curl：mise 经 rustup 的安装脚本下载工具链时要用；
-# gcc 和 libc6-dev：链接，以及编译依赖里的 C 代码。
+# gcc 和 libc6-dev：链接（静态链接要的 glibc 静态库在 libc6-dev 里），以及编译依赖里的 C 代码。
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -23,7 +24,7 @@ RUN mise trust && mise install --locked
 COPY . .
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
-    mise run build && cp target/release/hath-rs /usr/local/bin/hath-rs
+    mise run build && cp target/x86_64-unknown-linux-gnu/release/hath-rs /usr/local/bin/hath-rs
 
 # 运行。出站 TLS 用的根证书编译在程序里，镜像里不必装 ca-certificates。
 FROM base

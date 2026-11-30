@@ -31,14 +31,14 @@
 工具链和命令入口由 [mise](https://mise.jdx.dev) 管：
 
 ```bash
-mise trust && mise install   # 首次：信任本仓库的 mise.toml，按 mise.lock 安装 Rust 工具链
-mise run build               # 发布构建，产物是 target/release/hath-rs
-target/release/hath-rs       # 头一回在终端里运行会询问客户端 ID 和密钥，并存进 data/client_login
+mise trust && mise install                        # 首次：信任本仓库的 mise.toml，按 mise.lock 安装 Rust 工具链
+mise run build                                    # 发布构建，产物在下一行的路径上
+target/x86_64-unknown-linux-gnu/release/hath-rs   # 头一回在终端里运行会询问客户端 ID 和密钥，并存进 data/client_login
 ```
 
 客户端 ID 和密钥也可以经环境变量 `HATH_CLIENT_ID`、`HATH_CLIENT_KEY` 给；没有终端时（容器、systemd）只能这样给，或者事先放好 `client_login`。用 `--nat-punch` 而想让客户端自己把 H@H 设置页上的端口改过来，再经 `HATH_IPB_MEMBER_ID`、`HATH_IPB_PASS_HASH` 给网站账号的两个 cookie，见 [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)。五个目录（`data`、`cache`、`tmp`、`download`、`log`）默认都相对于启动时的工作目录。
 
-这样构建出来的程序动态链接 glibc，绑在构建它的那台机器的那一版上：拿到 glibc 更旧的机器上起不来，要在那里用就在那里构建。部署首选镜像，它没有这回事：
+这样构建出来的程序是静态链接的，glibc 也在里面：单独拿到别的 x86_64 的 Linux 上就能用，不看那里是哪一版 glibc。构建的机器上要有 glibc 的静态库（Debian、Ubuntu 的 `libc6-dev` 里就有，Fedora 那一系要另装 `glibc-static`）；glibc 出了修复，要重新构建才用得上。域名只照 `/etc/hosts` 和 `/etc/resolv.conf` 解析，不看 `/etc/nsswitch.conf`，见 [crates/hath-resolve/README.md](crates/hath-resolve/README.md)。部署首选镜像：
 
 ```bash
 docker build --tag hath-rs .
@@ -88,7 +88,7 @@ mise trust && mise install        # 首次：信任本仓库的 mise.toml，按 
 mise tasks                        # 列出全部命令入口
 mise run verify                   # 提交前的完整检查：工具链版本 → 格式 → Clippy → rustdoc → 测试
 mise run test                     # 只跑工作区的测试
-mise run build                    # 发布构建，产物是 target/release/hath-rs
+mise run build                    # 发布构建，产物是 target/x86_64-unknown-linux-gnu/release/hath-rs
 cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 ```
 
