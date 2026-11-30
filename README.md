@@ -5,7 +5,7 @@
 - **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。
 - **兼容**：命令行沿用官方客户端的写法（`--key=value`），为 hath-rust 写的命令行原样可用；缓存目录的布局、`client_login` 文件和日志文件的名字都与官方客户端相同。
 - **官方客户端之外**：条件请求与范围请求、HTTP/3（实验性）、后量子密钥交换 X25519MLKEM768 与证书压缩、给 Prometheus 的 `/metrics`、不靠中转服务器的 NAT 穿透（打洞、NAT-PMP、UPnP；打洞之后可以自己把 H@H 设置页上的端口改过来）、本机自己定的连接数与上行限制、TOML 配置文件、绑定网卡与 DSCP 标记。
-- **平台**：只在 Linux x86_64 上构建和验证过；发布构建的程序动态链接 glibc，要 2.28 或更新的（RHEL 8、Debian 10 那一代起）；只走 IPv4。
+- **平台**：只在 Linux x86_64 上构建和验证过；只走 IPv4。
 
 ## 从哪里开始
 
@@ -31,15 +31,14 @@
 工具链和命令入口由 [mise](https://mise.jdx.dev) 管：
 
 ```bash
-mise trust && mise install   # 首次：信任本仓库的 mise.toml，按 mise.lock 安装工具
-mise run build               # 发布构建，产物是 target/x86_64-unknown-linux-gnu/release/hath-rs
-# 头一回在终端里运行会询问客户端 ID 和密钥，并存进 data/client_login
-target/x86_64-unknown-linux-gnu/release/hath-rs
+mise trust && mise install   # 首次：信任本仓库的 mise.toml，按 mise.lock 安装 Rust 工具链
+mise run build               # 发布构建，产物是 target/release/hath-rs
+target/release/hath-rs       # 头一回在终端里运行会询问客户端 ID 和密钥，并存进 data/client_login
 ```
 
 客户端 ID 和密钥也可以经环境变量 `HATH_CLIENT_ID`、`HATH_CLIENT_KEY` 给；没有终端时（容器、systemd）只能这样给，或者事先放好 `client_login`。用 `--nat-punch` 而想让客户端自己把 H@H 设置页上的端口改过来，再经 `HATH_IPB_MEMBER_ID`、`HATH_IPB_PASS_HASH` 给网站账号的两个 cookie，见 [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)。五个目录（`data`、`cache`、`tmp`、`download`、`log`）默认都相对于启动时的工作目录。
 
-镜像：
+这样构建出来的程序动态链接 glibc，绑在构建它的那台机器的那一版上：拿到 glibc 更旧的机器上起不来，要在那里用就在那里构建。部署首选镜像，它没有这回事：
 
 ```bash
 docker build --tag hath-rs .
@@ -84,15 +83,15 @@ docker run --detach --name hath --stop-timeout 60 \
 ## 常用命令
 
 ```bash
-mise trust && mise install        # 首次：信任本仓库的 mise.toml，按 mise.lock 安装工具
+mise trust && mise install        # 首次：信任本仓库的 mise.toml，按 mise.lock 安装工具链
 mise tasks                        # 列出全部命令入口
 mise run verify                   # 提交前的完整检查：工具链版本 → 格式 → Clippy → rustdoc → 测试
 mise run test                     # 只跑工作区的测试
-mise run build                    # 发布构建，产物是 target/x86_64-unknown-linux-gnu/release/hath-rs
+mise run build                    # 发布构建，产物是 target/release/hath-rs
 cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 ```
 
-发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要将近三倍的时间，中间的产物都在 `target/pgo` 里。产物对着 glibc 2.28 链接（靠 zig 和 cargo-zigbuild），不绑在构建机的那一版上：在新系统上构建的程序，拿到旧一些的系统上照样起得来。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。
+发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要将近三倍的时间，中间的产物都在 `target/pgo` 里。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。
 
 ## 开发约定
 
