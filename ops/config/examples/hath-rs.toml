@@ -97,7 +97,7 @@
 #nat-punch = true
 # 可选：端口打通之后执行“这个程序 <公网 IP> <公网端口>”并等它结束，好让脚本去改设置页；默认不执行。
 #nat-notify-command = "/usr/local/bin/hath-port-opened"
-# 可选：nat-punch 用的 STUN 服务器，逗号分隔的 主机[:端口]，得支持 TCP；默认用内置的列表。
+# 可选：nat-punch 用的 STUN 服务器，逗号分隔的 主机[:端口]，得支持 TCP；默认用内置的列表。至少写两台：要有两台答复、看到的地址一样，洞才打。
 #nat-stun-servers = "stun.example.org,stun.example.net:3479"
 # 可选：nat-punch 用来维持映射的 HTTP 服务器，主机[:端口]；默认 www.baidu.com。
 #nat-keepalive-host = "www.baidu.com"

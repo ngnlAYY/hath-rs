@@ -136,6 +136,27 @@ async fn a_nat_that_maps_each_destination_differently_is_refused() {
 }
 
 #[tokio::test]
+async fn one_stun_server_alone_cannot_tell_how_the_nat_maps() {
+    // 这个地址上没有人在听
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nobody = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let answers = stun_server(no_skew()).await;
+    let (http, _) = http_server(usize::MAX).await;
+
+    // 只有一台答复，只给了一台，同一台写了两遍：问到的都是同一个目的地
+    for stun in [vec![nobody, answers.clone()], vec![answers.clone()], vec![answers.clone(); 2]] {
+        let Err(error) = Hole::punch(config(stun, http.clone())).await else {
+            panic!("the hole should not have been punched");
+        };
+        assert!(matches!(error, PunchError::OneStunServer(seen) if seen.ip().is_loopback()));
+        let error = error.to_string();
+        assert!(error.contains("only one STUN server answered"), "{error}");
+        assert!(error.contains("--nat-stun-servers"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn punching_fails_when_no_stun_server_answers() {
     // 这个地址上没有人在听
     let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -179,7 +200,7 @@ async fn servers_that_a_proxy_answers_for_are_not_taken_for_the_real_ones() {
 #[tokio::test]
 async fn a_change_of_the_public_address_is_noticed() {
     let skew = no_skew();
-    let stun = vec![stun_server(skew.clone()).await];
+    let stun = vec![stun_server(skew.clone()).await, stun_server(skew.clone()).await];
     let (http, _) = http_server(usize::MAX).await;
 
     let (_listener, hole) = Hole::punch(config(stun, http)).await.unwrap();
@@ -195,7 +216,7 @@ async fn a_change_of_the_public_address_is_noticed() {
 
 #[tokio::test]
 async fn the_keepalive_connection_is_made_again_when_the_server_closes_it() {
-    let stun = vec![stun_server(no_skew()).await];
+    let stun = vec![stun_server(no_skew()).await, stun_server(no_skew()).await];
     let (http, requests) = http_server(1).await;
 
     let (_listener, hole) = Hole::punch(config(stun, http)).await.unwrap();

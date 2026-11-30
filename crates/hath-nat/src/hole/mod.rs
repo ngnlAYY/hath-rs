@@ -45,7 +45,7 @@ pub struct HoleConfig {
     pub interface: Option<&'static str>,
     /// 本地端口；0 表示由系统挑一个。
     pub local_port: u16,
-    /// STUN 服务器，写成“主机”或者“主机:端口”；它们得支持 TCP。
+    /// STUN 服务器，写成“主机”或者“主机:端口”；它们得支持 TCP。打洞要其中两台答复。
     pub stun_servers: Vec<String>,
     /// 用来维持映射的 HTTP 服务器，写成“主机”或者“主机:端口”。
     pub keepalive_host: String,
@@ -78,6 +78,8 @@ pub enum PunchError {
     KeepAlive(io::Error),
     /// 没有一台 STUN 服务器答复；带着的是最后问的那台出的错。
     NoStunServer(io::Error),
+    /// 只有一台 STUN 服务器答复，带着的是它看到的地址：换一个目的地映射变不变，看不出来。
+    OneStunServer(SocketAddrV4),
     /// 两台 STUN 服务器看到的地址不一样：这个 NAT 给不同的目的地分配不同的映射，洞打不了。
     NotFullCone(SocketAddrV4, SocketAddrV4),
 }
@@ -92,6 +94,10 @@ impl fmt::Display for PunchError {
             Self::NoStunServer(error) => {
                 write!(f, "none of the STUN servers answered; the last one: {error}")
             }
+            Self::OneStunServer(seen) => write!(
+                f,
+                "only one STUN server answered (it sees this client at {seen}), and it takes two to see how the NAT maps; others can be named with --nat-stun-servers"
+            ),
             Self::NotFullCone(first, second) => write!(
                 f,
                 "the NAT is not full cone: one STUN server sees this client at {first}, another at {second}"
@@ -131,8 +137,12 @@ impl Hole {
         };
         keeper.keepalive.beat().await.map_err(PunchError::KeepAlive)?;
         // 问两台不同的服务器：完全锥形的 NAT 不管连到哪里都用同一个映射
-        let first = keeper.observe().await.map_err(PunchError::NoStunServer)?;
-        let second = keeper.observe().await.map_err(PunchError::NoStunServer)?;
+        let (asked, first) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
+        let (other, second) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
+        // 别的都不答复时，转了一圈又问回头一台：同一个目的地说两遍，什么也说明不了
+        if keeper.stun_servers[other] == keeper.stun_servers[asked] {
+            return Err(PunchError::OneStunServer(first));
+        }
         if first != second {
             return Err(PunchError::NotFullCone(first, second));
         }
@@ -180,20 +190,21 @@ struct Keeper {
 }
 
 impl Keeper {
-    /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止。都没有答复时，
-    /// 返回的是最后问的那台出的错。
-    async fn observe(&mut self) -> io::Result<SocketAddrV4> {
+    /// 向 STUN 服务器打听公网地址：从上次问过的下一台开始，挨个问到有答复为止，返回答复的是
+    /// 第几台、它看到的地址。都没有答复时，返回的是最后问的那台出的错。
+    async fn observe(&mut self) -> io::Result<(usize, SocketAddrV4)> {
         let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no STUN server was given");
         for _ in 0..self.stun_servers.len() {
-            let server = &self.stun_servers[self.next_server];
-            self.next_server = (self.next_server + 1) % self.stun_servers.len();
+            let asked = self.next_server;
+            let server = &self.stun_servers[asked];
+            self.next_server = (asked + 1) % self.stun_servers.len();
             let answer = timeout(stun::LIMIT, stun::observe(self.local, server))
                 .await
                 .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
             match answer {
                 Ok(address) => {
                     debug!("STUN server {server} sees this client at {address}");
-                    return Ok(address);
+                    return Ok((asked, address));
                 }
                 Err(error) => {
                     debug!("STUN server {server} did not answer: {error}");
@@ -206,7 +217,7 @@ impl Keeper {
 
     /// 换一台服务器再问一次，两台都说地址是 address 才算数：单独一台答错了，不该让客户端下线。
     async fn confirm(&mut self, address: SocketAddrV4) -> bool {
-        self.observe().await.is_ok_and(|seen| seen == address)
+        self.observe().await.is_ok_and(|(_, seen)| seen == address)
     }
 
     async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
@@ -242,7 +253,7 @@ impl Keeper {
                 continue;
             }
             let address = match self.observe().await {
-                Ok(address) => address,
+                Ok((_, address)) => address,
                 Err(error) => {
                     warn!(
                         "None of the STUN servers answered (the last one: {error}); the public address was not checked"

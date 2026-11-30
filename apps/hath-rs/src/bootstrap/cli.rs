@@ -440,6 +440,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
     if let Some(reason) = options.unusable_metrics_token() {
         return Err(refusal("--metrics-token", &reason));
     }
+    // 映射会不会跟着目的地变，要两台服务器的答复对照着才看得出来：只写一台，洞打不成
+    if options.nat_punch && options.nat_stun_servers.len() == 1 {
+        let reason = "--nat-punch takes two servers to see how the NAT maps";
+        return Err(refusal("--nat-stun-servers", reason));
+    }
     // 不查来路的话每个地址都当作服务器，而服务器不受本机这几项限制：定了也管不着谁
     if settings.disable_ip_origin_check
         && let Some(&(limit, _)) = options.limits_set().first()
@@ -865,6 +870,18 @@ mod tests {
         let (options, settings) = parsed(&["--port=4443"]);
         assert!(options.nat().is_none());
         assert_eq!(settings.port, 4443);
+    }
+
+    #[test]
+    fn punching_takes_more_than_one_stun_server() {
+        let lone = "--nat-stun-servers=a.example";
+        let said = "--nat-stun-servers cannot be used (--nat-punch takes two servers to see how the NAT maps)";
+        assert!(refused(&["--nat-punch", lone]).starts_with(said));
+        assert!(refused(&[lone, "--nat-punch"]).starts_with(said));
+        let written = "nat-punch = true\nnat-stun-servers = \"a.example\"";
+        assert!(parsed_with_config(written, &[]).unwrap_err().starts_with(said));
+        // 只探测的话一台也行：结果里会说映射看不出来
+        assert!(parsed(&["--nat-probe", lone]).0.nat().is_none());
     }
 
     #[test]

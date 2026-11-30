@@ -115,7 +115,8 @@ NAT traversal:
                              open and wait for it to finish, so that a script
                              can update the settings page
   --nat-stun-servers=LIST    Comma-separated HOST[:PORT] of STUN servers that
-                             answer over TCP
+                             answer over TCP. --nat-punch goes ahead only when
+                             two of them see this machine at the same address
   --nat-keepalive-host=HOST[:PORT]
                              HTTP server that keeps the mapping alive
                              (default: www.baidu.com)
