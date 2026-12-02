@@ -492,6 +492,9 @@ impl Client {
                 );
             }
         }
+        // 上面那几十秒里还在收文件、删文件：再存一次，下次启动时这些 static range 才对得上数，
+        // 不必重新清点
+        upkeep::save_cache_state(&self.cache, &cache_state).await;
         self.withdraw_forward().await;
     }
 }
