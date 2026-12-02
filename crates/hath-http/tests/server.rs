@@ -1042,7 +1042,12 @@ impl Http3 {
     async fn ask(&mut self, target: &str) -> Result<(Response<()>, Asked), StreamError> {
         let request = Request::get(format!("https://hath.network{target}")).body(()).unwrap();
         let mut stream = self.requests.send_request(request).await?;
-        stream.finish().await?;
+        // 服务读完请求头就叫访客这一边别再发了（H3_NO_ERROR），不等请求的末尾。叫停赶在 finish
+        // 前头到的话 finish 就失败：这不算出错，响应照读（RFC 9114 第 4.1 节）
+        match stream.finish().await {
+            Ok(()) | Err(StreamError::RemoteTerminate { code: Code::H3_NO_ERROR, .. }) => {}
+            Err(error) => return Err(error),
+        }
         let head = stream.recv_response().await?;
         Ok((head, stream))
     }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use h3::client::SendRequest;
+use h3::error::{Code, StreamError};
 use h3_quinn::OpenStreams;
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::unix_now;
@@ -253,7 +254,12 @@ async fn fetch(
 ) -> Result<(bool, usize), Failure> {
     let request = Request::get(format!("https://{NAME}{target}")).body(())?;
     let mut stream = requests.send_request(request).await?;
-    stream.finish().await?;
+    // 客户端读完请求头就叫访客这一边别再发了（H3_NO_ERROR），不等请求的末尾。叫停赶在 finish 前头
+    // 到的话 finish 就失败：这不算出错，响应照读（RFC 9114 第 4.1 节：不得因此丢掉完整的响应）
+    match stream.finish().await {
+        Ok(()) | Err(StreamError::RemoteTerminate { code: Code::H3_NO_ERROR, .. }) => {}
+        Err(error) => return Err(error.into()),
+    }
     let ok = stream.recv_response().await?.status() == StatusCode::OK;
     let mut received = 0;
     while let Some(chunk) = stream.recv_data().await? {
