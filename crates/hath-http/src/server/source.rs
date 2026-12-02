@@ -10,7 +10,6 @@ use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
 use hyper::body::Bytes;
-use parking_lot::Mutex;
 use tracing::{debug, warn};
 
 use super::blocking;
@@ -192,11 +191,42 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
     }
 }
 
-/// 在阻塞线程池里从几个请求共用的 handle 的 offset 处读出 length 个字节。定位和读之间不能让
-/// 别的请求插进来，所以拿着锁做。
-async fn read_shared(handle: &Arc<Mutex<File>>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+/// 从几个请求共用的 handle 的 offset 处读出 length 个字节。下载任务刚写下的数据多半还在页缓存
+/// 里，那就在处理连接的线程上直接取；要等磁盘的才交给阻塞线程池。
+async fn read_shared(handle: &Arc<File>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    if let Some(chunk) = read_cached(handle, offset, length) {
+        return Ok(chunk);
+    }
     let handle = handle.clone();
-    blocking(move || read_at(&mut handle.lock(), offset, length)).await
+    blocking(move || read_exact_at(&handle, offset, length)).await
+}
+
+/// 从 handle 的 offset 处读出 length 个字节，不动句柄的读写位置：几个请求同时读同一个句柄，
+/// 用不着锁。
+#[cfg(unix)]
+fn read_exact_at(handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+
+    let mut chunk = vec![0; length];
+    handle.read_exact_at(&mut chunk, offset)?;
+    Ok(chunk)
+}
+
+/// 同上。Windows 的按位置读一次可能只读到一部分，读到够为止。
+#[cfg(windows)]
+fn read_exact_at(handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+    use std::os::windows::fs::FileExt;
+
+    let mut chunk = vec![0; length];
+    let mut filled = 0;
+    while filled < length {
+        let at = offset + u64::try_from(filled).unwrap_or(u64::MAX);
+        match handle.seek_read(&mut chunk[filled..], at)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            read => filled += read,
+        }
+    }
+    Ok(chunk)
 }
 
 /// 送出 length 个字节的随机数据。
@@ -294,6 +324,28 @@ mod tests {
         let (handle, chunk) = read_chunk(handle, 3, 4, 4).await.unwrap();
         assert_eq!(chunk, b"3456");
         let error = read_chunk(handle, 8, 4, 4).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn requests_sharing_a_handle_each_read_from_where_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "0123456789").unwrap();
+        let handle = Arc::new(File::open(&path).unwrap());
+
+        // 几个请求同时读同一个句柄，谁也不挪别人的位置
+        let reads: Vec<_> = (0..8u8)
+            .map(|offset| {
+                let handle = handle.clone();
+                tokio::spawn(async move { (offset, read_shared(&handle, offset.into(), 2).await) })
+            })
+            .collect();
+        for read in reads {
+            let (offset, chunk) = read.await.unwrap();
+            assert_eq!(chunk.unwrap(), [b'0' + offset, b'1' + offset]);
+        }
+        let error = read_shared(&handle, 8, 4).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
