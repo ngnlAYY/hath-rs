@@ -308,7 +308,8 @@ impl Job {
         }
     }
 
-    /// 把正文收下来；中途断了就换下一个来源，接着已经收下的部分继续。
+    /// 把正文收下来；中途断了就换下一个来源，接着已经收下的部分继续。写不进临时文件（比如磁盘
+    /// 满了）就不再要：换个来源也一样写不进去，与 hath-rust 一样就此作罢。
     async fn fetch(&self, first: Incoming, first_index: usize, transfer: &mut Transfer) {
         let mut first = Some(first);
         for attempt in 0..ATTEMPTS {
@@ -325,6 +326,10 @@ impl Job {
             };
             match received.await {
                 Ok(()) => return,
+                Err(failure @ Failure::Disk(_)) => {
+                    warn!("Fetching {} from upstream was given up: {failure}", self.file);
+                    return;
+                }
                 Err(failure) => debug!(
                     "Fetching {} from upstream failed (attempt {} of {ATTEMPTS}): {failure}",
                     self.file,
