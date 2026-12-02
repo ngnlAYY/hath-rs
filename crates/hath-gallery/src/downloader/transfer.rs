@@ -102,21 +102,21 @@ impl Transfers {
     ) -> bool {
         let page = file.page;
         let path = dir.join(&file.filename);
-        let partial = dir.join(format!("{page}{PARTIAL_SUFFIX}"));
+        let partial = Partial(dir.join(format!("{page}{PARTIAL_SUFFIX}")));
         let started = Instant::now();
-        let digest = self.fetch(source, &partial, via_proxy).await;
+        let digest = self.fetch(source, &partial.0, via_proxy).await;
         let complete = match (digest, &file.sha1) {
             (None, _) => false,
             (Some(actual), Some(expected)) if actual != *expected => {
                 debug!("GalleryDownloader: Corrupted download for page={page}, forcing retry");
                 false
             }
-            (Some(_), _) => match tokio::fs::rename(&partial, &path).await {
+            (Some(_), _) => match tokio::fs::rename(&partial.0, &path).await {
                 Ok(()) => true,
                 Err(error) => {
                     warn!(
                         "GalleryDownloader: Could not move {} into place: {error}",
-                        partial.display()
+                        partial.0.display()
                     );
                     false
                 }
@@ -128,8 +128,6 @@ impl Transfers {
                 "GalleryDownloader: Finished downloading gid={gid} page={page}: {}",
                 file.filename
             );
-        } else {
-            remove(&partial).await;
         }
         complete
     }
@@ -180,6 +178,23 @@ impl Transfers {
         // 内容却没写全的文件
         output.sync_all().await?;
         Ok(hex::encode(digest.finish()))
+    }
+}
+
+/// 画廊目录里还没下载完的那个文件，丢下它时删掉：没下成，或者要退出了、下载被半路丢下，都
+/// 不在画廊里留下半截的文件。下成了的话它已经改成正式的名字，这里删时它本来就不在了。
+/// 半路被丢下时已经不能再等什么，所以就地删，不交给阻塞线程池。
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!("GalleryDownloader: Could not delete {}: {error}", self.0.display());
+            }
+        }
     }
 }
 
@@ -301,6 +316,49 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join(&file.filename)).unwrap(), "page");
         // 下载时用的那个名字没有留下
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_broken_off_leaves_nothing_behind() {
+        // 给了一半的内容就不作声了，也不断开
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/page", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npage").await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        let transfers = Transfers::new(Arc::default(), fetcher, Arc::default());
+        let file = GalleryFile {
+            page: 7,
+            fileindex: 1,
+            xres: "org".to_owned(),
+            sha1: None,
+            filename: "page.jpg".to_owned(),
+        };
+        let downloading = {
+            let dir = dir.path().to_owned();
+            tokio::spawn(async move { transfers.download(1, &dir, &file, &source, false).await })
+        };
+        let partial = dir.path().join("7.part");
+        let halfway = async {
+            while std::fs::metadata(&partial).map_or(true, |metadata| metadata.len() < 4) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), halfway).await.unwrap();
+
+        // 要退出时，正在下载的任务就是这样被丢下的
+        downloading.abort();
+        assert!(downloading.await.unwrap_err().is_cancelled());
+
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
