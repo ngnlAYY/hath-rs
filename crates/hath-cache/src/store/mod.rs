@@ -382,7 +382,7 @@ mod tests {
 
     use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 
-    use super::prune::{DAY, PRUNE_HEADROOM, prune_window};
+    use super::prune::{DAY, GENTLE_PAUSE, PRUNE_HEADROOM, prune_window};
     use super::*;
 
     /// 在指定的 static range 里放一个 10 字节的文件，mtime 设为 age 之前。
@@ -994,8 +994,30 @@ mod tests {
         assert_eq!(cache.count(), 0);
         // 没有可删的了
         assert_eq!(cache.prune(0, &mut pause), Duration::from_secs(10));
-        // 超出上限时每删一个文件只歇 100 毫秒
-        assert_eq!(pauses, [Duration::from_millis(100); 4]);
+        // 超出上限时，每删一个文件只歇删它花的那么一点工夫；删掉最后一个，缓存回到了上限以内
+        assert_eq!(pauses.len(), 4);
+        assert!(pauses[..3].iter().all(|&pause| pause < GENTLE_PAUSE), "{pauses:?}");
+        assert_eq!(pauses[3], GENTLE_PAUSE);
+    }
+
+    #[test]
+    fn prune_slows_down_as_soon_as_the_cache_is_back_under_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let files: Vec<HvFile> =
+            (1..=3).map(|serial| store_in(dir.path(), 0x0a1b, serial, 10 * DAY)).collect();
+        let cache = Cache::open(dir.path(), &settings_for(&files)).unwrap();
+        // 比两个文件少一个字节：删掉头一个文件之后还超出，删掉第二个就回到上限以内了
+        let limit = cache.size_with_overhead() / 3 * 2 - 1;
+        let mut pauses = Vec::new();
+
+        cache.prune(limit, |pause| {
+            pauses.push(pause);
+            true
+        });
+
+        assert_eq!(cache.count(), 0);
+        assert!(pauses[0] < GENTLE_PAUSE, "{pauses:?}");
+        assert_eq!(pauses[1..], [GENTLE_PAUSE; 2]);
     }
 
     #[test]
@@ -1012,7 +1034,7 @@ mod tests {
             false
         });
 
-        assert_eq!(pauses, [Duration::from_secs(1)]);
+        assert_eq!(pauses, [GENTLE_PAUSE]);
         assert_eq!(cache.count(), 1);
     }
 
