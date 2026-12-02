@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::poll_fn;
 use std::io;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
@@ -31,6 +34,9 @@ const LIMITS: Limits = Limits { stall: Duration::from_secs(30), total: DOWNLOAD_
 
 /// 中途断了的话，总共最多向上游要这么多次。
 const ATTEMPTS: usize = 3;
+
+/// 正文攒到这么多就写进临时文件，不再看后面的到了没有。
+const BATCH_BYTES: usize = 64 * 1024;
 
 /// 一个正在从上游下载的文件，供答复请求的那一边读。
 #[derive(Clone)]
@@ -350,24 +356,59 @@ struct Transfer {
 
 impl Transfer {
     /// 收下一个响应的正文。重试时对方又从头发起，已经收下的部分跳过。
+    ///
+    /// 已经到了的几块攒成一批再写：写一回要等阻塞线程一个来回，读的那一边也要醒一回。只攒已经
+    /// 到了的，下一块还在路上就先把攒下的写下去，读的那一边不会因此晚看到。
     async fn absorb(&mut self, mut incoming: Incoming, metrics: &Metrics) -> Result<(), Failure> {
         let mut skip = self.written;
-        while let Some(mut chunk) = incoming.chunk().await? {
+        let mut batch = Vec::new();
+        loop {
+            let next = if batch.is_empty() {
+                Some(incoming.chunk().await)
+            } else {
+                // 先让一回：连接那一头每次只往正文里放一块，等这边取走了才去读下一块；不让它一回，
+                // 后面的哪怕早就到了也还放不进来
+                tokio::task::yield_now().await;
+                ready_now(incoming.chunk()).await
+            };
+            let mut chunk = match next {
+                // 下一块还在路上
+                None => {
+                    self.write(&mut batch, metrics).await?;
+                    continue;
+                }
+                Some(Ok(Some(chunk))) => chunk,
+                Some(Ok(None)) => break,
+                // 断在半路：已经收下的照样写下，换个来源时从它后面接着收
+                Some(Err(error)) => {
+                    self.write(&mut batch, metrics).await?;
+                    return Err(error.into());
+                }
+            };
             let skipped = usize::try_from(skip).map_or(chunk.len(), |skip| skip.min(chunk.len()));
-            let chunk = chunk.split_off(skipped);
+            batch.extend_from_slice(&chunk.split_off(skipped));
             skip -= u64::try_from(skipped).unwrap_or(skip);
-            if chunk.is_empty() {
-                continue;
+            if batch.len() >= BATCH_BYTES {
+                self.write(&mut batch, metrics).await?;
             }
-            self.writer.write_all(&chunk).await?;
-            // 数据真正落进文件之后，才能让读的那一边看到
-            self.writer.flush().await?;
-            self.digest.update(&chunk);
-            let length = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            metrics.upstream_bytes(length);
-            self.written += length;
-            self.progress.send_replace(self.written);
         }
+        self.write(&mut batch, metrics).await
+    }
+
+    /// 把攒下的 batch 写进临时文件、算进摘要，再让读的那一边看到；batch 随之清空。
+    async fn write(&mut self, batch: &mut Vec<u8>, metrics: &Metrics) -> Result<(), Failure> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.writer.write_all(batch).await?;
+        // 数据真正落进文件之后，才能让读的那一边看到
+        self.writer.flush().await?;
+        self.digest.update(batch);
+        let length = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+        metrics.upstream_bytes(length);
+        self.written += length;
+        self.progress.send_replace(self.written);
+        batch.clear();
         Ok(())
     }
 
@@ -377,9 +418,28 @@ impl Transfer {
     }
 }
 
+/// fut 这就有结果的话得到它；还没有的话得到 None，不等，也不再要它。只能用在半路丢下也不丢
+/// 东西的 future 上，比如 Incoming::chunk：数据只在它完成的那一刻才交出来。
+async fn ready_now<F: Future>(fut: F) -> Option<F::Output> {
+    let mut fut = pin!(fut);
+    poll_fn(|context| match fut.as_mut().poll(context) {
+        Poll::Ready(output) => Poll::Ready(Some(output)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_what_is_already_there_is_taken_without_waiting() {
+        assert_eq!(ready_now(std::future::ready(7)).await, Some(7));
+        assert_eq!(ready_now(std::future::pending::<u8>()).await, None);
+        // 让一回才有结果的，这一回也算还没有
+        assert_eq!(ready_now(tokio::task::yield_now()).await, None);
+    }
 
     fn some_file() -> HvFile {
         HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-0-jpg").unwrap()
