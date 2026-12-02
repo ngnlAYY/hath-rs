@@ -294,10 +294,16 @@ impl Cache {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if handle.metadata()?.len() != u64::from(file.size()) {
+        let found = handle.metadata()?;
+        if found.len() != u64::from(file.size()) {
             return Ok(None);
         }
-        Ok(Some((handle, self.mark_recently_accessed(file))))
+        // 要更新 mtime 的话，就用已经打开着的这个句柄，不必照路径再打开一次
+        let first_access = self.state.lock().mark(file);
+        if first_access {
+            self.report_untouched(file, touch_if_stale(&handle, &found));
+        }
+        Ok(Some((handle, first_access)))
     }
 
     /// 记下文件刚刚被访问，返回这是不是一次新的标记。
@@ -308,11 +314,18 @@ impl Cache {
         if !self.state.lock().mark(file) {
             return false;
         }
-        let path = file.local_path(&self.dir);
-        if let Err(error) = touch_if_stale(&path) {
+        let touched = File::open(file.local_path(&self.dir))
+            .and_then(|handle| touch_if_stale(&handle, &handle.metadata()?));
+        self.report_untouched(file, touched);
+        true
+    }
+
+    /// 更新 file 的 mtime 没有成功的话说一声。
+    fn report_untouched(&self, file: &HvFile, touched: io::Result<()>) {
+        if let Err(error) = touched {
+            let path = file.local_path(&self.dir);
             warn!("Cache: could not update the access time of {}: {error}", path.display());
         }
-        true
     }
 
     /// 清空最近访问表里接下来的一小段；每十秒调用一次。
@@ -350,13 +363,12 @@ fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
     Ok(dirs)
 }
 
-/// mtime 落后一周以上时把它更新为现在。
-fn touch_if_stale(path: &Path) -> io::Result<()> {
+/// handle 的 mtime（found 是它的元数据）落后一周以上时把它更新为现在。只读打开的句柄就够了：
+/// 改时间戳看的是文件属主，不是写权限。
+fn touch_if_stale(handle: &File, found: &fs::Metadata) -> io::Result<()> {
     let now = SystemTime::now();
-    // 只读打开就够了：改时间戳看的是文件属主，不是写权限
-    let file = File::open(path)?;
-    if file.metadata()?.modified()? < now - LRU_WINDOW {
-        file.set_modified(now)?;
+    if found.modified()? < now - LRU_WINDOW {
+        handle.set_modified(now)?;
     }
     Ok(())
 }
@@ -851,6 +863,8 @@ mod tests {
         handle.read_to_end(&mut content).unwrap();
         assert_eq!(content, b"0123456789");
         assert!(first_access);
+        // 文件放了一周多，头一次访问时 mtime 更新为现在
+        assert!(age(&file.local_path(dir.path())) < DAY);
         assert!(!cache.open_file(&file).unwrap().unwrap().1);
     }
 
