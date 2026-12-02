@@ -11,7 +11,7 @@ use hath_cache::Cache;
 use hath_protocol::hvfile::HvFile;
 use hyper::body::Bytes;
 use parking_lot::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::blocking;
 use super::body::Sink;
@@ -20,6 +20,10 @@ use crate::throttle::MAX_CHUNK;
 
 /// 转发上游的文件时，这么久等不到新的数据就放弃。
 const RELAY_STALL: Duration = Duration::from_secs(30);
+
+/// 要等磁盘的时候，请内核一并读进来多少：要送的那一段剩下的部分，最多这么多。缓存里的文件
+/// 大多比它小，一次就要齐了。
+const PREFETCH: u64 = 2 * 1024 * 1024;
 
 /// 接下来这一块的字节数。
 fn next_length(remaining: u64, chunk_size: usize) -> usize {
@@ -43,7 +47,7 @@ pub(crate) async fn send_file(
         let Some(turn) = sink.turn(length).await else {
             return;
         };
-        let chunk = match read_chunk(handle, span.end - remaining, length).await {
+        let chunk = match read_chunk(handle, span.end - remaining, length, remaining).await {
             Ok((returned, chunk)) => {
                 handle = returned;
                 chunk
@@ -69,18 +73,50 @@ pub(crate) async fn send_file(
     }
 }
 
-/// 从 handle 的 offset 处读出 length 个字节，读完把句柄交回来。
-async fn read_chunk(mut handle: File, offset: u64, length: usize) -> io::Result<(File, Vec<u8>)> {
+/// 从 handle 的 offset 处读出 length 个字节，读完把句柄交回来。ahead 是从 offset 起还要送的
+/// 字节数，这一块也算在里面。
+async fn read_chunk(
+    mut handle: File,
+    offset: u64,
+    length: usize,
+    ahead: u64,
+) -> io::Result<(File, Vec<u8>)> {
     // 要的这一块多半就在页缓存里，拿来用不着等：那就不必为它进一趟阻塞线程池
     if let Some(chunk) = read_cached(&handle, offset, length) {
         return Ok((handle, chunk));
     }
     blocking(move || {
+        prefetch(&handle, offset, ahead.min(PREFETCH));
         let chunk = read_at(&mut handle, offset, length)?;
         Ok((handle, chunk))
     })
     .await
 }
+
+/// 请内核把 handle 从 offset 起的 length 个字节读进页缓存，不等它读完。冷文件不这么做的话，
+/// 内核每回只预读 128 KiB 上下，几个访客同时读不同的冷文件时，机械盘的磁头在它们之间来回跑；
+/// 一次要齐了，块层能把它合成几个大的读。只是个提示：不理会它的文件系统（ZFS 有自己的预读，
+/// tmpfs 本来就在内存里）照常读。
+#[cfg(target_os = "linux")]
+fn prefetch(handle: &File, offset: u64, length: u64) {
+    use std::os::fd::AsRawFd;
+
+    let (Ok(offset), Ok(length)) = (libc::off_t::try_from(offset), libc::off_t::try_from(length))
+    else {
+        return;
+    };
+    // SAFETY: 只是对一个打开着的描述符提建议，不经手内存。
+    let failed = unsafe {
+        libc::posix_fadvise(handle.as_raw_fd(), offset, length, libc::POSIX_FADV_WILLNEED)
+    };
+    if failed != 0 {
+        debug!("Could not ask for read-ahead: {}", io::Error::from_raw_os_error(failed));
+    }
+}
+
+/// 别的系统上不提这个建议。
+#[cfg(not(target_os = "linux"))]
+fn prefetch(_handle: &File, _offset: u64, _length: u64) {}
 
 /// handle 从 offset 起的 length 个字节在页缓存里是现成的，就拿出来；要等磁盘才读得全的不等，
 /// 交给 read_at。文件系统不认这种读法时（tmpfs、overlayfs）也交给它。
@@ -255,9 +291,9 @@ mod tests {
         assert_eq!(read_cached(&handle, 8, 4), None);
 
         // 现成不现成，读出来的都一样
-        let (handle, chunk) = read_chunk(handle, 3, 4).await.unwrap();
+        let (handle, chunk) = read_chunk(handle, 3, 4, 4).await.unwrap();
         assert_eq!(chunk, b"3456");
-        let error = read_chunk(handle, 8, 4).await.unwrap_err();
+        let error = read_chunk(handle, 8, 4, 4).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
