@@ -12,7 +12,7 @@
 | 我想… | 阅读 |
 | --- | --- |
 | 把客户端跑起来 | 下面的[运行](#运行)；选项的全表是 `hath-rs --help` |
-| 写配置文件 | [ops/config/examples/hath-rs.toml](ops/config/examples/hath-rs.toml) |
+| 写配置文件 | 最简单的 [ops/config/examples/minimal.toml](ops/config/examples/minimal.toml)，全部选项 [ops/config/examples/hath-rs.toml](ops/config/examples/hath-rs.toml) |
 | 用 Docker 部署，停止客户端 | 下面的[运行](#运行)、[ops/README.md](ops/README.md) |
 | 在 NAT 后面运行 | [apps/hath-rs/README.md#nat-穿透](apps/hath-rs/README.md#nat-穿透)、[crates/hath-nat/README.md](crates/hath-nat/README.md)、[crates/hath-site/README.md](crates/hath-site/README.md) |
 | 了解启动流程、信号和磁盘上的文件 | [apps/hath-rs/README.md](apps/hath-rs/README.md) |

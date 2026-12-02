@@ -2,7 +2,7 @@
 
 [README.md](../README.md) · [apps/hath-rs/README.md](../apps/hath-rs/README.md)
 
-配置的示例见 [ops/config/examples/hath-rs.toml](config/examples/hath-rs.toml)。
+配置的示例见 [ops/config/examples/minimal.toml](config/examples/minimal.toml)（最简单的：只定五个目录）和 [ops/config/examples/hath-rs.toml](config/examples/hath-rs.toml)（全部选项）。
 
 ## 停止客户端要给够时间
 

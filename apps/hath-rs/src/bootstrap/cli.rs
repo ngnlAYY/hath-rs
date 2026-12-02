@@ -474,6 +474,9 @@ mod tests {
     /// 仓库里那份包含全部选项的配置示例。
     const EXAMPLE: &str = include_str!("../../../../ops/config/examples/hath-rs.toml");
 
+    /// 仓库里那份最简单的配置。
+    const MINIMAL: &str = include_str!("../../../../ops/config/examples/minimal.toml");
+
     /// 解析 args：里面没有写错的地方。
     fn parsed(args: &[&str]) -> (Options, Settings) {
         parse(args.iter().map(|&arg| arg.to_owned())).unwrap()
@@ -593,6 +596,22 @@ mod tests {
         assert!(settings.disable_bwm && settings.verify_cache);
         // 打洞时 port 指的是本地端口
         assert_eq!(options.nat().unwrap().local_port, 4443);
+    }
+
+    #[test]
+    fn the_minimal_config_only_places_the_five_directories() {
+        let (options, settings) = parsed_with_config(MINIMAL, &[]).unwrap();
+        let placed = Options {
+            data_dir: PathBuf::from("/srv/hath/data"),
+            cache_dir: PathBuf::from("/srv/hath/cache"),
+            temp_dir: PathBuf::from("/srv/hath/tmp"),
+            download_dir: PathBuf::from("/srv/hath/download"),
+            log_dir: PathBuf::from("/srv/hath/log"),
+            ..Options::default()
+        };
+        assert_eq!(options, placed);
+        assert_eq!(settings.port, 0);
+        assert_eq!(settings.max_connections(), Settings::default().max_connections());
     }
 
     #[test]
