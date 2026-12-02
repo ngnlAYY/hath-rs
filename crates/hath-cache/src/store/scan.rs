@@ -15,7 +15,7 @@ use hath_protocol::settings::Settings;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
-use super::{Cache, LRU_WINDOW, read_dir};
+use super::{Cache, LRU_WINDOW, metadata_of, read_dir};
 
 /// 清点时每处理这么多个文件报告一次进度。
 const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
@@ -152,11 +152,12 @@ impl Cache {
         entry: io::Result<DirEntry>,
         settings: &Settings,
     ) -> io::Result<Option<(HvFile, SystemTime)>> {
-        let path = entry?.path();
-        let metadata = fs::metadata(&path)?;
+        let entry = entry?;
+        let metadata = metadata_of(&entry)?;
         if !metadata.is_file() {
             return Ok(None);
         }
+        let path = entry.path();
         match self.intact(&path, metadata.len(), settings)? {
             Some(file) => Ok(Some((file, metadata.modified()?))),
             None => {

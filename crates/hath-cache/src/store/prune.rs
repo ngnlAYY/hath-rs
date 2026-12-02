@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{debug, warn};
 
-use super::{Cache, read_dir};
+use super::{Cache, metadata_of, read_dir};
 
 /// 缓存离上限不足这么多字节时开始淘汰。
 pub(super) const PRUNE_HEADROOM: u64 = 100 * 1024 * 1024;
@@ -68,7 +68,7 @@ impl Cache {
         for entry in entries {
             // 列目录之后才消失的文件读不到 mtime，跳过即可
             let found = entry.ok().and_then(|entry| {
-                let modified = entry.metadata().and_then(|metadata| metadata.modified());
+                let modified = metadata_of(&entry).and_then(|metadata| metadata.modified());
                 Some((self.file_at(&entry.path())?, modified.ok()?))
             });
             let Some((file, mut modified)) = found else {

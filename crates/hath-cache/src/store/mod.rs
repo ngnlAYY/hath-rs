@@ -351,6 +351,13 @@ fn read_dir(dir: &Path) -> io::Result<fs::ReadDir> {
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", dir.display())))
 }
 
+/// 目录项的元数据：照目录项取，不必再从缓存目录起把路径走一遍。目录项是符号链接的话跟过去：
+/// 访问时刷新的是它指向的那个文件的 mtime，也只有指向的是文件时它才算缓存里的文件。
+fn metadata_of(entry: &fs::DirEntry) -> io::Result<fs::Metadata> {
+    let metadata = entry.metadata()?;
+    if metadata.is_symlink() { fs::metadata(entry.path()) } else { Ok(metadata) }
+}
+
 /// dir 下名字是两位十六进制数的子目录，连同名字表示的那个字节。
 /// 其余的东西不属于缓存，原样留着。
 fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
@@ -1087,6 +1094,25 @@ mod tests {
 
         assert_eq!(pauses, [GENTLE_PAUSE]);
         assert_eq!(cache.count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_file_that_is_a_link_goes_by_the_file_it_points_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let a1 = store_in(root, 0x0a1b, 1, 200 * DAY);
+        // 链接是刚建的，它指向的文件有 195 天没有人要了
+        let a2 = store_in(elsewhere.path(), 0x0a1b, 2, 195 * DAY);
+        std::os::unix::fs::symlink(a2.local_path(elsewhere.path()), a2.local_path(root)).unwrap();
+        let cache = Cache::open(root, &settings_for(&[a1])).unwrap();
+        assert_eq!(cache.count(), 2);
+
+        // 最旧的文件有 200 天，比它新不超过 30 天的都删：链接指向的文件也在其中
+        cache.prune(0, |_| true);
+        assert_eq!(cache.count(), 0);
+        assert!(fs::symlink_metadata(a2.local_path(root)).is_err());
     }
 
     #[test]
