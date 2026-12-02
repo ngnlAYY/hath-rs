@@ -547,7 +547,7 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hath-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "hath-protocol",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "hath-fetch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "hath-gallery"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "fs4",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "hath-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "fastrand",
@@ -626,14 +626,14 @@ dependencies = [
 
 [[package]]
 name = "hath-metrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prometheus-client",
 ]
 
 [[package]]
 name = "hath-nat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
  "hath-resolve",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "hath-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "hex",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "hath-resolve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
  "tokio",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "hath-rpc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
  "hath-fetch",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "hath-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
  "fs4",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "hath-site"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hath-fetch",
  "tokio",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "hath-throttle"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
  "tokio",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "hath-train"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "fastrand",
