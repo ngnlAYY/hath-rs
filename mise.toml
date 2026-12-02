@@ -50,7 +50,7 @@ run = [
 ]
 
 [tasks.build]
-description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/hath-rs"
+description = "发布构建，产物是 target/<本机的目标三元组>/release/hath-rs，x86_64 上是 target/x86_64-unknown-linux-gnu/release/hath-rs"
 # Dockerfile 的构建阶段执行的就是这个任务，构建命令只写在这里。
 #
 # 构建是按剖面优化的（PGO）：先构建一个插了桩的 hath-rs，拿 apps/hath-train 练它一遍，再照它
@@ -60,7 +60,7 @@ description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/
 # target/pgo 里。
 #
 # 程序是静态链接的（-Ctarget-feature=+crt-static），glibc 也链在里面：不看运行它的机器上是哪一版
-# glibc，拿到别的 x86_64 的 Linux 上就能用。实测它花的 CPU 同动态链接的没有差别，程序大 1.2 MB。
+# glibc，拿到同一种 CPU 的别的 Linux 上就能用。实测它花的 CPU 同动态链接的没有差别，程序大 1.2 MB。
 # 链接时要有 glibc 的静态库：Debian、Ubuntu 的 libc6-dev 里就有，Fedora 那一系要另装 glibc-static。
 # 静态链接的 glibc 有一样做不好：它的域名解析（getaddrinfo）要到运行时去加载机器上的 glibc。所以
 # 域名解析不经它，见 crates/hath-resolve 和 clippy.toml。getaddrinfo 的代码仍然链在产物里：引用它
@@ -70,26 +70,28 @@ description = "发布构建，产物是 target/x86_64-unknown-linux-gnu/release/
 #
 # 两遍构建除了 -Cprofile-* 之外要一模一样（同一个包，同一个 --target），剖面里的函数才对得上号：
 # cargo 给各个 crate 的符号加的哈希不看 rustflags，别的都看。对没对上，最后一步会核对。
-# --target 要写明：有了它，rustflags 只管产物，不管在构建机上运行的构建脚本和过程宏。
+# --target 要写明：有了它，rustflags 只管产物，不管在构建机上运行的构建脚本和过程宏。目标就是本机
+# （rustc --print host-tuple）：训练要在构建的机器上运行插了桩的程序，所以不交叉编译，别的 CPU 的
+# 产物到那种机器上去构建（CI 里 x86_64 和 aarch64 各在自己的机器上）。
 # rustflags 经 CARGO_ENCODED_RUSTFLAGS 给：参数之间用 \037 这个字符隔开，路径里有空格也不怕；它还
 # 盖过环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
-env = { PGO = "{{config_root}}/target/pgo", TRIPLE = "x86_64-unknown-linux-gnu" }
+env = { PGO = "{{config_root}}/target/pgo" }
 run = [
     # 插桩的构建。上一回训练留下的剖面不要。
-    'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-generate=$PGO/raw" cargo build --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE" --target-dir "$PGO"',
+    'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-generate=$PGO/raw" cargo build --locked --release -p hath-rs --bin hath-rs --target "$(rustc --print host-tuple)" --target-dir "$PGO"',
     'rm -rf "${PGO:?}/raw"',
     # 训练。只在本机回环上，用不着外面的网络。训练程序自己用不着优化到头（Cargo.toml 的 profile.train）。
-    'cargo run --locked --profile train -p hath-train --target-dir "$PGO" -- "$PGO/$TRIPLE/release/hath-rs"',
+    'cargo run --locked --profile train -p hath-train --target-dir "$PGO" -- "$PGO/$(rustc --print host-tuple)/release/hath-rs"',
     # 合并剖面的 llvm-profdata 要同 rustc 的 LLVM 是一版：用工具链自带的（llvm-tools 组件）。
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata" merge --output "$PGO/hath-rs.profdata" "$PGO/raw"',
-    'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-use=$PGO/hath-rs.profdata" cargo build --locked --release -p hath-rs --bin hath-rs --target "$TRIPLE"',
+    'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-use=$PGO/hath-rs.profdata" cargo build --locked --release -p hath-rs --bin hath-rs --target "$(rustc --print host-tuple)"',
     # 核对剖面对上了号。两遍构建在 cargo 眼里只要有一处不一样，各个 crate 的符号哈希就变了，剖面
     # 一个函数也对不上，构建却照样成功，只是产物白白慢了。hath-rs 依赖着所有别的 crate，哪一个的
     # 哈希变了它的都跟着变，所以只比它的：剖面里记的，和产物的符号表里的。
     # 再核对产物确实是静态链接的：一个动态库都不要。
     '''
 tools="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin"
-product="target/$TRIPLE/release/hath-rs"
+product="target/$(rustc --print host-tuple)/release/hath-rs"
 profiled=$("$tools/llvm-profdata" show --all-functions "$PGO/hath-rs.profdata" | grep -o "Cs[0-9A-Za-z]*_7hath_rs" | sort -u)
 built=$("$tools/llvm-nm" "$product" | grep -o "Cs[0-9A-Za-z]*_7hath_rs" | sort -u)
 if [ -z "$profiled" ] || [ "$profiled" != "$built" ]; then

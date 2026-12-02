@@ -23,9 +23,13 @@ WORKDIR /src
 COPY mise.toml mise.lock rust-toolchain.toml ./
 RUN mise trust && mise install --locked
 COPY . .
+# 构建的是这个阶段所在的平台的程序（mise.toml 的 build 任务构建本机的）：多平台的镜像各在自己的
+# 平台上构建，target 的缓存也各用各的
+ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cargo/registry \
-    --mount=type=cache,target=/src/target \
-    mise run build && cp target/x86_64-unknown-linux-gnu/release/hath-rs /usr/local/bin/hath-rs
+    --mount=type=cache,target=/src/target,id=hath-rs-target-$TARGETARCH \
+    mise run build \
+    && cp "target/$(mise exec -- rustc --print host-tuple)/release/hath-rs" /usr/local/bin/hath-rs
 
 # 运行。出站 TLS 用的根证书编译在程序里，镜像里不必装 ca-certificates。
 FROM base
