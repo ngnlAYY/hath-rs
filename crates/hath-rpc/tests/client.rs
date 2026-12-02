@@ -26,7 +26,15 @@ type Requests = Arc<Mutex<Vec<String>>>;
 async fn serve<B: AsRef<[u8]> + Send>(
     respond: impl Fn(&str) -> (u16, B) + Send + 'static,
 ) -> (SocketAddr, Requests) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_at(SocketAddr::from(([127, 0, 0, 1], 0)), respond).await
+}
+
+/// 同上，假服务器在 address 上。
+async fn serve_at<B: AsRef<[u8]> + Send>(
+    address: SocketAddr,
+    respond: impl Fn(&str) -> (u16, B) + Send + 'static,
+) -> (SocketAddr, Requests) {
+    let listener = TcpListener::bind(address).await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Requests::default();
     let seen = requests.clone();
@@ -196,6 +204,24 @@ async fn http_errors_are_retried_then_reported() {
 
     assert_eq!(rpc.server_stat().await, Err(RpcError::NoResponse));
     assert_eq!(requests.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn a_server_that_fails_is_left_for_another_within_the_same_call() {
+    let (broken, tried) = serve(|_| (500, String::new())).await;
+    // RPC 服务器共用一个端口，另一台只是地址不同
+    let healthy = SocketAddr::from(([127, 0, 0, 2], broken.port()));
+    let (_, answered) = serve_at(healthy, |_| (200, ok(&[]))).await;
+
+    // 先选哪一台是随机的：二十个客户端，每一个的头一次调用都得拿到答复
+    for _ in 0..20 {
+        let (rpc, settings) = client(broken);
+        settings.write().apply("rpc_server_ip", "127.0.0.1;127.0.0.2").unwrap();
+        assert_eq!(rpc.still_alive().await, Ok(()));
+    }
+    // 坏的那台每个客户端最多试了一次
+    assert!(tried.lock().len() <= 20);
+    assert_eq!(answered.lock().len(), 20);
 }
 
 #[tokio::test]

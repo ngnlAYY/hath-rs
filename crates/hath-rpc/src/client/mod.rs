@@ -32,6 +32,11 @@ const LIMITS: Limits = Limits { stall: REQUEST_TIMEOUT, total: REQUEST_TIMEOUT }
 const QUEUE_LIMITS: Limits =
     Limits { stall: Duration::from_secs(30), total: Duration::from_secs(30) };
 
+/// 问文件在哪里（srfetch、dlfetch）时只等这么久：服务器只是查一下，向来答得快；srfetch 还有
+/// 访客在等着。官方客户端一律等一小时，一台连上了却不出声的服务器能把访客拖到放弃。
+const LOOKUP_LIMITS: Limits =
+    Limits { stall: Duration::from_secs(30), total: Duration::from_secs(30) };
+
 /// RPC 服务器的选择：一直用同一台，直到它失败。
 #[derive(Default)]
 struct ServerPick {
@@ -66,6 +71,15 @@ impl ServerPick {
             self.current = None;
         }
     }
+}
+
+/// 一台服务器给的答复。
+struct Answer {
+    /// 答复的那台服务器；按域名找的服务器时是 None。
+    server: Option<Ipv4Addr>,
+    body: Vec<u8>,
+    /// 拿到答复的这一次请求用了多久。
+    took: Duration,
 }
 
 /// 一次 HTTP 请求没有拿到答复的原因，只用于日志。
@@ -110,7 +124,7 @@ impl RpcClient {
 
     /// 向服务器同步时钟，并取得它要求的最低 build 和当前的官方 build。
     pub async fn server_stat(&self) -> Result<(), RpcError> {
-        let (lines, took) = self.request("server_stat", "").await?;
+        let (lines, took) = self.request("server_stat", "", LIMITS).await?;
         self.apply_settings(&lines);
         if lines.iter().any(|line| line.starts_with("server_time=")) {
             let mut settings = self.settings.write();
@@ -131,9 +145,9 @@ impl RpcClient {
 
     /// 取回服务器为本客户端签发的证书：PKCS#12，口令是客户端密钥。
     pub async fn certificate(&self) -> Result<Vec<u8>, RpcError> {
-        let (_, url) = self.url("get_cert", "");
-        let (body, _) = self.fetch(&url, LIMITS).await.ok_or(RpcError::NoResponse)?;
-        Ok(body)
+        let path = self.settings.read().rpc_path.clone();
+        let answer = self.fetch(&path, "get_cert", "", LIMITS).await;
+        Ok(answer.ok_or(RpcError::NoResponse)?.body)
     }
 
     /// 重新取一遍服务器下发的设置并应用。
@@ -191,7 +205,7 @@ impl RpcClient {
         fileid: &str,
     ) -> Result<Vec<String>, RpcError> {
         let add = format!("{fileindex};{xres};{fileid}");
-        let lines = self.call("srfetch", &add).await?;
+        let lines = self.call_within("srfetch", &add, LOOKUP_LIMITS).await?;
         Ok(lines.into_iter().filter(|line| !line.is_empty()).collect())
     }
 
@@ -205,7 +219,7 @@ impl RpcClient {
         attempt: u32,
     ) -> Result<Option<String>, RpcError> {
         let add = format!("{gid};{page};{fileindex};{xres};{attempt}");
-        Ok(self.call("dlfetch", &add).await?.into_iter().next())
+        Ok(self.call_within("dlfetch", &add, LOOKUP_LIMITS).await?.into_iter().next())
     }
 
     /// 上报画廊下载中失败过的来源。
@@ -217,9 +231,8 @@ impl RpcClient {
     /// 这个接口的答复没有签名，原样返回。
     pub async fn fetch_queue(&self, finished: Option<(u32, &str)>) -> Option<String> {
         let add = finished.map_or_else(String::new, |(gid, minxres)| format!("{gid};{minxres}"));
-        let (_, url) = self.url_at("16/dl?", "fetchqueue", &add);
-        let (body, _) = self.fetch(&url, QUEUE_LIMITS).await?;
-        Some(String::from_utf8_lossy(&body).into_owned())
+        let answer = self.fetch("16/dl?", "fetchqueue", &add, QUEUE_LIMITS).await?;
+        Some(String::from_utf8_lossy(&answer.body).into_owned())
     }
 
     /// 给失败过的 RPC 服务器一次重新被选中的机会。
@@ -229,44 +242,47 @@ impl RpcClient {
 
     /// 发起一次 RPC。服务器说签名用的时间过期时，同步时钟后再试一次。
     async fn call(&self, act: &str, add: &str) -> Result<Vec<String>, RpcError> {
-        let result = match self.request(act, add).await {
+        self.call_within(act, add, LIMITS).await
+    }
+
+    /// 同上，每个 HTTP 请求的时限是 limits。
+    async fn call_within(
+        &self,
+        act: &str,
+        add: &str,
+        limits: Limits,
+    ) -> Result<Vec<String>, RpcError> {
+        let result = match self.request(act, add, limits).await {
             Err(RpcError::Rejected(code)) if code == "KEY_EXPIRED" => {
                 warn!(
                     "Server reported expired key; refreshing the time from the server and retrying"
                 );
                 self.server_stat().await?;
-                self.request(act, add).await
+                self.request(act, add, limits).await
             }
             result => result,
         };
         result.map(|(lines, _)| lines)
     }
 
-    /// 发出请求并校验响应，连同拿到答复的那一次请求用了多久；服务器给不出答复时记下它，
+    /// 发出请求并校验响应，连同拿到答复的那一次请求用了多久；服务器说它暂时不可用时记下它，
     /// 下次换一台。
-    async fn request(&self, act: &str, add: &str) -> Result<(Vec<String>, Duration), RpcError> {
-        let (server, url) = self.url(act, add);
-        let result = match self.fetch(&url, LIMITS).await {
-            Some((body, took)) => {
-                parse_response(&String::from_utf8_lossy(&body), &self.credentials)
-                    .map(|lines| (lines, took))
-            }
-            None => Err(RpcError::NoResponse),
-        };
-        if let (Err(RpcError::NoResponse | RpcError::Unavailable), Some(server)) = (&result, server)
-        {
+    async fn request(
+        &self,
+        act: &str,
+        add: &str,
+        limits: Limits,
+    ) -> Result<(Vec<String>, Duration), RpcError> {
+        let path = self.settings.read().rpc_path.clone();
+        let answer = self.fetch(&path, act, add, limits).await.ok_or(RpcError::NoResponse)?;
+        let result = parse_response(&String::from_utf8_lossy(&answer.body), &self.credentials);
+        if let (Err(RpcError::Unavailable), Some(server)) = (&result, answer.server) {
             self.servers.lock().mark_failed(server);
         }
-        result
+        result.map(|lines| (lines, answer.took))
     }
 
-    /// 选一台服务器，拼出带签名的请求地址。
-    fn url(&self, act: &str, add: &str) -> (Option<Ipv4Addr>, String) {
-        let path = self.settings.read().rpc_path.clone();
-        self.url_at(&path, act, add)
-    }
-
-    /// 同上，但请求的是 path 这个接口。
+    /// 选一台服务器，拼出请求 path 这个接口的、带签名的地址。
     fn url_at(&self, path: &str, act: &str, add: &str) -> (Option<Ipv4Addr>, String) {
         let settings = self.settings.read();
         let server = self.servers.lock().pick(&settings.rpc_servers);
@@ -278,15 +294,20 @@ impl RpcClient {
         (server, format!("http://{host}/{path}{query}"))
     }
 
-    /// 取回响应体，连同成功的那一次请求用了多久。与官方客户端一样，失败后原样重试，
-    /// 总共最多三次。
-    async fn fetch(&self, url: &str, limits: Limits) -> Option<(Vec<u8>, Duration)> {
+    /// 请求 path 这个接口，取回答复。与官方客户端一样，失败了再试，总共最多三次；与 hath-rust
+    /// 一样，每失败一次就记下那台服务器、换一台再试：一台不出声的服务器不该把三次都占了。
+    /// 每一次都重新签名，签名里的时间是发出的那一刻。
+    async fn fetch(&self, path: &str, act: &str, add: &str, limits: Limits) -> Option<Answer> {
         for attempt in 1..=FETCH_ATTEMPTS {
+            let (server, url) = self.url_at(path, act, add);
             let started = Instant::now();
-            match self.fetch_once(url, limits).await {
-                Ok(body) => return Some((body, started.elapsed())),
+            match self.fetch_once(&url, limits).await {
+                Ok(body) => return Some(Answer { server, body, took: started.elapsed() }),
                 Err(error) => {
                     warn!("RPC request failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}");
+                    if let Some(server) = server {
+                        self.servers.lock().mark_failed(server);
+                    }
                 }
             }
         }
