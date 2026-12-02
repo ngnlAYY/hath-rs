@@ -2,10 +2,10 @@
 
 [Hentai@Home](https://e-hentai.org/hentaiathome.php) 客户端的 Rust 重写：一个命令行程序，把分配给它的那部分图片缓存在本机，经 HTTPS 发给来访的浏览者，并把用户在网站上排进队列的画廊下载到本地。协议行为以官方 Java 客户端 1.6.6（Build 181）为准，向服务器报的也是这一版。
 
-- **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。
+- **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。每发布一版，x86_64 和 aarch64 的程序附在 [Releases](https://github.com/ngnlAYY/hath-rs/releases) 上，镜像推到 `ghcr.io/ngnlayy/hath-rs`。
 - **兼容**：命令行沿用官方客户端的写法（`--key=value`），为 hath-rust 写的命令行原样可用；缓存目录的布局、`client_login` 文件和日志文件的名字都与官方客户端相同。
 - **官方客户端之外**：条件请求与范围请求、HTTP/3（实验性）、后量子密钥交换 X25519MLKEM768 与证书压缩、给 Prometheus 的 `/metrics`、不靠中转服务器的 NAT 穿透（打洞、NAT-PMP、UPnP；打洞之后可以自己把 H@H 设置页上的端口改过来）、本机自己定的连接数与上行限制、TOML 配置文件、绑定网卡与 DSCP 标记。
-- **平台**：只在 Linux x86_64 上构建和验证过；只走 IPv4。
+- **平台**：Linux x86_64 和 aarch64，CI 在两种机器上各检查、构建一遍；只走 IPv4。
 
 ## 从哪里开始
 
@@ -28,7 +28,7 @@
 
 ## 运行
 
-工具链和命令入口由 [mise](https://mise.jdx.dev) 管：
+构建好的程序在 [Releases](https://github.com/ngnlAYY/hath-rs/releases) 上：`hath-rs-<版本号>-<目标三元组>.tar.gz` 解开就是 `hath-rs`，各个包的 SHA-256 在 `SHA256SUMS` 里。自己构建的话，工具链和命令入口由 [mise](https://mise.jdx.dev) 管：
 
 ```bash
 mise trust && mise install                        # 首次：信任本仓库的 mise.toml，按 mise.lock 安装 Rust 工具链
@@ -41,12 +41,13 @@ target/x86_64-unknown-linux-gnu/release/hath-rs   # 头一回在终端里运行�
 这样构建出来的程序是静态链接的，glibc 也在里面：单独拿到同一种 CPU 的别的 Linux 上就能用，不看那里是哪一版 glibc。构建的是构建机这一种 CPU 的程序：发布构建要在构建机上把程序练一遍，所以不交叉编译。构建的机器上要有 glibc 的静态库（Debian、Ubuntu 的 `libc6-dev` 里就有，Fedora 那一系要另装 `glibc-static`）；glibc 出了修复，要重新构建才用得上。域名只照 `/etc/hosts` 和 `/etc/resolv.conf` 解析，不看 `/etc/nsswitch.conf`，见 [crates/hath-resolve/README.md](crates/hath-resolve/README.md)。部署首选镜像：
 
 ```bash
-docker build --tag hath-rs .
 docker run --detach --name hath --stop-timeout 60 \
     --env HATH_CLIENT_ID=<客户端 ID> --env HATH_CLIENT_KEY=<客户端密钥> \
     --volume /srv/hath:/hath --publish <端口>:<端口> \
-    hath-rs
+    ghcr.io/ngnlayy/hath-rs:latest
 ```
+
+- 镜像有 x86_64 和 aarch64 两种，拉下来的是本机这一种。标签是版本号（`0.2.0`）、主.次（`0.2`）和 `latest`；预发布的版本只有版本号这一个标签。要自己构建就 `docker build --tag hath-rs .`，再把上面的镜像名换成 `hath-rs`。
 
 - 五个目录都在卷 `/hath` 里；容器里的进程是 uid 1000 的用户 `hath`，挂进来的目录要让它能写。
 - `--stop-timeout 60` 不能省：客户端停下来要收尾，各步的时限见 [ops/README.md](ops/README.md)。
@@ -60,7 +61,7 @@ docker run --detach --name hath --stop-timeout 60 \
 | `crates/` | 十一个库 crate，见下表 |
 | `ops/` | 运维说明与配置示例 |
 | `Dockerfile`、`.dockerignore` | 镜像：构建阶段执行 `mise run build`，运行阶段只有程序本身 |
-| `.github/workflows/ci.yml` | CI |
+| `.github/workflows/` | CI（`ci.yml`）、发布（`release.yml`），两者共用的发布构建（`build.yml`） |
 | `mise.toml`、`mise.lock` | 工具版本与命令入口 |
 | `rust-toolchain.toml` | 固定工具链（1.100.1）；`Cargo.toml` 的 `rust-version` 与它相同 |
 | `rustfmt.toml` | 格式 |
@@ -102,9 +103,22 @@ cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 - 必须与官方客户端逐字节一致的那些（文件标识、签名、设置、请求的去向）由 [crates/hath-protocol/README.md](crates/hath-protocol/README.md) 的对照测试守着。
 - 测试只同本机回环上的假服务器、假路由器、假 STUN 服务器、假网站说话：不连真实的 H@H 服务器和网站，不动真实的路由器。
 
-## CI
+## CI 与发布
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次推送到 `master` 和每个合并请求上检查三项：`mise run verify`；`mise run build`，再起一下产物（`--version`）；`docker build`，再在镜像里起一下程序。只检查，不发布制品和镜像。命令都不写在工作流里：各项任务在 `mise.toml`，镜像怎么构建在 `Dockerfile`。
+[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次推送到 `master` 和每个合并请求上，在 x86_64 和 aarch64 的机器上各检查三项：`mise run verify`；`mise run build`，再起一下产物（`--version`），打好的包留作这一次运行的制品（这一段在 [.github/workflows/build.yml](.github/workflows/build.yml)，发布时也用它）；`docker build`，再在镜像里起一下程序。这些只检查，不发布。
+
+推送 `v` 加上 `Cargo.toml` 里版本号的标签，[.github/workflows/release.yml](.github/workflows/release.yml) 就发布这一版：
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0   # 先把 Cargo.toml 的 version 改成 0.2.0 并提交
+```
+
+- 标签同版本号对不上，什么都不发布。
+- 两种 CPU 的程序各在自己的机器上构建（训练要在构建机上运行，所以不交叉编译），打成 `hath-rs-<版本号>-<目标三元组>.tar.gz`，连同 `SHA256SUMS` 附在这一版的 GitHub Release 上，说明由 GitHub 照上一版以来的提交生成。
+- 两种 CPU 的镜像也各在自己的机器上构建，合成一个推到 `ghcr.io/ngnlayy/hath-rs`。
+- 标签里带 `-` 的（`v0.2.0-rc.1`）是预发布：Release 标成预发布，镜像只打版本号这一个标签，不动 `主.次` 和 `latest`。
+
+命令都不写在工作流里：各项任务在 `mise.toml`，镜像怎么构建在 `Dockerfile`。
 
 ## 许可
 

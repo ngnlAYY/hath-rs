@@ -1,8 +1,9 @@
-# 每次推送到 master、每个合并请求都检查一遍：跑提交前在本机跑的那一套（mise run verify），做一次
-# 发布构建，再把镜像构建出来、在里面起一下程序。命令都不写在这里：各项任务在 mise.toml 里，
-# 镜像怎么构建在 Dockerfile 里。
+# 每次推送到 master、每个合并请求都检查一遍，x86_64 和 aarch64 的机器上各一遍：跑提交前在本机跑的
+# 那一套（mise run verify）；做一次发布构建（build.yml），程序作为这一次运行的制品留下；再把镜像
+# 构建出来、在里面起一下程序。只检查，不发布：发布见 release.yml。命令都不写在这里：各项任务在
+# mise.toml 里，镜像怎么构建在 Dockerfile 里。
 #
-# 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时两处一起改。
+# 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
 name: CI
 
 on:
@@ -21,8 +22,13 @@ concurrency:
 
 jobs:
   verify:
-    name: mise run verify
-    runs-on: ubuntu-latest
+    name: mise run verify (${{ matrix.runner }})
+    strategy:
+      # 一个平台失败了，另一个照样做完：看得出是不是只有那个平台有毛病
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,38 +37,27 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.12
-      # 下载过的依赖和编译过的东西留到下一回；依赖或者工具链变了就从头来。
+      # 下载过的依赖和编译过的东西留到下一回；依赖或者工具链变了就从头来。各个平台各留各的。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: verify-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: verify-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: mise run verify
 
   build:
-    name: mise run build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.12
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: mise run build
-      - run: target/x86_64-unknown-linux-gnu/release/hath-rs --version
+    name: Build
+    uses: ./.github/workflows/build.yml
 
   image:
-    name: docker build
-    runs-on: ubuntu-latest
+    name: docker build (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
