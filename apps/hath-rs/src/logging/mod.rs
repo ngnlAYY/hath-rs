@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
 use tracing::level_filters::LevelFilter;
-use tracing::{error, warn};
-use tracing_subscriber::filter::Targets;
+use tracing::{Metadata, error, warn};
+use tracing_subscriber::filter::{FilterExt, FilterFn, Targets, filter_fn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Layer, Registry, fmt, reload};
@@ -29,7 +29,7 @@ const OWN: &str = "hath_";
 /// 文件，不攒着：进程怎么结束都丢不了。
 struct LogFile {
     limit: u32,
-    /// 为 false 时什么也不写。
+    /// 为 false 时什么也不写：要进这个文件的记录在过滤那一步就拦下了，见 switch。
     enabled: AtomicBool,
     /// 还没有 open 时是 None。
     open: Mutex<Option<Open>>,
@@ -69,9 +69,6 @@ fn start(path: &Path) -> io::Result<File> {
 /// 日志的每一条是一次写进来的。
 impl Write for &LogFile {
     fn write(&mut self, entry: &[u8]) -> io::Result<usize> {
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Ok(entry.len());
-        }
         let mut open = self.open.lock();
         let Some(open) = open.as_mut() else {
             return Ok(entry.len());
@@ -106,7 +103,12 @@ pub(crate) fn init() -> Logs {
     tracing_subscriber::registry()
         .with(fmt::layer().with_ansi(ansi).with_filter(shown))
         // 与官方客户端一样：调试信息只进文件，警告和错误另外再记一份
-        .with(fmt::layer().with_ansi(false).with_writer(out.clone()).with_filter(recorded()))
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                .with_writer(out.clone())
+                .with_filter(recorded().and(switch(out.clone()))),
+        )
         .with(fmt::layer().with_ansi(false).with_writer(err.clone()).with_filter(LevelFilter::WARN))
         .init();
     record_panics();
@@ -118,6 +120,12 @@ pub(crate) fn init() -> Logs {
 /// 它们每一条就都得先造出来。
 fn recorded() -> Targets {
     Targets::new().with_default(LevelFilter::INFO).with_target(OWN, LevelFilter::DEBUG)
+}
+
+/// 文件关着的时候，要进它的记录连格式化都省了，不是格式化好了再丢掉：每个请求都有一条要进
+/// log_out 的记录。
+fn switch(log: Arc<LogFile>) -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    filter_fn(move |_| log.enabled.load(Ordering::Relaxed))
 }
 
 /// 程序里哪一处出了岔子（panic），除了照旧打在 stderr 上，也记进日志：只看日志文件的人，也
@@ -267,14 +275,21 @@ mod tests {
     fn a_file_that_is_switched_off_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log_out");
-        let log = LogFile::new(10);
+        let log = Arc::new(LogFile::new(10));
         log.open(path.clone()).unwrap();
+        let logging = tracing_subscriber::registry().with(
+            fmt::layer().with_ansi(false).with_writer(log.clone()).with_filter(switch(log.clone())),
+        );
 
-        log.enabled.store(false, Ordering::Relaxed);
-        write(&log, &["unseen\n"]);
-        log.enabled.store(true, Ordering::Relaxed);
-        write(&log, &["seen\n"]);
+        // 写的那一步不再看开关：关着时还写进去的话，就是过滤没有拦下
+        tracing::subscriber::with_default(logging, || {
+            log.enabled.store(false, Ordering::Relaxed);
+            tracing::info!("unseen");
+            log.enabled.store(true, Ordering::Relaxed);
+            tracing::info!("seen");
+        });
 
-        assert_eq!(fs::read_to_string(&path).unwrap(), "seen\n");
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("unseen") && written.contains("seen"), "{written}");
     }
 }
