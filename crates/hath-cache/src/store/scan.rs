@@ -90,7 +90,7 @@ impl Cache {
             return Ok(());
         }
         let dir = self.range_dir(range);
-        let entries: Vec<_> = read_dir(&dir)?.collect();
+        let mut entries: Vec<_> = read_dir(&dir)?.collect();
         let remembered = self.state.lock().remembered.remove(&range);
         // 目录里的东西和清单上的文件一样多，又还归本客户端负责：照清单算
         let trusted = remembered.filter(|tally| {
@@ -107,6 +107,11 @@ impl Cache {
             return Ok(());
         }
 
+        // 按 inode 号的顺序一个一个看：列目录给的顺序与 inode 在盘上的位置无关（ext4 是按名字的
+        // 哈希排的），照它挨个取元数据，机械盘上没有缓存的 inode 一个一个都是随机读。照 inode
+        // 号来，在 ext4、XFS 上就是照盘上的位置顺着读过去；btrfs、ZFS 的元数据也按它排着
+        #[cfg(unix)]
+        entries.sort_by_key(|entry| entry.as_ref().map_or(0, std::os::unix::fs::DirEntryExt::ino));
         let recent = SystemTime::now() - LRU_WINDOW;
         let mut empty = true;
         for entry in entries {
