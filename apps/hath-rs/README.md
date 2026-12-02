@@ -61,7 +61,7 @@
 | 看磁盘 | 300 秒 | 可致退出：剩余空间低于要留的量（设置里的值，至少 100 MiB）。`--skip-free-space-check` 时不看 |
 | 淘汰缓存 | 由缓存自己定 | 上限是服务器给的缓存大小；磁盘放不下那么多时，取磁盘放得下的大小 |
 | 清空最近访问表的下一段 | 10 秒 | 见 [crates/hath-cache/README.md](../../crates/hath-cache/README.md) |
-| 缓存清单存盘 | 600 秒 | 退出时还会存一次 |
+| 缓存清单存盘 | 60 秒 | 退出时还会存一次 |
 | 清理黑名单里的文件 | 6 小时 | 每次回看 12 小时；启动完成时先回看 3 天 |
 | 原谅失败过的 RPC 服务器 | 4 小时 | 见 [crates/hath-rpc/README.md](../../crates/hath-rpc/README.md) |
 | 跟着设置开关日志文件 | 10 秒 | 服务器随时可以改 `disable_logging` |

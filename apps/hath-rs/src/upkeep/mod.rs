@@ -33,8 +33,11 @@ const LRU_INTERVAL: Duration = Duration::from_secs(10);
 /// 每隔这么久看一眼设置里日志还写不写文件：服务器随时可以改它。
 const LOGGING_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 每隔这么久把缓存的清单存一次，与 hath-rust 一致。
-const CACHE_STATE_INTERVAL: Duration = Duration::from_secs(600);
+/// 每隔这么久把缓存的清单存一次。hath-rust 是 600 秒；这里短一些：没来得及好好退出（断电、
+/// SIGKILL）的话，上回存过之后收进、删掉了文件的 static range 下次启动都要重新看，清点到一半
+/// 的进度也只留到上回存的时候。代价是每回写一遍清单并落盘：最近访问表 2 MiB，加上每个有文件的
+/// static range 30 字节。
+const CACHE_STATE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 每隔这么久给失败过的 RPC 服务器一次机会。
 const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
