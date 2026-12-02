@@ -72,7 +72,8 @@ description = "发布构建，产物是 target/<本机的目标三元组>/releas
 # cargo 给各个 crate 的符号加的哈希不看 rustflags，别的都看。对没对上，最后一步会核对。
 # --target 要写明：有了它，rustflags 只管产物，不管在构建机上运行的构建脚本和过程宏。目标就是本机
 # （rustc --print host-tuple）：训练要在构建的机器上运行插了桩的程序，所以不交叉编译，别的 CPU 的
-# 产物到那种机器上去构建（CI 里 x86_64 和 aarch64 各在自己的机器上）。
+# 产物到那种机器上去构建（CI 里 x86_64 和 aarch64 各在自己的机器上）；找不到那种机器的交叉编译，
+# 不按剖面优化，见下面的 cross 任务。
 # rustflags 经 CARGO_ENCODED_RUSTFLAGS 给：参数之间用 \037 这个字符隔开，路径里有空格也不怕；它还
 # 盖过环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
 env = { PGO = "{{config_root}}/target/pgo" }
@@ -103,5 +104,44 @@ if [ -n "$needed" ]; then
     echo "产物不是静态链接的，它还要这些动态库：$needed" >&2
     exit 1
 fi
+''',
+]
+
+[tasks.cross]
+description = "交叉编译到别的 CPU 的发布构建，不按剖面优化：mise run cross <目标三元组>，产物是 target/<目标三元组>/release/hath-rs"
+# 按剖面优化的构建（build 任务）要在构建机上把程序练一遍，只能构建构建机这一种 CPU 的。别的 CPU
+# 没有现成的构建机（GitHub 上没有 armv7、riscv64 的机器），就交叉编译：不按剖面优化，别的同 build
+# 任务一样，静态链接，最后核对产物一个动态库都不要。链接器和在本机运行它们的 QEMU 写在
+# .cargo/config.toml 里。Debian、Ubuntu 上要装的包：armv7 是 gcc-arm-linux-gnueabihf 和
+# libc6-dev-armhf-cross，riscv64 是 gcc-riscv64-linux-gnu 和 libc6-dev-riscv64-cross；在本机运行
+# 还要 qemu-user。
+usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
+run = [
+    'rustup target add "$usage_target"',
+    'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static" cargo build --locked --release -p hath-rs --bin hath-rs --target "$usage_target"',
+    '''
+needed=$("$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-readobj" --needed-libs - < "target/$usage_target/release/hath-rs" | grep "\.so" || true)
+if [ -n "$needed" ]; then
+    echo "产物不是静态链接的，它还要这些动态库：$needed" >&2
+    exit 1
+fi
+''',
+]
+
+[tasks.cross-test]
+description = "工作区的测试交叉编译到别的 CPU，经 QEMU 在本机运行：mise run cross-test <目标三元组>"
+# 要装的包同 cross 任务。测试同产物一样静态链接，QEMU 就用不着那种 CPU 的动态库。
+# 跳过的四个测试要读回套接字绑定的网卡（getsockopt 的 SO_BINDTODEVICE），QEMU 的用户态模拟答不了，
+# 回 EINVAL：本机 x86_64 的测试程序放到 qemu-x86_64 下也一样失败，直接跑就过，所以毛病在 QEMU，
+# 不在那种 CPU。绑定本身在 QEMU 下照常；这四个测试在 x86_64 和 aarch64 的机器上（verify 任务）照常跑。
+usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
+run = [
+    'rustup target add "$usage_target"',
+    '''
+CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static" cargo test --locked --workspace --target "$usage_target" -- \
+    --skip client::dial::tests::the_connection_is_tied_to_the_interface_it_was_given \
+    --skip origin::tests::sockets_leave_from_the_address_and_the_interface_they_were_given \
+    --skip shared_port::tests::everything_is_tied_to_the_interface_it_was_given \
+    --skip bootstrap::listener::tests::an_interface_ties_both_ports_and_what_is_let_in_down_to_it
 ''',
 ]

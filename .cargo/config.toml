@@ -1,0 +1,10 @@
+# 交叉编译到别的 CPU 时用的链接器，和在本机上运行那种 CPU 的程序要经过的 QEMU（cargo test、cargo run
+# 都经它）。命令入口是 mise.toml 的 cross 和 cross-test 任务，要装的包也写在那里。C 代码（aws-lc）的
+# 编译器 cc 按目标三元组自己找得到，同链接器是同一个。
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+runner = "qemu-arm"
+
+[target.riscv64gc-unknown-linux-gnu]
+linker = "riscv64-linux-gnu-gcc"
+runner = "qemu-riscv64"

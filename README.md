@@ -64,6 +64,7 @@ docker run --detach --name hath --stop-timeout 60 \
 | `Dockerfile`、`.dockerignore` | 镜像：构建阶段执行 `mise run build`，运行阶段只有程序本身 |
 | `.github/workflows/` | CI（`ci.yml`）、发布（`release.yml`），两者共用的发布构建（`build.yml`） |
 | `mise.toml`、`mise.lock` | 工具版本与命令入口 |
+| `.cargo/config.toml` | 交叉编译用的链接器，和在本机运行别的 CPU 的程序要经过的 QEMU |
 | `rust-toolchain.toml` | 固定工具链（1.100.1）；`Cargo.toml` 的 `rust-version` 与它相同 |
 | `rustfmt.toml` | 格式 |
 
@@ -91,10 +92,12 @@ mise tasks                        # 列出全部命令入口
 mise run verify                   # 提交前的完整检查：工具链版本 → 格式 → Clippy → rustdoc → 测试
 mise run test                     # 只跑工作区的测试
 mise run build                    # 发布构建，产物是 target/<本机的目标三元组>/release/hath-rs
+mise run cross <目标三元组>        # 交叉编译到别的 CPU（armv7、riscv64），不按剖面优化
+mise run cross-test <目标三元组>   # 工作区的测试交叉编译过去，经 QEMU 在本机运行
 cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 ```
 
-发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要两倍半还多的时间，中间的产物都在 `target/pgo` 里。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。
+发布构建是按剖面优化的（PGO）：先构建一个插了桩的 `hath-rs`，拿 [apps/hath-train/README.md](apps/hath-train/README.md) 练它一遍，再照它记下的剖面构建真正的产物。全新的构建因此要两倍半还多的时间，中间的产物都在 `target/pgo` 里。构建命令只写在 `mise.toml` 的 `build` 任务里，Dockerfile 和 CI 执行的都是它。练程序要在构建机上运行它，所以只能构建构建机这一种 CPU 的；找不到那种 CPU 的构建机时（GitHub 上没有 armv7、riscv64 的机器）就交叉编译，不按剖面优化，要装的交叉编译器和 QEMU 见 `mise.toml` 的 `cross` 任务，链接器写在 `.cargo/config.toml`。
 
 ## 开发约定
 
