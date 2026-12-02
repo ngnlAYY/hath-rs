@@ -129,6 +129,8 @@ git tag v0.2.0 && git push origin v0.2.0   # 先把 Cargo.toml 的 version 改�
 - 四种 CPU 的程序（x86_64 和 aarch64 各在自己的机器上按剖面优化地构建，armv7 和 riscv64 交叉编译）打成 `hath-rs-<版本号>-<目标三元组>.tar.gz`，连同 `SHA256SUMS` 附在这一版的 GitHub Release 上，说明由 GitHub 照上一版以来的提交生成。
 - 用这四个程序做四种 CPU 的镜像，合成一个推到 `ghcr.io/ngnlayy/hath-rs`：镜像里的程序就是 Release 上的那一个，不再构建一遍。
 - 标签里带 `-` 的（`v0.2.0-rc.1`）是预发布：Release 标成预发布，镜像只打版本号这一个标签，不动 `主.次` 和 `latest`。
+- 头一回发布之后，到 GitHub 上这个镜像的 Package settings 里把它改成公开（Change visibility → Public）：GitHub 新建的镜像默认是私有的，也没有 API 能改。还是私有的话，发布的那次运行会留一条警告。
+- 哪一步失败了，在 GitHub 上重跑那次运行就是：推镜像、合成镜像都可以重来，Release 已经建好了的话只换上这一回的附件。
 
 命令都不写在工作流里：各项任务在 `mise.toml`，镜像怎么构建在 `Dockerfile`。
 

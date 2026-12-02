@@ -6,7 +6,8 @@
 #    不是 v0.2.0-rc.1）再加上 主.次（0.2）和 latest；
 # 4. 在 GitHub 上建这一版的 Release，附上四种 CPU 的程序（hath-rs-<版本号>-<目标三元组>.tar.gz）和它们
 #    的 SHA-256（SHA256SUMS），说明由 GitHub 照上一版以来的提交生成。
-# 镜像里的程序就是 Release 上的那一个。
+# 镜像里的程序就是 Release 上的那一个。哪一步失败了，在 GitHub 上重跑就是：推镜像、合成镜像、建
+# Release 都可以重来。
 #
 # 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
 name: Release
@@ -88,6 +89,15 @@ jobs:
       - env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: docker buildx imagetools inspect "$IMAGE:$VERSION"
+      # GitHub 上新建的镜像默认是私有的，也没有 API 能改：头一回发布之后，要到它的设置里改成公开一次。
+      # 不登录拉不到就提醒一声，不算失败：镜像已经推上去了
+      - env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          docker logout ghcr.io
+          if ! docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null; then
+              echo "::warning title=镜像不公开::不登录拉不到 $IMAGE:$VERSION。到 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pkgs/container/${IMAGE##*/} 的 Package settings 里把它改成公开（Change visibility → Public）"
+          fi
 
   release:
     name: GitHub Release
@@ -111,6 +121,11 @@ jobs:
               mv "$packed" "hath-rs-$version-${packed#hath-rs-}"
           done
           sha256sum hath-rs-*.tar.gz > SHA256SUMS
+          # 重跑的时候这一版的 Release 可能已经在了：把附件换成这一回的
+          if gh release view "$GITHUB_REF_NAME" > /dev/null; then
+              gh release upload "$GITHUB_REF_NAME" --clobber hath-rs-*.tar.gz SHA256SUMS
+              exit
+          fi
           # 标签里带 - 的（v0.2.0-rc.1）是预发布
           prerelease=()
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
