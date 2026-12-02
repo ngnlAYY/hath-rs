@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use hath_cache::Cache;
@@ -57,6 +58,22 @@ const MIN_FREE_BYTES: u64 = 104_857_600;
 
 /// 缓存上限还不知道、或者淘汰出了岔子时，过这么久再看。
 const PRUNE_RETRY: Duration = Duration::from_secs(60);
+
+/// 在阻塞线程里淘汰一轮，返回过多久该再来看。
+///
+/// 这个 future 被丢下（客户端要退出了）时，淘汰删完手上这个文件就停手：阻塞线程不会跟着 future
+/// 一起停，不叫停的话它会接着删，退出前存下的清单就跟不上了。
+async fn prune_once(cache: Arc<Cache>, limit: u64) -> Duration {
+    // 只用来叫停：发送的这一头随 future 一起没了，歇着的那一下当场醒来
+    let (_stop, stopped) = mpsc::channel::<()>();
+    let pruning = tokio::task::spawn_blocking(move || {
+        cache.prune(limit, |pause| stopped.recv_timeout(pause) == Err(RecvTimeoutError::Timeout))
+    });
+    pruning.await.unwrap_or_else(|error| {
+        warn!("Pruning the cache failed: {error}");
+        PRUNE_RETRY
+    })
+}
 
 /// 服务现在出示的证书是不是已经（或者马上就要）过期。
 pub(crate) fn certificate_expiring(server: &Server) -> bool {
@@ -257,18 +274,7 @@ impl Upkeep<'_> {
             let again = if limit == 0 {
                 PRUNE_RETRY
             } else {
-                let limit = limit.min(self.room_on_disk());
-                let cache = self.cache.clone();
-                let pruning = tokio::task::spawn_blocking(move || {
-                    cache.prune(limit, |pause| {
-                        std::thread::sleep(pause);
-                        true
-                    })
-                });
-                pruning.await.unwrap_or_else(|error| {
-                    warn!("Pruning the cache failed: {error}");
-                    PRUNE_RETRY
-                })
+                prune_once(self.cache.clone(), limit.min(self.room_on_disk())).await
             };
             tokio::time::sleep(again).await;
         }
@@ -309,7 +315,38 @@ impl Upkeep<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[tokio::test]
+    async fn pruning_stops_once_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.apply("static_ranges", "0a1b").unwrap();
+        for serial in 1..=3 {
+            let file = HvFile::parse(&format!("0a1b{serial:036x}-10-jpg")).unwrap();
+            let path = file.local_path(dir.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, [0; 10]).unwrap();
+        }
+        let cache = Arc::new(Cache::open(dir.path(), &settings).unwrap());
+        // 离上限不足 100 MiB、又没有超出：每删一个歇 1 秒
+        let limit = cache.size_with_overhead() + 1;
+
+        let first_gone = async {
+            while cache.count() == 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            _ = prune_once(cache.clone(), limit) => panic!("all three files went without a pause"),
+            () = first_gone => {}
+        }
+        // 不叫停的话，这么久里另外两个也删掉了
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(cache.count(), 2);
+    }
 
     #[test]
     fn the_cache_may_grow_into_the_free_space_but_not_into_the_reserve() {
