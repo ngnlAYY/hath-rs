@@ -22,8 +22,8 @@ const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
 
 impl Cache {
     /// 把还没有清点的目录都清点完，同时做 workers 个目录。
-    pub fn scan(&self, settings: &Settings, workers: usize) -> io::Result<()> {
-        self.scan_following(|| settings, workers)
+    pub fn scan(&self, settings: &Settings, workers: usize) {
+        self.scan_following(|| settings, workers);
     }
 
     /// 同 scan，只是设置不是定死的一份：每清点一个目录之前，问 current 要一次现在的。一边服务
@@ -33,20 +33,15 @@ impl Cache {
         &self,
         current: impl Fn() -> S + Sync,
         workers: usize,
-    ) -> io::Result<()> {
+    ) {
         let queue: VecDeque<u16> = self.state.lock().unscanned.iter().copied().collect();
         let queue = Mutex::new(queue);
-        let failure = Mutex::new(None);
         let work = || {
             loop {
                 let Some(range) = queue.lock().pop_front() else {
                     return;
                 };
-                if let Err(error) = self.scan_range(range, current().borrow()) {
-                    // 余下的目录也不必再看了
-                    queue.lock().clear();
-                    failure.lock().get_or_insert(error);
-                }
+                self.scan_range(range, current().borrow());
             }
         };
         thread::scope(|scope| {
@@ -56,9 +51,6 @@ impl Cache {
             }
             work();
         });
-        if let Some(error) = failure.into_inner() {
-            return Err(error);
-        }
         let mut state = self.state.lock();
         // 清单上还剩下的，是目录已经不在了的 static range
         state.remembered = HashMap::new();
@@ -68,29 +60,40 @@ impl Cache {
             state.size,
             state.ranges.len()
         );
-        Ok(())
     }
 
     /// 清点下一个还没有清点的 static range 目录；已经没有剩下的了就返回 false。
     ///
     /// 残缺的、放错位置的、以及不在已分配 static range 里的文件会被删除，所以只能在登录
     /// 成功、settings 里已经有服务器下发的 static range 之后调用。
-    pub fn scan_next(&self, settings: &Settings) -> io::Result<bool> {
+    pub fn scan_next(&self, settings: &Settings) -> bool {
         let Some(range) = self.state.lock().unscanned.first().copied() else {
-            return Ok(false);
+            return false;
         };
-        self.scan_range(range, settings)?;
-        Ok(true)
+        self.scan_range(range, settings);
+        true
     }
 
     /// 清点 range 的目录；它已经清点过了的话什么也不做。
-    pub(super) fn scan_range(&self, range: u16, settings: &Settings) -> io::Result<()> {
+    ///
+    /// 列不出目录里有什么的话，与官方客户端、hath-rust 一样告警后跳过它，里面的文件不算进缓存，
+    /// 也就不会被淘汰：为一个目录让整个客户端退出的话，重启之后还会撞上它，客户端就再也起不来了。
+    pub(super) fn scan_range(&self, range: u16, settings: &Settings) {
         let _exclusive = self.lock_dir(range);
         if !self.state.lock().unscanned.contains(&range) {
-            return Ok(());
+            return;
         }
         let dir = self.range_dir(range);
-        let mut entries: Vec<_> = read_dir(&dir)?.collect();
+        let mut entries: Vec<_> = match read_dir(&dir) {
+            Ok(entries) => entries.collect(),
+            Err(error) => {
+                warn!("Cache: skipped static range {range:04x}: {error}");
+                let mut state = self.state.lock();
+                state.remembered.remove(&range);
+                state.unscanned.remove(&range);
+                return;
+            }
+        };
         let remembered = self.state.lock().remembered.remove(&range);
         // 目录里的东西和清单上的文件一样多，又还归本客户端负责：照清单算
         let trusted = remembered.filter(|tally| {
@@ -104,7 +107,7 @@ impl Cache {
             state.size += tally.size;
             state.ranges.insert(range, tally);
             state.unscanned.remove(&range);
-            return Ok(());
+            return;
         }
 
         // 按 inode 号的顺序一个一个看：列目录给的顺序与 inode 在盘上的位置无关（ext4 是按名字的
@@ -140,7 +143,6 @@ impl Cache {
             }
         }
         self.state.lock().unscanned.remove(&range);
-        Ok(())
     }
 
     /// 检查 static range 目录里的一项。完好的缓存文件返回它的身份和 mtime；

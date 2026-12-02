@@ -37,7 +37,7 @@ const FOREGROUND_SCAN_WORKERS: usize = 16;
 const BACKGROUND_SCAN_WORKERS: usize = 4;
 
 /// 缓存在后台进行的那部分清点。
-pub(super) type Scan = JoinHandle<io::Result<()>>;
+pub(super) type Scan = JoinHandle<()>;
 
 /// 程序用的五个目录。
 fn directories(options: &Options) -> [&PathBuf; 5] {
@@ -156,9 +156,9 @@ pub(super) async fn open_cache(
             None => Cache::new(&dir, &snapshot)?,
         };
         if foreground {
-            cache.scan(&snapshot, FOREGROUND_SCAN_WORKERS)?;
+            cache.scan(&snapshot, FOREGROUND_SCAN_WORKERS);
         } else {
-            while cache.count() < 1 && cache.scan_next(&snapshot)? {}
+            while cache.count() < 1 && cache.scan_next(&snapshot) {}
         }
         io::Result::Ok((cache, snapshot))
     })
@@ -177,11 +177,11 @@ pub(super) async fn open_cache(
         tokio::task::spawn_blocking(move || {
             // 上面已经清点完了的话，没有剩下的事
             if foreground {
-                return Ok(());
+                return;
             }
             // 余下的要做很久，服务器中途会改设置：每个目录照清点到它时的设置来。抄一份出来用，
             // 不占着锁清点
-            cache.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS)
+            cache.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS);
         })
     };
     Ok((cache, scanning))
@@ -195,10 +195,8 @@ pub(super) async fn watch_scan(
     settings: &RwLock<Settings>,
     client_id: u32,
 ) -> String {
-    match scanning.await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return format!("Could not finish loading the cache: {error}"),
-        Err(error) => return format!("Loading the cache failed: {error}"),
+    if let Err(error) = scanning.await {
+        return format!("Loading the cache failed: {error}");
     }
     let fits = {
         let settings = settings.read();
@@ -405,7 +403,7 @@ mod tests {
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
         assert!(cache.count() >= 1);
 
-        scanning.await.unwrap().unwrap();
+        scanning.await.unwrap();
         assert_eq!(cache.count(), 300);
     }
 
@@ -426,19 +424,19 @@ mod tests {
         let mut options = options_in(dir.path());
         let settings = stocked(&options, 11);
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        scanning.await.unwrap().unwrap();
+        scanning.await.unwrap();
         cache.save(&cache_state_file(&options)).unwrap();
         // 截短了的文件只有逐个去看才会发现
         let cut_short = stocked_file(10).0.local_path(&options.cache_dir);
         fs::write(&cut_short, "1").unwrap();
 
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        scanning.await.unwrap().unwrap();
+        scanning.await.unwrap();
         assert_eq!(cache.count(), 11);
 
         options.rescan_cache = true;
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        scanning.await.unwrap().unwrap();
+        scanning.await.unwrap();
         assert_eq!(cache.count(), 10);
         assert!(!cut_short.exists());
     }

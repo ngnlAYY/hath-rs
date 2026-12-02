@@ -210,7 +210,7 @@ impl Cache {
     /// 打开缓存目录，把其中的文件清点完才返回。
     pub fn open(dir: &Path, settings: &Settings) -> io::Result<Self> {
         let cache = Self::new(dir, settings)?;
-        cache.scan(settings, 1)?;
+        cache.scan(settings, 1);
         Ok(cache)
     }
 
@@ -473,11 +473,11 @@ mod tests {
         let cache = Cache::new(dir.path(), &settings).unwrap();
         assert_eq!(cache.count(), 0);
 
-        assert!(cache.scan_next(&settings).unwrap());
+        assert!(cache.scan_next(&settings));
         assert_eq!(cache.count(), 1);
-        assert!(cache.scan_next(&settings).unwrap());
+        assert!(cache.scan_next(&settings));
         assert_eq!(cache.count(), 3);
-        assert!(!cache.scan_next(&settings).unwrap());
+        assert!(!cache.scan_next(&settings));
     }
 
     #[test]
@@ -492,7 +492,7 @@ mod tests {
         std::thread::scope(|scope| {
             // 头一个目录正有人在动
             let held = cache.lock_dir(0x0a00);
-            scope.spawn(|| cache.scan(&settings, 2).unwrap());
+            scope.spawn(|| cache.scan(&settings, 2));
 
             // 清点的两个人里一个等着它，另一个照样把别的目录清点了
             for _ in 0..500 {
@@ -523,14 +523,14 @@ mod tests {
             0 => &before,
             _ => &after,
         };
-        cache.scan_following(current, 1).unwrap();
+        cache.scan_following(current, 1);
 
         assert_eq!(cache.count(), 2);
         assert!(late.local_path(dir.path()).exists());
 
         // 照开始时的那一份设置清点到底的话，它是要被删掉的
         let cache = Cache::new(dir.path(), &before).unwrap();
-        cache.scan(&before, 1).unwrap();
+        cache.scan(&before, 1);
         assert_eq!(cache.count(), 1);
         assert!(!late.local_path(dir.path()).exists());
     }
@@ -543,14 +543,14 @@ mod tests {
         let cache = Cache::new(dir.path(), &settings).unwrap();
 
         // 两个人都看中了这个目录，一前一后地去清点
-        cache.scan_range(0x0a1b, &settings).unwrap();
-        cache.scan_range(0x0a1b, &settings).unwrap();
+        cache.scan_range(0x0a1b, &settings);
+        cache.scan_range(0x0a1b, &settings);
 
         assert_eq!(cache.count(), 1);
     }
 
     #[test]
-    fn a_directory_that_cannot_be_listed_stops_the_scan() {
+    fn a_directory_that_cannot_be_listed_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let gone = store_in(dir.path(), 0x0a00, 1, DAY);
         let after = store_in(dir.path(), 0x0a01, 1, DAY);
@@ -558,11 +558,11 @@ mod tests {
         let cache = Cache::new(dir.path(), &settings).unwrap();
         fs::remove_dir_all(dir.path().join("0a").join("00")).unwrap();
 
-        let error = cache.scan(&settings, 1).unwrap_err();
+        cache.scan(&settings, 1);
 
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        // 排在它后面的目录就不再看了
-        assert_eq!(cache.count(), 0);
+        // 排在它后面的目录照样清点；它自己不算进来，也不再等着清点：不然淘汰会一直等下去
+        assert_eq!((cache.count(), cache.range_count()), (1, 1));
+        assert!(cache.state.lock().unscanned.is_empty());
     }
 
     /// 一个编出来的 10 字节文件的身份，在指定的 static range 里。
@@ -594,7 +594,7 @@ mod tests {
         // 0a1b 里的变动留给清点去算；ffff 不在等着清点的目录里，当场就算
         assert_eq!(cache.count(), 1);
 
-        cache.scan(&settings, 1).unwrap();
+        cache.scan(&settings, 1);
         assert_eq!(cache.count(), 3);
         assert_eq!(cache.size_with_overhead(), 30 + 3 * 4096 / 2);
     }
@@ -614,7 +614,7 @@ mod tests {
         cache.rounds = Rounds::new(Duration::ZERO);
 
         std::thread::scope(|scope| {
-            scope.spawn(|| cache.scan(&settings, 4).unwrap());
+            scope.spawn(|| cache.scan(&settings, 4));
             scope.spawn(|| {
                 // 每个目录里收进两个新文件，删掉一个原有的
                 for &range in &ranges {
@@ -637,7 +637,7 @@ mod tests {
 
         let never = |_| panic!("nothing should be pruned");
         assert_eq!(cache.prune(0, never), Duration::from_secs(60));
-        cache.scan(&settings, 1).unwrap();
+        cache.scan(&settings, 1);
         assert_eq!(cache.prune(0, |_| true), Duration::from_secs(1));
         assert_eq!(cache.count(), 0);
     }
@@ -701,7 +701,7 @@ mod tests {
     /// 像下一次启动那样，照着存下的清单把缓存打开并清点完。
     fn reopened(dir: &Path, settings: &Settings, state_file: &Path) -> Cache {
         let cache = Cache::resume(dir, settings, state_file).unwrap();
-        cache.scan(settings, 1).unwrap();
+        cache.scan(settings, 1);
         cache
     }
 
@@ -765,7 +765,7 @@ mod tests {
 
         // 清点了一半时存下的清单里，清点过的照这回的记，还没清点的照上次的记
         let cache = Cache::resume(dir.path(), &settings, &state_file).unwrap();
-        assert!(cache.scan_next(&settings).unwrap());
+        assert!(cache.scan_next(&settings));
         cache.save(&state_file).unwrap();
         fs::write(added.local_path(dir.path()), [0; 3]).unwrap();
         assert_eq!(reopened(dir.path(), &settings, &state_file).count(), 3);
