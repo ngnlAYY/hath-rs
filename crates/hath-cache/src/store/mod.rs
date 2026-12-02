@@ -6,6 +6,7 @@
 //! 缓存一打开就能用，清点（数文件、算大小、删掉不该留的）可以一个目录一个目录地在后台做。
 
 mod prune;
+mod rounds;
 mod scan;
 mod snapshot;
 
@@ -21,6 +22,7 @@ use hath_protocol::settings::Settings;
 use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
+use self::rounds::{ROUND_INTERVAL, Rounds};
 use self::snapshot::Snapshot;
 
 /// 最近访问表的格数：哈希的第 5 到第 9 位十六进制数共有 2^20 种取值。
@@ -45,6 +47,8 @@ pub struct Cache {
     /// 固定归其中一把管，用 lock_dir 去拿。要同时拿 state 的话，先拿这一把。
     dir_locks: [Mutex<()>; DIR_LOCKS],
     state: Mutex<State>,
+    /// 收进来的文件一轮一轮地落盘。
+    rounds: Rounds,
 }
 
 struct State {
@@ -158,6 +162,7 @@ impl Cache {
                 unscanned,
                 remembered: HashMap::new(),
             }),
+            rounds: Rounds::new(ROUND_INTERVAL),
         })
     }
 
@@ -246,8 +251,9 @@ impl Cache {
     pub fn import(&self, temp: &Path, file: &HvFile) -> io::Result<()> {
         let path = file.local_path(&self.dir);
         // 内容先落盘再改名：不然断电之后，缓存里会留下一个长度对、内容却没写全的文件。落盘要等
-        // 磁盘，所以放在拿锁之前：临时文件只有这里在动，用不着锁，别的人也就不必陪着等
-        File::open(temp)?.sync_all()?;
+        // 磁盘，还要等它那一轮，所以放在拿锁之前：临时文件只有这里在动，用不着锁，别的人也就不必
+        // 陪着等
+        self.rounds.sync(&File::open(temp)?)?;
         let _exclusive = self.lock_dir(file.static_range());
         let existed = path.exists();
         if let Some(parent) = path.parent() {
@@ -603,7 +609,9 @@ mod tests {
             stored.extend((0..20).map(|serial| store_in(dir.path(), range, serial, DAY)));
         }
         let settings = settings_for(&stored);
-        let cache = Cache::new(dir.path(), &settings).unwrap();
+        let mut cache = Cache::new(dir.path(), &settings).unwrap();
+        // 一个接一个地收进 80 个文件：不让它们一轮一轮地等
+        cache.rounds = Rounds::new(Duration::ZERO);
 
         std::thread::scope(|scope| {
             scope.spawn(|| cache.scan(&settings, 4).unwrap());
@@ -948,6 +956,24 @@ mod tests {
             drop(held);
             assert_eq!(outcome.unwrap().unwrap_err().kind(), io::ErrorKind::NotFound);
         });
+    }
+
+    #[test]
+    fn files_that_come_in_together_all_get_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..8).map(|serial| made_up(0x0a1b, serial)).collect();
+        let cache = Cache::open(dir.path(), &settings_for(&files)).unwrap();
+
+        // 头一个当场落盘，余下的并成下一轮
+        std::thread::scope(|scope| {
+            for file in &files {
+                scope.spawn(|| import_new(&cache, temp_dir.path(), file));
+            }
+        });
+
+        assert_eq!(cache.count(), 8);
+        assert!(files.iter().all(|file| cache.holds(file)));
     }
 
     #[test]

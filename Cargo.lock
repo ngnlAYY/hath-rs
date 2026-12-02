@@ -552,6 +552,7 @@ dependencies = [
  "aws-lc-rs",
  "hath-protocol",
  "hex",
+ "libc",
  "parking_lot",
  "tempfile",
  "tracing",
