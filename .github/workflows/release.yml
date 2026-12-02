@@ -1,12 +1,12 @@
 # 推送 v 开头、与 Cargo.toml 的版本号一致的标签（比如 v0.2.0）就发布这一版：
 # 1. 核对标签与 Cargo.toml 的版本号一致，不一致什么都不发布；
-# 2. x86_64 和 aarch64 各做一次发布构建（build.yml）；
-# 3. 两个平台的镜像各在自己的机器上构建，推到 GitHub 的镜像仓库（ghcr.io/<所有者>/<仓库>，全是小写），
-#    再合成一个多平台的镜像，标签是版本号（0.2.0）；不是预发布的（标签里没有 -，比如不是
-#    v0.2.0-rc.1）再加上 主.次（0.2）和 latest；
-# 4. 在 GitHub 上建这一版的 Release，附上两个平台的程序（hath-rs-<版本号>-<目标三元组>.tar.gz）和它们的
-#    SHA-256（SHA256SUMS），说明由 GitHub 照上一版以来的提交生成。
-# 程序和镜像各构建各的，构建的命令都是 mise.toml 的 build 任务。
+# 2. 四种 CPU（x86_64、aarch64、armv7、riscv64）各做一次发布构建（build.yml）；
+# 3. 用这些程序做四种 CPU 的镜像，按摘要推到 GitHub 的镜像仓库（image.yml；ghcr.io/<所有者>/<仓库>，
+#    全是小写），再合成一个多平台的镜像，标签是版本号（0.2.0）；不是预发布的（标签里没有 -，比如
+#    不是 v0.2.0-rc.1）再加上 主.次（0.2）和 latest；
+# 4. 在 GitHub 上建这一版的 Release，附上四种 CPU 的程序（hath-rs-<版本号>-<目标三元组>.tar.gz）和它们
+#    的 SHA-256（SHA256SUMS），说明由 GitHub 照上一版以来的提交生成。
+# 镜像里的程序就是 Release 上的那一个。
 #
 # 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
 name: Release
@@ -42,56 +42,14 @@ jobs:
     uses: ./.github/workflows/build.yml
 
   image:
-    name: docker build (${{ matrix.platform }})
-    needs: version
-    strategy:
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    name: Image
+    needs: build
     permissions:
       contents: read
       packages: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # 镜像的名字只能是小写
-      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      # 镜像上的标签（label）：来源仓库、版本、提交等等。来源仓库让 GitHub 把镜像同仓库连在一起
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      # 只按摘要推上去，不打标签：两个平台都推好了，下一步再合成一个打标签
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-      - env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 1
+    uses: ./.github/workflows/image.yml
+    with:
+      push: true
 
   manifest:
     name: Publish the image

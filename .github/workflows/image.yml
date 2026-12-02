@@ -1,0 +1,104 @@
+# 镜像，四种 CPU 各一个，用的是 build.yml 构建好、留作这一次运行的制品的程序（hath-rs-<目标三元组>）：
+# 解开放进一个目录，构建镜像时拿它当 Dockerfile 里运行阶段取程序的地方（--build-arg PRODUCT=prebuilt
+# --build-context prebuilt=<目录>，见 Dockerfile 的 product 阶段）。这样镜像里的程序同 Release 上的
+# 是同一个，不再构建一遍。都在 x86_64 的机器上做：镜像里只有一步 RUN（建用户、建目录）要在那种 CPU
+# 上执行，别的 CPU 的经 QEMU。每个镜像都在里面起一下程序（--version）。
+#
+# push 为真时（release.yml）再按摘要推到 ghcr.io，不打标签，摘要作为制品 digest-<目标三元组> 留下：
+# 由 release.yml 合成一个多平台的镜像再打标签。ci.yml 只构建、不推。
+#
+# 不声明权限：推镜像要的 packages: write 由调用它的那一步给（ci.yml 不给），这里声明了反而会收回。
+#
+# 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
+name: Image
+
+on:
+  workflow_call:
+    inputs:
+      push:
+        description: 按摘要推到 ghcr.io
+        type: boolean
+        default: false
+
+jobs:
+  image:
+    name: docker build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            triple: x86_64-unknown-linux-gnu
+          - platform: linux/arm64
+            triple: aarch64-unknown-linux-gnu
+          - platform: linux/arm/v7
+            triple: armv7-unknown-linux-gnueabihf
+          - platform: linux/riscv64
+            triple: riscv64gc-unknown-linux-gnu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hath-rs-${{ matrix.triple }}
+          path: ${{ runner.temp }}
+      - run: |
+          mkdir -p "$RUNNER_TEMP/prebuilt/usr/local/bin"
+          tar --extract --gzip --file "$RUNNER_TEMP/hath-rs-$TRIPLE.tar.gz" --directory "$RUNNER_TEMP/prebuilt/usr/local/bin" hath-rs
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # 先构建到本机，在里面起一下程序
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: PRODUCT=prebuilt
+          build-contexts: prebuilt=${{ runner.temp }}/prebuilt
+          load: true
+          tags: hath-rs:check
+      - run: docker run --rm --platform "$PLATFORM" hath-rs:check --version
+
+      # 下面的只在发布时做。镜像的名字只能是小写
+      - if: inputs.push
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      # 镜像上的标签（label）：来源仓库、版本、提交等等。来源仓库让 GitHub 把镜像同仓库连在一起
+      - if: inputs.push
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+      - if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # 同上面构建的是同一个，只多了标签（label），各步都有缓存。只按摘要推上去，不打标签（tag）：
+      # 各个平台都推好了，release.yml 再合成一个打标签
+      - if: inputs.push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: PRODUCT=prebuilt
+          build-contexts: prebuilt=${{ runner.temp }}/prebuilt
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - if: inputs.push
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - if: inputs.push
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.triple }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1

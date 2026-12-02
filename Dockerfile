@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 
+# 运行阶段里的程序从哪一个阶段来：默认是构建阶段，见运行阶段前面的 product。
+ARG PRODUCT=builder
+
 # 两个阶段用同一个基础镜像。程序是静态链接的，运行阶段换成别的基础镜像也起得来；留着 Debian 是
 # 为了那里有建用户、建目录的工具，进容器里看的时候也有 shell。嵌进程序的 glibc 是构建阶段这一版
 # Debian 的：要用上它的修复，得拉新的基础镜像（docker build --pull）重新构建。
@@ -31,11 +34,19 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     mise run build \
     && cp "target/$(mise exec -- rustc --print host-tuple)/release/hath-rs" /usr/local/bin/hath-rs
 
+# 运行阶段从这里取程序。发布的镜像（.github/workflows/image.yml）用的是已经构建好、附在 Release 上的
+# 那个程序：--build-arg PRODUCT=prebuilt --build-context prebuilt=<目录>，目录里放好
+# usr/local/bin/hath-rs。那样上面的构建阶段没有谁引用，整个跳过：程序不用再构建一遍，镜像里的同
+# Release 上的是同一个；没有现成构建机的 CPU（armv7、riscv64，mise 的镜像也没有这两种）也做得出镜像。
+# 不能直接拿 --build-context builder=<目录> 顶替构建阶段：BuildKit 照样去找构建阶段用到的 mise 镜像，
+# 在 armv7、riscv64 上找不到就失败。
+FROM ${PRODUCT} AS product
+
 # 运行。出站 TLS 用的根证书编译在程序里，镜像里不必装 ca-certificates。
 FROM base
 RUN useradd --uid 1000 --user-group --no-create-home hath \
     && install --directory --owner=hath --group=hath /hath
-COPY --from=builder /usr/local/bin/hath-rs /usr/local/bin/hath-rs
+COPY --from=product /usr/local/bin/hath-rs /usr/local/bin/hath-rs
 USER hath
 # glibc 的分配器给每个线程各开一块地盘（arena），用过的内存留在各自那一块里不还给系统。
 # 限成两块：实测 500 条连接同时下载时，内存的峰值和事后占着不还的部分都少四分之一左右。

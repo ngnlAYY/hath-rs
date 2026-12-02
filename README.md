@@ -2,10 +2,10 @@
 
 [Hentai@Home](https://e-hentai.org/hentaiathome.php) 客户端的 Rust 重写：一个命令行程序，把分配给它的那部分图片缓存在本机，经 HTTPS 发给来访的浏览者，并把用户在网站上排进队列的画廊下载到本地。协议行为以官方 Java 客户端 1.6.6（Build 181）为准，向服务器报的也是这一版。
 
-- **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。每发布一版，x86_64 和 aarch64 的程序附在 [Releases](https://github.com/ngnlAYY/hath-rs/releases) 上，镜像推到 `ghcr.io/ngnlayy/hath-rs`。
+- **形态**：一个可执行文件 `hath-rs`，没有图形界面；另有 Docker 镜像（[Dockerfile](Dockerfile)）。每发布一版，x86_64、aarch64、armv7、riscv64 四种 CPU 的程序附在 [Releases](https://github.com/ngnlAYY/hath-rs/releases) 上，镜像推到 `ghcr.io/ngnlayy/hath-rs`。
 - **兼容**：命令行沿用官方客户端的写法（`--key=value`），为 hath-rust 写的命令行原样可用；缓存目录的布局、`client_login` 文件和日志文件的名字都与官方客户端相同。
 - **官方客户端之外**：条件请求与范围请求、HTTP/3（实验性）、后量子密钥交换 X25519MLKEM768 与证书压缩、给 Prometheus 的 `/metrics`、不靠中转服务器的 NAT 穿透（打洞、NAT-PMP、UPnP；打洞之后可以自己把 H@H 设置页上的端口改过来）、本机自己定的连接数与上行限制、TOML 配置文件、绑定网卡与 DSCP 标记。
-- **平台**：Linux x86_64 和 aarch64，CI 在两种机器上各检查、构建一遍；只走 IPv4。
+- **平台**：Linux x86_64、aarch64、armv7、riscv64。x86_64 和 aarch64 在 CI 的那种机器上检查、按剖面优化地构建；armv7 和 riscv64 交叉编译，不按剖面优化，测试经 QEMU 跑。只走 IPv4。
 
 ## 从哪里开始
 
@@ -47,7 +47,7 @@ docker run --detach --name hath --stop-timeout 60 \
     ghcr.io/ngnlayy/hath-rs:latest
 ```
 
-- 镜像有 x86_64 和 aarch64 两种，拉下来的是本机这一种。标签是版本号（`0.2.0`）、主.次（`0.2`）和 `latest`；预发布的版本只有版本号这一个标签。要自己构建就 `docker build --tag hath-rs .`，再把上面的镜像名换成 `hath-rs`。
+- 镜像有 x86_64、aarch64、armv7、riscv64 四种，拉下来的是本机这一种，里面的程序同 Releases 上的是同一个。标签是版本号（`0.2.0`）、主.次（`0.2`）和 `latest`；预发布的版本只有版本号这一个标签。要自己构建就 `docker build --tag hath-rs .`，再把上面的镜像名换成 `hath-rs`：只在 x86_64 和 aarch64 上行，构建阶段要在那种 CPU 上把程序练一遍，mise 的镜像也只有这两种。
 - 用 Compose 的话，最简单的写法见 [ops/compose/examples/minimal.yml](ops/compose/examples/minimal.yml)。
 
 - 五个目录都在卷 `/hath` 里；容器里的进程是 uid 1000 的用户 `hath`，挂进来的目录要让它能写。
@@ -62,7 +62,7 @@ docker run --detach --name hath --stop-timeout 60 \
 | `crates/` | 十一个库 crate，见下表 |
 | `ops/` | 运维说明与配置示例 |
 | `Dockerfile`、`.dockerignore` | 镜像：构建阶段执行 `mise run build`，运行阶段只有程序本身 |
-| `.github/workflows/` | CI（`ci.yml`）、发布（`release.yml`），两者共用的发布构建（`build.yml`） |
+| `.github/workflows/` | CI（`ci.yml`）、发布（`release.yml`），两者共用的发布构建（`build.yml`）和镜像（`image.yml`） |
 | `mise.toml`、`mise.lock` | 工具版本与命令入口 |
 | `.cargo/config.toml` | 交叉编译用的链接器，和在本机运行别的 CPU 的程序要经过的 QEMU |
 | `rust-toolchain.toml` | 固定工具链（1.100.1）；`Cargo.toml` 的 `rust-version` 与它相同 |
@@ -109,7 +109,15 @@ cargo run --locked -p hath-rs -- --help   # 调试构建，直接运行
 
 ## CI 与发布
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次推送到 `master` 和每个合并请求上，在 x86_64 和 aarch64 的机器上各检查三项：`mise run verify`；`mise run build`，再起一下产物（`--version`），打好的包留作这一次运行的制品（这一段在 [.github/workflows/build.yml](.github/workflows/build.yml)，发布时也用它）；`docker build`，再在镜像里起一下程序。这些只检查，不发布。
+[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次推送到 `master` 和每个合并请求上检查：
+
+- `mise run verify`，x86_64 和 aarch64 的机器上各一遍；
+- `mise run cross-test`：测试交叉编译到 armv7 和 riscv64，经 QEMU 跑；
+- 四种 CPU 的发布构建，再起一下产物（`--version`），打好的包留作这一次运行的制品（[.github/workflows/build.yml](.github/workflows/build.yml)，发布时也用它）；
+- 用这些包做四种 CPU 的镜像，在里面起一下程序（[.github/workflows/image.yml](.github/workflows/image.yml)，发布时也用它，只是不推）；
+- `docker build .`：从源码构建镜像，x86_64 和 aarch64 的机器上各一遍。
+
+这些只检查，不发布。
 
 推送 `v` 加上 `Cargo.toml` 里版本号的标签，[.github/workflows/release.yml](.github/workflows/release.yml) 就发布这一版：
 
@@ -118,8 +126,8 @@ git tag v0.2.0 && git push origin v0.2.0   # 先把 Cargo.toml 的 version 改�
 ```
 
 - 标签同版本号对不上，什么都不发布。
-- 两种 CPU 的程序各在自己的机器上构建（训练要在构建机上运行，所以不交叉编译），打成 `hath-rs-<版本号>-<目标三元组>.tar.gz`，连同 `SHA256SUMS` 附在这一版的 GitHub Release 上，说明由 GitHub 照上一版以来的提交生成。
-- 两种 CPU 的镜像也各在自己的机器上构建，合成一个推到 `ghcr.io/ngnlayy/hath-rs`。
+- 四种 CPU 的程序（x86_64 和 aarch64 各在自己的机器上按剖面优化地构建，armv7 和 riscv64 交叉编译）打成 `hath-rs-<版本号>-<目标三元组>.tar.gz`，连同 `SHA256SUMS` 附在这一版的 GitHub Release 上，说明由 GitHub 照上一版以来的提交生成。
+- 用这四个程序做四种 CPU 的镜像，合成一个推到 `ghcr.io/ngnlayy/hath-rs`：镜像里的程序就是 Release 上的那一个，不再构建一遍。
 - 标签里带 `-` 的（`v0.2.0-rc.1`）是预发布：Release 标成预发布，镜像只打版本号这一个标签，不动 `主.次` 和 `latest`。
 
 命令都不写在工作流里：各项任务在 `mise.toml`，镜像怎么构建在 `Dockerfile`。

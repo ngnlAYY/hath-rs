@@ -1,7 +1,11 @@
-# 每次推送到 master、每个合并请求都检查一遍，x86_64 和 aarch64 的机器上各一遍：跑提交前在本机跑的
-# 那一套（mise run verify）；做一次发布构建（build.yml），程序作为这一次运行的制品留下；再把镜像
-# 构建出来、在里面起一下程序。只检查，不发布：发布见 release.yml。命令都不写在这里：各项任务在
-# mise.toml 里，镜像怎么构建在 Dockerfile 里。
+# 每次推送到 master、每个合并请求都检查一遍：
+# - 提交前在本机跑的那一套（mise run verify），x86_64 和 aarch64 的机器上各一遍；
+# - 测试交叉编译到 armv7 和 riscv64，经 QEMU 跑（mise run cross-test）；
+# - 四种 CPU 的发布构建（build.yml），程序作为这一次运行的制品留下；
+# - 用这些程序做四种 CPU 的镜像，在里面起一下程序（image.yml，同发布时的做法一样，只是不推）；
+# - 从源码构建镜像（docker build .，别人自己构建时的做法），x86_64 和 aarch64 的机器上各一遍。
+# 只检查，不发布：发布见 release.yml。命令都不写在这里：各项任务在 mise.toml 里，镜像怎么构建在
+# Dockerfile 里。
 #
 # 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
 name: CI
@@ -24,7 +28,7 @@ jobs:
   verify:
     name: mise run verify (${{ matrix.runner }})
     strategy:
-      # 一个平台失败了，另一个照样做完：看得出是不是只有那个平台有毛病
+      # 一个平台失败了，别的照样做完：看得出是不是只有那个平台有毛病
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
@@ -44,15 +48,51 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: verify-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          key: verify-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: mise run verify
+
+  cross-test:
+    name: mise run cross-test ${{ matrix.triple }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 要装的交叉编译器和 C 库，同 build.yml
+          - triple: armv7-unknown-linux-gnueabihf
+            cross: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          - triple: riscv64gc-unknown-linux-gnu
+            cross: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ${{ matrix.cross }} qemu-user
+      # mise 固定在 Dockerfile 用的那一版，升级时两处一起改。工具链由它照 rust-toolchain.toml
+      # 和 mise.lock 装。
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.12
+      # 下载过的依赖和编译过的东西留到下一回；依赖或者工具链变了就从头来。各个平台各留各的。
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cross-test-${{ matrix.triple }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: mise run cross-test ${{ matrix.triple }}
 
   build:
     name: Build
     uses: ./.github/workflows/build.yml
 
   image:
-    name: docker build (${{ matrix.runner }})
+    name: Image
+    needs: build
+    uses: ./.github/workflows/image.yml
+
+  docker-build:
+    name: docker build . (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
