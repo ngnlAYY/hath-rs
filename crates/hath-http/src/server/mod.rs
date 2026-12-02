@@ -365,6 +365,11 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
 
 /// 服务一条已经放行的连接，直到它答复完一个请求、或者被掐断。
 async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Ticket) {
+    // 写下去的就发出去，不等对端确认了前一段再攒着一起发（Nagle）：一块数据加上 TLS 的封装
+    // 往往比整数个报文段多出一点零头，这点零头要等对端的确认，而对端可能故意晚一些才确认
+    if let Err(error) = stream.set_nodelay(true) {
+        debug!("Could not turn off Nagle's algorithm for {}: {error}", peer.ip);
+    }
     let tls = match tokio::time::timeout(READ_TIMEOUT, shared.tls.accept(stream)).await {
         Ok(Ok(tls)) => tls,
         Ok(Err(error)) => {
