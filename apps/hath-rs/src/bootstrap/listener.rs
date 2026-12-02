@@ -14,6 +14,10 @@ use super::notice;
 /// 监听队列的长度，与 tokio 的 TcpListener::bind 相同。
 const BACKLOG: u32 = 1024;
 
+/// HTTP/3 用的 UDP 套接字的收发缓冲各要这么大，与 quic-go 一样。系统默认的（Linux 常见是
+/// 208 KiB）在吞吐高的时候装不下：收不过来的包直接丢掉，对端只好重传、放慢。
+const UDP_BUFFER: usize = 7 * 1024 * 1024;
+
 /// 在 port 上开始监听。H@H 只走 IPv4。local 是本机的这一头，与出门的连接用的是同一份：只在
 /// 哪个地址上听（None 是所有的地址）、拴在哪块网卡上、给发出去的包打什么标记。
 pub(super) fn listen(local: Local, port: u16) -> Result<TcpListener, Box<dyn Error>> {
@@ -62,7 +66,26 @@ fn bind_udp(address: SocketAddr, local: Local) -> io::Result<UdpSocket> {
         tie(&socket, interface)?;
     }
     socket.bind(&address.into())?;
+    widen(&socket);
     UdpSocket::from_std(socket.into())
+}
+
+/// 把 socket 的收发缓冲放大到 UDP_BUFFER。系统的上限（Linux 的 net.core.rmem_max、wmem_max）
+/// 比它小时只放得到上限，这不算错，说一声怎么放宽；放不了也照样用。
+fn widen(socket: &Socket) {
+    let receive = socket.set_recv_buffer_size(UDP_BUFFER).and_then(|()| socket.recv_buffer_size());
+    let send = socket.set_send_buffer_size(UDP_BUFFER).and_then(|()| socket.send_buffer_size());
+    match (receive, send) {
+        (Ok(receive), Ok(send)) if receive >= UDP_BUFFER && send >= UDP_BUFFER => {}
+        (Ok(receive), Ok(send)) => info!(
+            "The system caps the UDP buffers for HTTP/3 at {} KiB (receive) and {} KiB (send). Raising net.core.rmem_max and net.core.wmem_max to {UDP_BUFFER} (on the host, when running in a container) lets them be bigger.",
+            receive / 1024,
+            send / 1024,
+        ),
+        (Err(error), _) | (_, Err(error)) => {
+            warn!("Could not enlarge the UDP buffers for HTTP/3: {error}");
+        }
+    }
 }
 
 /// 把套接字拴在网卡 interface 上（SO_BINDTODEVICE）：它只收这块网卡上来的包，发出去的也只
@@ -194,6 +217,14 @@ mod tests {
 
         assert_eq!(socket.local_addr().unwrap(), listener.local_addr().unwrap());
         assert_eq!(socket.tos_v4().unwrap(), 40);
+        // 收发缓冲放大了，最多放到系统准许的上限（Linux 报出来的是设下的两倍）
+        let ceiling = |name: &str| {
+            let path = format!("/proc/sys/net/core/{name}");
+            std::fs::read_to_string(path).unwrap().trim().parse::<usize>().unwrap() * 2
+        };
+        let socket_ref = socket2::SockRef::from(&socket);
+        assert!(socket_ref.recv_buffer_size().unwrap() >= UDP_BUFFER.min(ceiling("rmem_max")));
+        assert!(socket_ref.send_buffer_size().unwrap() >= UDP_BUFFER.min(ceiling("wmem_max")));
         // 这个号的 UDP 端口现在有人占着了
         assert!(listen_http3(&listener, local).is_none());
     }

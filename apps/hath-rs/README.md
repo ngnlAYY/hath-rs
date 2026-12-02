@@ -102,7 +102,7 @@
 | `src/bootstrap/login.rs` | 凭据的来源 |
 | `src/bootstrap/handshake.rs` | 对时、登录、报告启动完成 |
 | `src/bootstrap/storage.rs` | 目录、上次运行的残留、缓存的清点、放不放得下的检查 |
-| `src/bootstrap/listener.rs` | 监听；答 HTTP/3 时同号的 UDP 端口 |
+| `src/bootstrap/listener.rs` | 监听；答 HTTP/3 时同号的 UDP 端口，收发缓冲放大到 7 MiB（系统的上限比它小时放到上限，并说一声怎么放宽） |
 | `src/bootstrap/nat.rs` | NAT 穿透在启动流程里的那一段，以及 `--nat-probe` |
 | `src/bootstrap/site.rs` | 网站的账号从哪里来；打洞之前看网站够不够得着；打洞前后读、改设置页上的端口 |
 | `src/bootstrap/descriptors.rs`、`signals.rs`、`survive.rs` | 描述符上限、信号、接住 panic |
