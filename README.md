@@ -48,6 +48,7 @@ docker run --detach --name hath --stop-timeout 60 \
 ```
 
 - 镜像有 x86_64 和 aarch64 两种，拉下来的是本机这一种。标签是版本号（`0.2.0`）、主.次（`0.2`）和 `latest`；预发布的版本只有版本号这一个标签。要自己构建就 `docker build --tag hath-rs .`，再把上面的镜像名换成 `hath-rs`。
+- 用 Compose 的话，最简单的写法见 [ops/compose/examples/minimal.yml](ops/compose/examples/minimal.yml)。
 
 - 五个目录都在卷 `/hath` 里；容器里的进程是 uid 1000 的用户 `hath`，挂进来的目录要让它能写。
 - `--stop-timeout 60` 不能省：客户端停下来要收尾，各步的时限见 [ops/README.md](ops/README.md)。
