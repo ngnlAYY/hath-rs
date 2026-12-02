@@ -25,6 +25,7 @@ use super::handshake::log_in;
 use super::notice;
 use super::signals::continue_requested;
 use super::site::Site;
+use crate::logging;
 
 /// 穿过 NAT 的映射，和打洞时它的公网地址。
 pub(super) struct Mapping {
@@ -134,6 +135,8 @@ pub(super) async fn probe(options: &Options) -> Result<(), Box<dyn Error>> {
     let (forward, hole) = (options.forward(Protocol::Tcp, 0), options.hole());
     let reached = async { site.reach().await.map_err(|error| error.to_string()) };
     let (network, reached) = tokio::join!(survey(&forward, &hole), reached);
+    // 已经记下的日志先打出来，不然它们会落在这一页的中间
+    logging::flush();
     print!("{network}{}", site_line(reached));
     Ok(())
 }

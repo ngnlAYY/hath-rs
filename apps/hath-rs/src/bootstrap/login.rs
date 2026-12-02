@@ -11,6 +11,8 @@ use tokio::task;
 use hath_protocol::sign::Credentials;
 use tracing::{info, warn};
 
+use crate::logging;
+
 /// 数据目录里保存凭据的文件名，与官方客户端相同。
 pub(super) const CLIENT_LOGIN_FILENAME: &str = "client_login";
 
@@ -50,7 +52,11 @@ async fn enter(path: &Path) -> io::Result<Option<Credentials>> {
         return Ok(None);
     }
     // 等人输入的时候不能占着运行时的线程，不然这期间按 Ctrl+C 没有人理
-    let asking = task::spawn_blocking(|| prompt(&mut io::stdin().lock(), &mut io::stdout()));
+    let asking = task::spawn_blocking(|| {
+        // 已经记下的日志先打出来，不然它们会落在问话的后面
+        logging::flush();
+        prompt(&mut io::stdin().lock(), &mut io::stdout())
+    });
     let credentials = asking.await.map_err(io::Error::other)??;
     if let Err(error) = save(path, &credentials) {
         warn!("Could not write {}: {error}", path.display());

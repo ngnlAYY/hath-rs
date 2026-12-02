@@ -88,7 +88,7 @@
 | `<cache-dir>` | 缓存的文件，布局见 [crates/hath-cache/README.md](../../crates/hath-cache/README.md) |
 | `<temp-dir>` | 正在从上游取的文件（`proxyfile_` 开头）；与缓存放在同一个文件系统上，收进缓存时只用改名 |
 | `<download-dir>` | 下载的画廊，一个画廊一个目录 |
-| `<log-dir>/log_out`、`log_err` | 日志：`log_out` 写满 100000 条、`log_err` 写满 10000 条就换新的，原来的改名为 `.old`；上一次运行留下的也改名为 `.old`。`log_out` 里的调试信息只记这个程序自己的，依赖的库的从 INFO 记起 |
+| `<log-dir>/log_out`、`log_err` | 日志：`log_out` 写满 100000 条、`log_err` 写满 10000 条就换新的，原来的改名为 `.old`；上一次运行留下的也改名为 `.old`。`log_out` 里的调试信息只记这个程序自己的，依赖的库的从 INFO 记起。写出去在一个专门的线程上做，正常退出和出了岔子（panic）时都等它写完；被 SIGKILL 的话，排着还没写出去的那几条就没了 |
 
 启动时会删掉官方客户端留在数据目录里的 `pcache_info`、`pcache_ages`、`pcache_lru`，以及临时目录里上次运行留下的 `proxyfile_` 文件。缓存目录里的东西比分配到的 static range 还多时，先告警并等 30 秒给用户反悔，然后才清点（清点会删掉不该留的文件）。
 
@@ -107,6 +107,7 @@
 | `src/bootstrap/site.rs` | 网站的账号从哪里来；打洞之前看网站够不够得着；打洞前后读、改设置页上的端口 |
 | `src/bootstrap/descriptors.rs`、`signals.rs`、`survive.rs` | 描述符上限、信号、接住 panic |
 | `src/logging/mod.rs` | 控制台与日志文件 |
+| `src/logging/scribe.rs` | 写日志的线程：处理连接的线程只管格式化，不陪着等磁盘、等控制台那头的管道 |
 | `src/upkeep/mod.rs` | 正常运行阶段的例行事务 |
 
 新添一个选项要动三处：`cli.rs`（解析）、`help.rs`（帮助）、[ops/config/examples/hath-rs.toml](../../ops/config/examples/hath-rs.toml)（示例）。后两处由 `cli.rs` 里的测试对着：帮助里列出的每个选项，示例里都要有，而且示例里的每个选项都读得懂。
