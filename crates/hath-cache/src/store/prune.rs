@@ -49,8 +49,8 @@ impl Cache {
         let dir = self.range_dir(range);
         debug!("Cache: pruning static range {range:04x}");
 
-        let entries = match read_dir(&dir) {
-            Ok(entries) => entries,
+        let mut entries: Vec<_> = match read_dir(&dir) {
+            Ok(entries) => entries.collect(),
             Err(error) => {
                 // 不把它摘掉的话，下一轮还会选中它
                 warn!("Cache: no longer tracking static range {range:04x}: {error}");
@@ -58,15 +58,18 @@ impl Cache {
                 return again;
             }
         };
+        // 与清点一样按 inode 号的顺序看：机械盘上取元数据就是顺着盘上的位置读过去，不是一个一个
+        // 随机读。元数据照目录项取，不必再从缓存目录起把路径走一遍
+        #[cfg(unix)]
+        entries.sort_by_key(|entry| entry.as_ref().map_or(0, std::os::unix::fs::DirEntryExt::ino));
         let mut remaining_oldest: Option<SystemTime> = None;
         // 上一回歇完到现在：看文件、删文件花了多久
         let mut working = Instant::now();
         for entry in entries {
             // 列目录之后才消失的文件读不到 mtime，跳过即可
             let found = entry.ok().and_then(|entry| {
-                let path = entry.path();
-                let modified = fs::metadata(&path).and_then(|metadata| metadata.modified());
-                Some((self.file_at(&path)?, modified.ok()?))
+                let modified = entry.metadata().and_then(|metadata| metadata.modified());
+                Some((self.file_at(&entry.path())?, modified.ok()?))
             });
             let Some((file, mut modified)) = found else {
                 continue;
