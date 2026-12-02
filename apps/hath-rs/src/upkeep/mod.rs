@@ -64,8 +64,7 @@ pub(crate) fn certificate_expiring(server: &Server) -> bool {
 pub(crate) async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
     let (cache, path) = (cache.clone(), state_file.to_owned());
     match tokio::task::spawn_blocking(move || cache.save(&path)).await {
-        Ok(Ok(true)) => debug!("Saved the cache state to {}", state_file.display()),
-        Ok(Ok(false)) => debug!("Not saving the cache state while the cache is still loading"),
+        Ok(Ok(())) => debug!("Saved the cache state to {}", state_file.display()),
         Ok(Err(error)) => {
             warn!("Could not save the cache state to {}: {error}", state_file.display());
         }

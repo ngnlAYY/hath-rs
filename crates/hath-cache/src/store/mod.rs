@@ -184,21 +184,22 @@ impl Cache {
         Ok(cache)
     }
 
-    /// 把清单存进 state_file，返回存了没有：清点完之前清单是不全的，不存。
-    pub fn save(&self, state_file: &Path) -> io::Result<bool> {
+    /// 把清单存进 state_file。清点完之前也存：还没清点到的 static range 照读回来的上次那一份
+    /// 记，下次启动照样拿来对，清点到一半就重启的话，清点过的不必再看；正在清点、只算了一部分
+    /// 的不记，下次重新看。
+    pub fn save(&self, state_file: &Path) -> io::Result<()> {
         let snapshot = {
             let state = self.state.lock();
-            if !state.unscanned.is_empty() {
-                return Ok(false);
-            }
+            let scanned = state.ranges.iter().filter(|(range, _)| !state.unscanned.contains(range));
+            let unscanned =
+                state.remembered.iter().filter(|(range, _)| state.unscanned.contains(range));
             Snapshot {
                 lru: state.lru.clone(),
                 lru_cursor: state.lru_cursor,
-                ranges: state.ranges.clone(),
+                ranges: scanned.chain(unscanned).map(|(&range, &tally)| (range, tally)).collect(),
             }
         };
-        snapshot.write(state_file)?;
-        Ok(true)
+        snapshot.write(state_file)
     }
 
     /// 打开缓存目录，把其中的文件清点完才返回。
@@ -704,7 +705,7 @@ mod tests {
         let same = store_in(dir.path(), 0x0a1b, 1, DAY);
         let grown = store_in(dir.path(), 0xffff, 1, DAY);
         let settings = settings_for(&[same, grown]);
-        assert!(Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap());
+        Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap();
 
         // 截短了的文件只有逐个去看才会发现；多出一个文件的目录则非重新看不可
         fs::write(same.local_path(dir.path()), [0; 3]).unwrap();
@@ -729,7 +730,7 @@ mod tests {
         let cache = Cache::open(dir.path(), &settings).unwrap();
         import_new(&cache, temp_dir.path(), &made_up(0x0a1b, 2));
         assert!(cache.delete(&deleted).unwrap());
-        assert!(cache.save(&state_file).unwrap());
+        cache.save(&state_file).unwrap();
 
         // 这回逐个去看的话，会少算一个
         fs::write(made_up(0x0a1b, 2).local_path(dir.path()), [0; 3]).unwrap();
@@ -742,22 +743,32 @@ mod tests {
     }
 
     #[test]
-    fn the_state_is_not_saved_before_the_scan_is_complete() {
+    fn a_state_saved_before_the_scan_is_complete_keeps_the_last_one_for_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let state_file = data.path().join("state");
         let a = store_in(dir.path(), 0x0a1b, 1, DAY);
         let b = store_in(dir.path(), 0xffff, 1, DAY);
         let settings = settings_for(&[a, b]);
-        let cache = Cache::new(dir.path(), &settings).unwrap();
+        Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap();
+        // 截短了的文件只有逐个去看才会发现；多出一个文件的目录则非重新看不可
+        fs::write(b.local_path(dir.path()), [0; 3]).unwrap();
+        let added = store_in(dir.path(), 0x0a1b, 2, DAY);
 
+        // 清点了一半时存下的清单里，清点过的照这回的记，还没清点的照上次的记
+        let cache = Cache::resume(dir.path(), &settings, &state_file).unwrap();
         assert!(cache.scan_next(&settings).unwrap());
-        assert!(!cache.save(&state_file).unwrap());
-        assert!(!state_file.exists());
+        cache.save(&state_file).unwrap();
+        fs::write(added.local_path(dir.path()), [0; 3]).unwrap();
+        assert_eq!(reopened(dir.path(), &settings, &state_file).count(), 3);
+        assert!(b.local_path(dir.path()).exists());
+        assert!(added.local_path(dir.path()).exists());
 
-        cache.scan(&settings, 1).unwrap();
-        assert!(cache.save(&state_file).unwrap());
-        assert_eq!(reopened(dir.path(), &settings, &state_file).count(), 2);
+        // 正在清点、只算了一部分的不记，下次重新看
+        let cache = Cache::new(dir.path(), &settings).unwrap();
+        cache.state.lock().add(&b, SystemTime::now());
+        cache.save(&state_file).unwrap();
+        assert!(Snapshot::read(&state_file).unwrap().unwrap().ranges.is_empty());
     }
 
     #[test]
@@ -767,7 +778,7 @@ mod tests {
         let state_file = data.path().join("state");
         let file = store_in(dir.path(), 0x0a1b, 1, DAY);
         let settings = settings_for(&[file]);
-        assert!(Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap());
+        Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap();
         let mut saved = fs::read(&state_file).unwrap();
         saved.truncate(saved.len() / 2);
         fs::write(&state_file, saved).unwrap();
@@ -786,7 +797,7 @@ mod tests {
         let state_file = data.path().join("state");
         let file = store(dir.path(), b"original", DAY);
         let mut settings = settings_for(&[file]);
-        assert!(Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap());
+        Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap();
 
         fs::write(file.local_path(dir.path()), b"0riginal").unwrap();
         assert_eq!(reopened(dir.path(), &settings, &state_file).count(), 1);
@@ -804,7 +815,7 @@ mod tests {
         let ours = store_in(dir.path(), 0x0a1b, 1, DAY);
         let theirs = store_in(dir.path(), 0xffff, 1, DAY);
         let settings = settings_for(&[ours, theirs]);
-        assert!(Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap());
+        Cache::open(dir.path(), &settings).unwrap().save(&state_file).unwrap();
 
         let cache = reopened(dir.path(), &settings_for(&[ours]), &state_file);
 
@@ -821,7 +832,7 @@ mod tests {
         let settings = settings_for(&[file]);
         let cache = Cache::open(dir.path(), &settings).unwrap();
         assert!(cache.mark_recently_accessed(&file));
-        assert!(cache.save(&state_file).unwrap());
+        cache.save(&state_file).unwrap();
         // 光看 mtime 的话，它又成了很久没有人要的文件
         set_age(&file.local_path(dir.path()), 30 * DAY);
 

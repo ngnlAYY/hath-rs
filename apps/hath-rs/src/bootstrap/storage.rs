@@ -427,7 +427,7 @@ mod tests {
         let settings = stocked(&options, 11);
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
         scanning.await.unwrap().unwrap();
-        assert!(cache.save(&cache_state_file(&options)).unwrap());
+        cache.save(&cache_state_file(&options)).unwrap();
         // 截短了的文件只有逐个去看才会发现
         let cut_short = stocked_file(10).0.local_path(&options.cache_dir);
         fs::write(&cut_short, "1").unwrap();
