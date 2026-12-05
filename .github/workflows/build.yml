@@ -1,10 +1,4 @@
-# 发布构建，四种 CPU 各一份。x86_64 和 aarch64 各在自己的机器上按剖面优化地构建（mise run build）：
-# 训练要在构建机上运行插了桩的程序，交叉编译出来的练不了。armv7 和 riscv64 在 GitHub 上没有机器，在
-# x86_64 的机器上交叉编译（mise run cross），不按剖面优化。每一份起一下（--version，别的 CPU 的经
-# QEMU），连同 LICENSE 打成 hath-rs-<目标三元组>.tar.gz，作为这一次运行的制品留下（名字是
-# hath-rs-<目标三元组>）。ci.yml 和 release.yml 都调用它，自己不单独触发。
-#
-# 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
+# 四架构发布构建（x86_64/aarch64 原生 PGO，armv7/riscv64 交叉编译），供 ci.yml 与 release.yml 调用。
 name: Build
 
 on:
@@ -17,7 +11,6 @@ jobs:
   build:
     name: ${{ matrix.triple }}
     strategy:
-      # 一个平台失败了，别的照样做完：看得出是不是只有那个平台有毛病
       fail-fast: false
       matrix:
         include:
@@ -27,7 +20,6 @@ jobs:
           - runner: ubuntu-24.04-arm
             triple: aarch64-unknown-linux-gnu
             task: build
-          # 交叉编译的：要装的交叉编译器和 C 库（cross），运行产物的 QEMU（qemu）
           - runner: ubuntu-24.04
             triple: armv7-unknown-linux-gnueabihf
             task: cross armv7-unknown-linux-gnueabihf
@@ -44,12 +36,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - if: matrix.cross
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ${{ matrix.cross }} qemu-user
-      # mise 固定在 Dockerfile 用的那一版，升级时两处一起改。工具链由它照 rust-toolchain.toml
-      # 和 mise.lock 装。
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: 2026.11.12
-      # 下载过的依赖和编译过的东西留到下一回；依赖或者工具链变了就从头来。各个平台各留各的。
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -59,7 +48,7 @@ jobs:
           key: build-${{ matrix.triple }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
       - run: mise run ${{ matrix.task }}
       - run: ${{ matrix.qemu }} target/${{ matrix.triple }}/release/hath-rs --version
-      # 制品上传时会丢掉可执行的权限位，所以打成 tar 包再传
+      # 打包 tar 以保留可执行权限位。
       - run: >-
           tar --create --gzip --file hath-rs-${{ matrix.triple }}.tar.gz
           --directory target/${{ matrix.triple }}/release hath-rs

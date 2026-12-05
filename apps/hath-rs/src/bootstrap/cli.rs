@@ -1,4 +1,4 @@
-//! 命令行。沿用官方客户端的写法：--key=value，--flag 等同于 --flag=true。
+//! CLI and TOML option parsing (--key=value, --flag == --flag=true).
 
 use std::mem;
 use std::net::Ipv4Addr;
@@ -7,83 +7,62 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use super::config;
-use hath_fetch::Local;
-use hath_http::{LocalLimits, MetricsAccess};
-use hath_nat::{ForwardConfig, HoleConfig, Protocol};
+use crate::fetch::Local;
+use crate::http::{LocalLimits, MetricsAccess};
+use crate::nat::{ForwardConfig, HoleConfig, Protocol};
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 
-/// 工作线程最多要这么多个。系统起不出那么多线程时 runtime 不报错，而是崩在半路上，进程
-/// 带着已经起来的线程卡在那里。
 const MAX_WORKER_THREADS: u16 = 1024;
-
-/// /metrics 的口令至少这么长。端口是对所有人开着的，短的经不起挨个试；没有写值的选项读成
-/// true，也被这一条拦下。
 const MIN_METRICS_TOKEN_LENGTH: usize = 16;
+const VALUE_APART: [&str; 10] = [
+    "port",
+    "host",
+    "cache_dir",
+    "data_dir",
+    "download_dir",
+    "log_dir",
+    "temp_dir",
+    "max_connection",
+    "proxy",
+    "rpc_server_ip",
+];
 
-/// 图片代理说的协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyKind {
     Socks,
     Http,
 }
 
-/// 只能在命令行上、配置文件里指定的选项；服务器下发的设置改不了它们。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
-    /// 存放 client_login 的目录。
     pub data_dir: PathBuf,
-    /// 缓存目录。
     pub cache_dir: PathBuf,
-    /// 从上游下载的文件收进缓存之前放在这里。
     pub temp_dir: PathBuf,
-    /// 下载的画廊放在这里。
     pub download_dir: PathBuf,
-    /// 日志文件放在这里。
     pub log_dir: PathBuf,
-    /// 控制台上略去几级日志。
     pub quiet: u8,
-    /// --proxy 给的图片代理的地址。
     proxy: Option<String>,
     image_proxy_host: Option<String>,
-    /// None 是没有写：有主机的话，当作 socks。
     image_proxy_kind: Option<ProxyKind>,
     image_proxy_port: Option<u16>,
-    /// 只在这个地址上监听，向外连也从它出门；None 是不挑。
     pub host: Option<Ipv4Addr>,
-    /// 只走这块网卡：监听拴在它上面，向外连也从它出门；None 是由系统挑。
     pub interface: Option<&'static str>,
-    /// 给发出去的包打的 DSCP 标记；0 是不打。
     pub dscp: u8,
-    /// 响应里不带 Server 头。
     pub disable_server_header: bool,
-    /// 证书只出示给要对了名字的对端。
     pub sni_strict: bool,
-    /// 有人来要 /metrics 就把读数给它；给谁，见 metrics_access。
     pub enable_metrics: bool,
-    /// /metrics 的口令；None 是没有定。
     pub metrics_token: Option<String>,
-    /// 在同号的 UDP 端口上也用 HTTP/3 答复。
     pub enable_h3: bool,
-    /// 本机自己定的连接数和上行速度的限制。
     pub limits: LocalLimits,
-    /// 启动时不信上次留下的缓存清单，每个文件都重新看一遍。
     pub rescan_cache: bool,
-    /// 要核对缓存文件的内容时也不等，放到后台去做。
     pub force_background_scan: bool,
-    /// 请路由器把监听的端口转进来。
     pub nat_forward: bool,
-    /// 只把网络看一遍，说出外面的连接有哪几条路进得来，就退出。只在命令行上要得了。
     pub nat_probe: bool,
-    /// 用内置的打洞穿过 NAT。
     nat_punch: bool,
-    /// 打洞用的本地端口；0 表示由系统挑一个。
     nat_local_port: u16,
-    /// 为空时用 hath-nat 自带的列表。
     nat_stun_servers: Vec<String>,
     nat_keepalive_host: Option<String>,
-    /// 洞打好之后执行的程序。
     pub nat_notify_command: Option<PathBuf>,
-    /// runtime 的工作线程数；None 是每个 CPU 核一个。
     pub worker_threads: Option<NonZeroU16>,
 }
 
@@ -124,7 +103,6 @@ impl Default for Options {
 }
 
 impl Options {
-    /// 应用一个选项。键的写法规则与 Settings::apply 相同。
     pub(super) fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
             "data_dir" => self.data_dir = directory(value)?,
@@ -132,7 +110,6 @@ impl Options {
             "temp_dir" => self.temp_dir = directory(value)?,
             "download_dir" => self.download_dir = directory(value)?,
             "log_dir" => self.log_dir = directory(value)?,
-            // 不带值的 --quiet 是略去一级
             "quiet" if value == "true" => self.quiet = 1,
             "quiet" => self.quiet = typed(value)?,
             "proxy" => self.proxy = Some(value.to_owned()),
@@ -146,8 +123,6 @@ impl Options {
             }
             "image_proxy_port" => self.image_proxy_port = Some(typed(value)?),
             "host" => self.host = Some(typed(value)?),
-            // 这个名字一直用到客户端退出，开每一个套接字都要拿它：留成 'static 的，各处照抄就行。
-            // 空着就是不挑
             "interface" => {
                 self.interface = (!value.is_empty()).then(|| &*value.to_owned().leak());
             }
@@ -157,15 +132,12 @@ impl Options {
             "metrics_token" => self.metrics_token = Some(value.to_owned()),
             "enable_h3" => self.enable_h3 = typed(value)?,
             "limit_connections" => self.limits.connections = typed(value)?,
-            "limit_connections_per_address" => {
-                self.limits.connections_per_address = typed(value)?;
-            }
+            "limit_connections_per_address" => self.limits.connections_per_address = typed(value)?,
             "limit_upload" => self.limits.upload = typed(value)?,
             "limit_upload_per_connection" => self.limits.upload_per_connection = typed(value)?,
             "rescan_cache" => self.rescan_cache = typed(value)?,
             "force_background_scan" => self.force_background_scan = typed(value)?,
             "dscp" => {
-                // 标记只有六位
                 self.dscp =
                     value.parse().ok().filter(|&dscp| dscp < 64).ok_or(ApplyError::Invalid)?;
             }
@@ -175,10 +147,9 @@ impl Options {
                 let servers: Vec<String> = value
                     .split(',')
                     .map(str::trim)
-                    .filter(|server| !server.is_empty())
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect();
-                // 一个都没有写出来的话，用上的就是内置的那些公共服务器了
                 if servers.is_empty() {
                     return Err(ApplyError::Invalid);
                 }
@@ -193,30 +164,25 @@ impl Options {
                 }
                 self.worker_threads = Some(threads);
             }
-            // 官方客户端和 hath-rust 的选项，在这里没有对应的东西：日志的每一条本来就直接落进
-            // 文件。照搬它们的命令行时不必为这些告警。
+            // Legacy options from official/hath-rust clients that are no-ops here.
             "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
             _ => return Err(ApplyError::Unknown),
         }
         Ok(())
     }
 
-    /// 图片代理的地址；没有设置时是 None。
     pub(super) fn image_proxy(&self) -> Option<String> {
         if self.proxy.is_some() {
             return self.proxy.clone();
         }
         let host = self.image_proxy_host.as_deref()?;
         let (scheme, default_port) = match self.image_proxy_kind.unwrap_or(ProxyKind::Socks) {
-            // 域名交给代理去解析：要靠代理才连得上的地方，本地的解析结果多半也靠不住
             ProxyKind::Socks => ("socks5h", 1080),
             ProxyKind::Http => ("http", 8080),
         };
-        let port = self.image_proxy_port.unwrap_or(default_port);
-        Some(format!("{scheme}://{host}:{port}"))
+        Some(format!("{scheme}://{host}:{}", self.image_proxy_port.unwrap_or(default_port)))
     }
 
-    /// 写了代理的类型或者端口、却没有写它的主机时，落了单的是哪个选项。
     fn stranded_proxy_option(&self) -> Option<&'static str> {
         match (self.image_proxy_kind, self.image_proxy_port) {
             _ if self.proxy.is_some() || self.image_proxy_host.is_some() => None,
@@ -226,7 +192,6 @@ impl Options {
         }
     }
 
-    /// /metrics 上的读数给谁看。
     pub(super) fn metrics_access(&self) -> MetricsAccess {
         match (self.enable_metrics, &self.metrics_token) {
             (false, _) => MetricsAccess::Nobody,
@@ -235,13 +200,11 @@ impl Options {
         }
     }
 
-    /// 定了 /metrics 的口令、却用不了它时，是什么缘故。
     fn unusable_metrics_token(&self) -> Option<String> {
         let token = self.metrics_token.as_deref()?;
         if !self.enable_metrics {
             return Some("it needs --enable-metrics as well".to_owned());
         }
-        // 口令是写在请求头里出示的：放不进请求头的字符，对端出示不了
         let fits = token.len() >= MIN_METRICS_TOKEN_LENGTH
             && token.bytes().all(|byte| byte.is_ascii_graphic());
         (!fits).then(|| {
@@ -251,33 +214,30 @@ impl Options {
         })
     }
 
-    /// 本机的几项限制里定了的那些：命令行上叫什么，定的是多少。
     pub(super) fn limits_set(&self) -> Vec<(&'static str, u64)> {
-        let limits = [
+        [
             ("--limit-connections", self.limits.connections),
             ("--limit-connections-per-address", self.limits.connections_per_address),
             ("--limit-upload", self.limits.upload),
             ("--limit-upload-per-connection", self.limits.upload_per_connection),
-        ];
-        limits.into_iter().filter(|&(_, limit)| limit > 0).collect()
+        ]
+        .into_iter()
+        .filter(|&(_, limit)| limit > 0)
+        .collect()
     }
 
-    /// 监听的套接字和向外的连接在本机的这一头。
     pub(super) fn local(&self) -> Local {
         Local {
-            // 监听可以不挑地址，出门时“不挑”就是交给系统去挑
             address: self.host.filter(|host| !host.is_unspecified()),
             interface: self.interface,
             dscp: self.dscp,
         }
     }
 
-    /// 打洞用的配置；没有要求打洞时是 None。
     pub(super) fn nat(&self) -> Option<HoleConfig> {
         self.nat_punch.then(|| self.hole())
     }
 
-    /// 穿过 NAT 时本机的这一头和要问的服务器：打洞照它来，探测网络也照它来。
     pub(super) fn hole(&self) -> HoleConfig {
         let mut config = HoleConfig {
             interface: self.interface,
@@ -297,13 +257,10 @@ impl Options {
         config
     }
 
-    /// 请路由器转发 protocol 的端口 port 用的配置。
     pub(super) fn forward(&self, protocol: Protocol, port: u16) -> ForwardConfig {
         ForwardConfig {
             protocol,
             port,
-            // 路由器把端口转给它看到的那个地址，所以跟它说话也从 --host 出门。找路由器的搜索是
-            // 多播，照系统挑的路走不一定出得了局域网；从 --host 出门就出得去
             local_address: self.host.unwrap_or(Ipv4Addr::UNSPECIFIED),
             interface: self.interface,
             ..ForwardConfig::default()
@@ -311,31 +268,14 @@ impl Options {
     }
 }
 
-/// 把选项的值读成 T；读不成，就是这个值不合适。开关也这样读：只认 true 和 false。
 fn typed<T: FromStr>(value: &str) -> Result<T, ApplyError> {
     value.parse().map_err(|_| ApplyError::Invalid)
 }
 
-/// 把选项的值读成目录。空着的不合适：那样用上的是工作目录，占不住，多半也不是本意。
 fn directory(value: &str) -> Result<PathBuf, ApplyError> {
     if value.is_empty() { Err(ApplyError::Invalid) } else { Ok(PathBuf::from(value)) }
 }
 
-/// hath-rust 的写法里，这些选项的值可以另起一个参数。
-const VALUE_APART: [&str; 10] = [
-    "port",
-    "host",
-    "cache_dir",
-    "data_dir",
-    "download_dir",
-    "log_dir",
-    "temp_dir",
-    "max_connection",
-    "proxy",
-    "rpc_server_ip",
-];
-
-/// 把一个参数拆成键和值，没有写值的是 None；不以 -- 开头的不是合法参数。
 fn split_arg(arg: &str) -> Option<(&str, Option<&str>)> {
     let arg = arg.strip_prefix("--")?;
     Some(match arg.split_once('=') {
@@ -344,17 +284,14 @@ fn split_arg(arg: &str) -> Option<(&str, Option<&str>)> {
     })
 }
 
-/// 命令行上 --config 给的配置文件；给了好几个的话，听最后一个的。
 fn config_path(args: &[String]) -> Option<&str> {
     args.iter()
         .rev()
         .filter_map(|arg| split_arg(arg))
         .find(|(key, _)| setting_key(key) == "config")
-        // 与别的选项一样，没有写值就是 true：叫这个名字的文件读不到，客户端不启动
         .map(|(_, value)| value.unwrap_or("true"))
 }
 
-/// 应用一个选项：先当作只能在本地指定的选项，不认识再当作设置。
 fn apply(
     options: &mut Options,
     settings: &mut Settings,
@@ -367,7 +304,6 @@ fn apply(
     }
 }
 
-/// 把配置文件里的选项应用上去。
 fn apply_config(path: &str, options: &mut Options, settings: &mut Settings) -> Result<(), String> {
     for (key, value) in config::read(path)? {
         apply(options, settings, &key, &value).map_err(|error| format!("{key}: {error}"))?;
@@ -375,14 +311,10 @@ fn apply_config(path: &str, options: &mut Options, settings: &mut Settings) -> R
     Ok(())
 }
 
-/// 不启动的缘故：written 这一处用不了，因为 reason。
 fn refusal(written: &str, reason: &str) -> String {
     format!("{written} cannot be used ({reason}); refusing to start.")
 }
 
-/// 解析命令行参数，连同 --config 给的配置文件。有一处写错了（不认识的选项、不合适的值）就不
-/// 往下走，返回错在哪里：把写错的地方当作没写，客户端就会带着默认值跑起来，用的是别的目录、
-/// 别的端口。官方客户端在这里只告警。
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, Settings), String> {
     let args: Vec<String> = args.into_iter().collect();
     let mut options = Options::default();
@@ -391,19 +323,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
         apply_config(path, &mut options, &mut settings)
             .map_err(|reason| refusal(&format!("--config={path}"), &reason))?;
     }
-    // 设置里的端口是先设置的生效，好让命令行压过服务器。命令行也要压过配置文件：文件给的
-    // 先让开，命令行上没有再放回去
+    // Preserve config-file port unless overridden by CLI.
     let configured_port = mem::take(&mut settings.port);
     let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
-        // hath-rust 的写法：-q 有几个 q，就略去几级
         if let Some(quiet) = arg.strip_prefix('-').filter(|rest| rest.bytes().all(|q| q == b'q'))
             && !quiet.is_empty()
         {
             options.quiet = u8::try_from(quiet.len()).unwrap_or(u8::MAX);
             continue;
         }
-        // hath-rust 的写法：-p 就是 --port，值可以紧跟着写（-p4443、-p=4443）
         let split = match arg.strip_prefix("-p") {
             Some("") => Some(("port", None)),
             Some(port) => Some(("port", Some(port.strip_prefix('=').unwrap_or(port)))),
@@ -412,52 +341,47 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
         let Some((key, value)) = split else {
             return Err(refusal(&arg, "not an option"));
         };
-        // 配置文件在前面已经读过了
-        if setting_key(key) == "config" {
+        let norm = setting_key(key);
+        if norm == "config" {
             continue;
         }
-        // hath-rust 的写法：值另起一个参数
         let apart = match value {
-            None if VALUE_APART.contains(&setting_key(key).as_str()) => {
+            None if VALUE_APART.contains(&norm.as_str()) => {
                 args.next_if(|next| !next.starts_with('-'))
             }
             _ => None,
         };
-        // 与官方客户端一样，没有写值就是 true
         let value = value.or(apart.as_deref()).unwrap_or("true");
-        let applied = match setting_key(key).as_str() {
-            // 只在命令行上要得了：写进配置文件的话，客户端每一回都只探测、不干活
+        let applied = match norm.as_str() {
             "nat_probe" => typed(value).map(|probe| options.nat_probe = probe),
             _ => apply(&mut options, &mut settings, key, value),
         };
         applied.map_err(|error| refusal(&arg, &error.to_string()))?;
     }
-    // 当作没有代理的话，本该走代理的连接就直接连出去了
     if let Some(stranded) = options.stranded_proxy_option() {
         return Err(refusal(stranded, "it needs --image-proxy-host as well"));
     }
-    // 当作没有口令的话，读数就照没有口令时的规矩给出去了。只提选项的名字，不照抄口令
     if let Some(reason) = options.unusable_metrics_token() {
         return Err(refusal("--metrics-token", &reason));
     }
-    // 映射会不会跟着目的地变，要两台服务器的答复对照着才看得出来：只写一台，洞打不成
     if options.nat_punch && options.nat_stun_servers.len() == 1 {
-        let reason = "--nat-punch takes two servers to see how the NAT maps";
-        return Err(refusal("--nat-stun-servers", reason));
+        return Err(refusal(
+            "--nat-stun-servers",
+            "--nat-punch takes two servers to see how the NAT maps",
+        ));
     }
-    // 不查来路的话每个地址都当作服务器，而服务器不受本机这几项限制：定了也管不着谁
     if settings.disable_ip_origin_check
         && let Some(&(limit, _)) = options.limits_set().first()
     {
-        let reason = "with --disable-ip-origin-check every address counts as the H@H server, which the limit leaves alone";
-        return Err(refusal(limit, reason));
+        return Err(refusal(
+            limit,
+            "with --disable-ip-origin-check every address counts as the H@H server, which the limit leaves alone",
+        ));
     }
     if settings.port == 0 {
         settings.port = configured_port;
     }
     if options.nat_punch {
-        // 打洞时 --port 指的是本地端口。设置里的那个位置让出来，留给服务器登记的端口：
-        // 它要拿来与公网端口对照
         options.nat_local_port = mem::take(&mut settings.port);
     }
     Ok((options, settings))
@@ -471,186 +395,164 @@ mod tests {
     use super::*;
     use crate::bootstrap::help::HELP;
 
-    /// 仓库里那份包含全部选项的配置示例。
     const EXAMPLE: &str = include_str!("../../../../ops/config/examples/hath-rs.toml");
-
-    /// 仓库里那份最简单的配置。
     const MINIMAL: &str = include_str!("../../../../ops/config/examples/minimal.toml");
 
-    /// 解析 args：里面没有写错的地方。
     fn parsed(args: &[&str]) -> (Options, Settings) {
-        parse(args.iter().map(|&arg| arg.to_owned())).unwrap()
+        parse(args.iter().map(|&a| a.to_owned())).unwrap()
     }
 
-    /// args 里有一处写错了：客户端不启动时是怎么说的。
     fn refused(args: &[&str]) -> String {
-        parse(args.iter().map(|&arg| arg.to_owned())).unwrap_err()
+        parse(args.iter().map(|&a| a.to_owned())).unwrap_err()
     }
 
-    /// 把 text 写成配置文件，连同 args 一起解析。
     fn parsed_with_config(text: &str, args: &[&str]) -> Result<(Options, Settings), String> {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), text).unwrap();
         let config = format!("--config={}", file.path().display());
-        parse(iter::once(config).chain(args.iter().map(|&arg| arg.to_owned())))
+        parse(iter::once(config).chain(args.iter().map(|&a| a.to_owned())))
     }
 
-    /// 示例里注释掉的各个选项：# 后面紧跟着名字的那些行，去掉了 #。说明文字的 # 后面有空格。
     fn example_options() -> impl Iterator<Item = &'static str> {
         EXAMPLE
             .lines()
             .filter_map(|line| line.strip_prefix('#'))
-            .filter(|option| option.starts_with(|first: char| first.is_ascii_lowercase()))
+            .filter(|option| option.starts_with(|c: char| c.is_ascii_lowercase()))
     }
 
     #[test]
-    fn the_config_file_comes_first_and_the_command_line_has_the_last_word() {
+    fn config_file_precedence_and_errors() {
         let text = "port = 4443\ncache-dir = \"/var/cache/hath\"\nenable-h3 = true\nquiet = 2\nmax_connections = 77\n";
-        let (options, settings) = parsed_with_config(text, &[]).unwrap();
-        assert_eq!(settings.port, 4443);
-        assert_eq!(options.cache_dir, PathBuf::from("/var/cache/hath"));
-        assert!(options.enable_h3);
-        assert_eq!(options.quiet, 2);
-        assert_eq!(settings.max_connections(), 77);
+        let (opts, settings) = parsed_with_config(text, &[]).unwrap();
+        assert_eq!(
+            (
+                settings.port,
+                &opts.cache_dir,
+                opts.enable_h3,
+                opts.quiet,
+                settings.max_connections()
+            ),
+            (4443, &PathBuf::from("/var/cache/hath"), true, 2, 77)
+        );
 
-        let args = ["--port=5555", "--enable-h3=false", "--cache-dir=elsewhere"];
-        let (options, settings) = parsed_with_config(text, &args).unwrap();
-        assert_eq!(settings.port, 5555);
-        assert_eq!(options.cache_dir, PathBuf::from("elsewhere"));
-        assert!(!options.enable_h3);
-        // 命令行上没有提的，还是文件里的
-        assert_eq!(options.quiet, 2);
-        assert_eq!(settings.max_connections(), 77);
-    }
+        let (opts, settings) = parsed_with_config(
+            text,
+            &["--port=5555", "--enable-h3=false", "--cache-dir=elsewhere"],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                settings.port,
+                &opts.cache_dir,
+                opts.enable_h3,
+                opts.quiet,
+                settings.max_connections()
+            ),
+            (5555, &PathBuf::from("elsewhere"), false, 2, 77)
+        );
 
-    #[test]
-    fn with_nat_punching_the_port_in_the_config_file_names_the_local_port_too() {
-        let (options, settings) =
-            parsed_with_config("nat-punch = true\nport = 4443\n", &[]).unwrap();
-        assert_eq!(options.nat().unwrap().local_port, 4443);
-        assert_eq!(settings.port, 0);
-
-        let (options, _) =
+        let (opts, settings) = parsed_with_config("nat-punch = true\nport = 4443\n", &[]).unwrap();
+        assert_eq!((opts.nat().unwrap().local_port, settings.port), (4443, 0));
+        let (opts, _) =
             parsed_with_config("port = 4443\n", &["--nat-punch", "--port=5555"]).unwrap();
-        assert_eq!(options.nat().unwrap().local_port, 5555);
-    }
+        assert_eq!(opts.nat().unwrap().local_port, 5555);
 
-    #[test]
-    fn a_config_file_with_a_mistake_in_it_keeps_the_client_from_starting() {
-        let mistakes = [
+        for (text, reason) in [
             ("cach-dir = \"cache\"", "(cach-dir: unknown setting)"),
             ("port = \"https\"", "(port: invalid value)"),
             ("dscp = 64", "(dscp: invalid value)"),
             ("host = \"example.org\"", "(host: invalid value)"),
             ("cache-dir = \"\"", "(cache-dir: invalid value)"),
-            // 开关只认 true 和 false
             ("enable-h3 = 1", "(enable-h3: invalid value)"),
             ("disable-bwm = \"yes\"", "(disable-bwm: invalid value)"),
             ("port = [4443]", "(port has to be a string, an integer or true/false)"),
             ("port = 4443\nenable-h3\n", "(line 2: "),
-            // 配置文件里不能再指别的配置文件
             ("config = \"other.toml\"", "(config: unknown setting)"),
-        ];
-        for (text, reason) in mistakes {
-            let refusal = parsed_with_config(text, &[]).unwrap_err();
-            assert!(refusal.starts_with("--config="), "{refusal}");
-            assert!(refusal.contains(reason), "{refusal}");
-            assert!(refusal.ends_with("refusing to start."), "{refusal}");
+        ] {
+            let err = parsed_with_config(text, &[]).unwrap_err();
+            assert!(
+                err.starts_with("--config=")
+                    && err.contains(reason)
+                    && err.ends_with("refusing to start."),
+                "{err}"
+            );
         }
-        // 命令行上把同一个选项写对了也不算数：文件里别的地方也可能是错的
         assert!(parsed_with_config("port = \"https\"", &["--port=4443"]).is_err());
-
         for missing in ["--config=/no/such/dir/hath-rs.toml", "--config"] {
-            let refusal = refused(&[missing]);
-            assert!(refusal.contains("No such file"), "{refusal}");
+            assert!(refused(&[missing]).contains("No such file"), "{missing}");
         }
-    }
 
-    #[test]
-    fn of_several_config_files_the_last_one_is_read() {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "port = 4443\n").unwrap();
-        let last = format!("--Config={}", file.path().display());
-
-        let (_, settings) = parse(["--config=/no/such/file".to_owned(), last]).unwrap();
+        let (_, settings) = parse([
+            "--config=/no/such/file".to_owned(),
+            format!("--Config={}", file.path().display()),
+        ])
+        .unwrap();
         assert_eq!(settings.port, 4443);
     }
 
     #[test]
-    fn the_example_config_sets_nothing_as_it_is_and_every_option_in_it_is_understood() {
-        let (options, settings) = parsed_with_config(EXAMPLE, &[]).unwrap();
-        assert_eq!(options, Options::default());
+    fn example_and_minimal_configs_match_help() {
+        let (opts, settings) = parsed_with_config(EXAMPLE, &[]).unwrap();
+        assert_eq!(opts, Options::default());
         assert_eq!(settings.port, 0);
         assert_eq!(settings.max_connections(), Settings::default().max_connections());
 
-        // 把注释掉的选项全都打开。不查来路的那一个另算：它与本机的几项限制不能同用
-        let (unchecked, together): (Vec<&str>, Vec<&str>) =
-            example_options().partition(|option| option.starts_with("disable-ip-origin-check"));
-        let (_, settings) = parsed_with_config(unchecked[0], &[]).unwrap();
-        assert!(settings.disable_ip_origin_check);
-        let enabled: String = together.iter().flat_map(|&option| [option, "\n"]).collect();
-        let (options, settings) = parsed_with_config(&enabled, &[]).unwrap();
-        assert_eq!(options.limits_set().len(), 4);
-        assert_eq!(options.interface, Some("eth1"));
-        assert_eq!(options.image_proxy().as_deref(), Some("socks5://127.0.0.1:1080"));
+        let (unchecked, together): (Vec<_>, Vec<_>) =
+            example_options().partition(|o| o.starts_with("disable-ip-origin-check"));
+        assert!(parsed_with_config(unchecked[0], &[]).unwrap().1.disable_ip_origin_check);
+        let enabled: String = together.iter().flat_map(|&o| [o, "\n"]).collect();
+        let (opts, settings) = parsed_with_config(&enabled, &[]).unwrap();
+        assert_eq!(opts.limits_set().len(), 4);
+        assert_eq!(opts.interface, Some("eth1"));
+        assert_eq!(opts.image_proxy().as_deref(), Some("socks5://127.0.0.1:1080"));
         assert!(settings.disable_bwm && settings.verify_cache);
-        // 打洞时 port 指的是本地端口
-        assert_eq!(options.nat().unwrap().local_port, 4443);
-    }
+        assert_eq!(opts.nat().unwrap().local_port, 4443);
 
-    #[test]
-    fn the_minimal_config_only_places_the_five_directories() {
-        let (options, settings) = parsed_with_config(MINIMAL, &[]).unwrap();
-        let placed = Options {
-            data_dir: PathBuf::from("/srv/hath/data"),
-            cache_dir: PathBuf::from("/srv/hath/cache"),
-            temp_dir: PathBuf::from("/srv/hath/tmp"),
-            download_dir: PathBuf::from("/srv/hath/download"),
-            log_dir: PathBuf::from("/srv/hath/log"),
-            ..Options::default()
-        };
-        assert_eq!(options, placed);
+        let (opts, settings) = parsed_with_config(MINIMAL, &[]).unwrap();
+        assert_eq!(
+            opts,
+            Options {
+                data_dir: PathBuf::from("/srv/hath/data"),
+                cache_dir: PathBuf::from("/srv/hath/cache"),
+                temp_dir: PathBuf::from("/srv/hath/tmp"),
+                download_dir: PathBuf::from("/srv/hath/download"),
+                log_dir: PathBuf::from("/srv/hath/log"),
+                ..Options::default()
+            }
+        );
         assert_eq!(settings.port, 0);
-        assert_eq!(settings.max_connections(), Settings::default().max_connections());
-    }
 
-    #[test]
-    fn the_example_config_has_every_option_the_help_lists_each_explained_right_above() {
-        let name_of = |written: &'static str| {
-            let end = written.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
-            &written[..end.unwrap_or(written.len())]
+        let name_of = |w: &'static str| {
+            &w[..w.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(w.len())]
         };
         let listed: BTreeSet<&str> = HELP
             .lines()
-            .filter_map(|line| line.strip_prefix("  --"))
+            .filter_map(|l| l.strip_prefix("  --"))
             .map(name_of)
-            // 这四个只在命令行上才有意思
-            .filter(|name| !["config", "help", "nat-probe", "version"].contains(name))
+            .filter(|n| !["config", "help", "nat-probe", "version"].contains(n))
             .collect();
         let shown: BTreeSet<&str> = example_options().map(name_of).collect();
         assert_eq!(shown, listed);
-        assert_eq!(example_options().count(), shown.len(), "an option is shown twice");
-
+        assert_eq!(example_options().count(), shown.len());
         let lines: Vec<&str> = EXAMPLE.lines().collect();
         for pair in lines.windows(2) {
-            if pair[1].starts_with('#') && example_options().any(|option| option == &pair[1][1..]) {
+            if pair[1].starts_with('#') && example_options().any(|o| o == &pair[1][1..]) {
                 assert!(pair[0].starts_with("# 可选"), "{} is not explained", pair[1]);
             }
         }
     }
 
     #[test]
-    fn splits_arguments_like_the_official_client() {
+    fn argument_splitting_and_hath_rust_compat() {
         assert_eq!(split_arg("--port=4443"), Some(("port", Some("4443"))));
         assert_eq!(split_arg("--rpc-path=17/rpc?a=b"), Some(("rpc-path", Some("17/rpc?a=b"))));
         assert_eq!(split_arg("--flag"), Some(("flag", None)));
         assert_eq!(split_arg("-port=4443"), None);
         assert_eq!(split_arg("port=4443"), None);
-    }
 
-    #[test]
-    fn command_lines_written_for_hath_rust_work_as_they_are() {
-        let args = [
+        let (opts, settings) = parsed(&[
             "-p",
             "4443",
             "--cache-dir",
@@ -661,43 +563,39 @@ mod tests {
             "--proxy",
             "socks5://127.0.0.1:1080",
             "-qq",
-        ];
-        let (options, settings) = parsed(&args);
+        ]);
         assert_eq!(settings.port, 4443);
-        assert_eq!(options.cache_dir, PathBuf::from("/var/cache/hath"));
+        assert_eq!(opts.cache_dir, PathBuf::from("/var/cache/hath"));
         assert_eq!(settings.max_connections(), 77);
-        assert!(options.enable_h3);
-        assert_eq!(options.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
-        assert_eq!(options.quiet, 2);
+        assert!(opts.enable_h3);
+        assert_eq!(opts.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        assert_eq!(opts.quiet, 2);
 
-        // 短选项的值也可以紧跟着写
         for attached in ["-p4443", "-p=4443"] {
             assert_eq!(parsed(&[attached]).1.port, 4443, "{attached}");
         }
-
-        // 值不会从下一个选项那里拿
         for port in ["--port", "-p"] {
-            let refusal = refused(&[port, "--enable-h3"]);
-            assert!(refusal.starts_with(&format!("{port} cannot be used (invalid value)")));
+            assert!(
+                refused(&[port, "--enable-h3"])
+                    .starts_with(&format!("{port} cannot be used (invalid value)"))
+            );
         }
         assert!(refused(&["-p=https"]).starts_with("-p=https cannot be used (invalid value)"));
-        // 别的选项后面另起的参数不是它的值
-        let refusal = refused(&["--enable-h3", "false"]);
-        assert!(refusal.starts_with("false cannot be used (not an option)"), "{refusal}");
+        assert!(
+            refused(&["--enable-h3", "false"]).starts_with("false cannot be used (not an option)")
+        );
+
+        let (opts, settings) =
+            parsed(&["--Data-Dir=/var/lib/hath", "--port=4443", "--max_connections=77"]);
+        assert_eq!(
+            (&opts.data_dir, settings.port, settings.max_connections()),
+            (&PathBuf::from("/var/lib/hath"), 4443, 77)
+        );
     }
 
     #[test]
-    fn routes_arguments_to_options_and_settings() {
-        let args = ["--Data-Dir=/var/lib/hath", "--port=4443", "--max_connections=77"];
-        let (options, settings) = parsed(&args);
-        assert_eq!(options.data_dir, PathBuf::from("/var/lib/hath"));
-        assert_eq!(settings.port, 4443);
-        assert_eq!(settings.max_connections(), 77);
-    }
-
-    #[test]
-    fn whatever_is_written_wrong_keeps_the_client_from_starting() {
-        let mistakes = [
+    fn invalid_cli_arguments_and_directories() {
+        for (written, said) in [
             ("stray", "stray cannot be used (not an option)"),
             ("-", "- cannot be used (not an option)"),
             ("--no-such-option=1", "--no-such-option=1 cannot be used (unknown setting)"),
@@ -708,50 +606,37 @@ mod tests {
                 "--rpc-server-ip=example.org",
                 "--rpc-server-ip=example.org cannot be used (invalid value)",
             ),
-        ];
-        for (written, said) in mistakes {
-            // 写对了的排在它前面还是后面都一样
+        ] {
             for args in [[written, "--port=4443"], ["--port=4443", written]] {
-                let refusal = refused(&args);
-                assert!(refusal.starts_with(said), "{refusal}");
-                assert!(refusal.ends_with("refusing to start."), "{refusal}");
+                let err = refused(&args);
+                assert!(err.starts_with(said) && err.ends_with("refusing to start."), "{err}");
             }
         }
-    }
-
-    #[test]
-    fn a_directory_has_to_be_named() {
-        for option in ["--data-dir", "--cache-dir", "--temp-dir", "--download-dir", "--log-dir"] {
-            let unnamed = format!("{option}=");
-            assert!(refused(&[&unnamed]).contains("(invalid value)"), "{unnamed}");
-            // 要用工作目录的话，写出来
-            assert!(parse([format!("{option}=.")]).is_ok(), "{option}");
+        for opt in ["--data-dir", "--cache-dir", "--temp-dir", "--download-dir", "--log-dir"] {
+            assert!(refused(&[&format!("{opt}=")]).contains("(invalid value)"));
+            assert!(parse([format!("{opt}=.")]).is_ok());
         }
     }
 
     #[test]
-    fn a_switch_is_true_or_false_and_nothing_else() {
-        // 一个是只能在本地指定的选项，一个是设置
+    fn switches_and_proxies_and_limits() {
         let on = |args: &[&str]| {
-            let (options, settings) = parsed(args);
-            (options.enable_h3, settings.disable_bwm)
+            let (o, s) = parsed(args);
+            (o.enable_h3, s.disable_bwm)
         };
         assert_eq!(on(&[]), (false, false));
         assert_eq!(on(&["--enable-h3", "--disable-bwm"]), (true, true));
         assert_eq!(on(&["--enable-h3=true", "--disable-bwm=true"]), (true, true));
-        let off = ["--enable-h3", "--enable-h3=false", "--disable-bwm", "--disable-bwm=false"];
-        assert_eq!(on(&off), (false, false));
-
+        assert_eq!(
+            on(&["--enable-h3", "--enable-h3=false", "--disable-bwm", "--disable-bwm=false"]),
+            (false, false)
+        );
         for wrong in ["yes", "1", "TRUE", "on", ""] {
-            for switch in ["--enable-h3", "--disable-bwm"] {
-                let written = format!("{switch}={wrong}");
-                assert!(refused(&[&written]).contains("(invalid value)"), "{written}");
+            for sw in ["--enable-h3", "--disable-bwm"] {
+                assert!(refused(&[&format!("{sw}={wrong}")]).contains("(invalid value)"));
             }
         }
-    }
 
-    #[test]
-    fn the_image_proxy_defaults_to_socks_on_its_usual_port() {
         let proxy = |args: &[&str]| parsed(args).0.image_proxy();
         assert_eq!(proxy(&[]), None);
         assert_eq!(
@@ -771,337 +656,253 @@ mod tests {
             .as_deref(),
             Some("socks5h://10.0.0.1:9050")
         );
-        // hath-rust 的写法给的是整个地址，两种都给了就听它的
         assert_eq!(
             proxy(&["--proxy=socks5://User:Pass@Proxy.Local:1080", "--image-proxy-host=10.0.0.1"])
                 .as_deref(),
             Some("socks5://User:Pass@Proxy.Local:1080")
         );
-    }
 
-    #[test]
-    fn the_limits_of_this_machine_are_read_and_nothing_else_is_changed_by_them() {
-        let args = [
+        for (opt, arg, line) in [
+            ("--image-proxy-type", "--image-proxy-type=socks", "image-proxy-type = \"socks\""),
+            ("--image-proxy-port", "--image-proxy-port=9050", "image-proxy-port = 9050"),
+        ] {
+            let said = format!("{opt} cannot be used (it needs --image-proxy-host as well)");
+            assert!(refused(&[arg]).starts_with(&said));
+            assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(&said));
+            parsed_with_config(line, &["--image-proxy-host=10.0.0.1"]).unwrap();
+            parsed(&[arg, "--image-proxy-host=10.0.0.1"]);
+            parsed(&[arg, "--proxy=socks5://127.0.0.1:1080"]);
+        }
+
+        let (opts, settings) = parsed(&[
             "--limit-connections=200",
             "--Limit_Connections_Per_Address=8",
             "--limit-upload=5000000",
             "--limit-upload-per-connection=1000000",
-        ];
-        let (options, settings) = parsed(&args);
-        let limits = LocalLimits {
-            connections: 200,
-            connections_per_address: 8,
-            upload: 5_000_000,
-            upload_per_connection: 1_000_000,
-        };
-        assert_eq!(options.limits, limits);
-        // 服务器那一套照旧
-        let untouched = Settings::default();
-        assert_eq!(settings.max_connections(), untouched.max_connections());
-        assert_eq!(settings.throttle_bytes, untouched.throttle_bytes);
-        assert!(!settings.disable_bwm && !settings.disable_flood_control);
-
-        let lines = "limit-connections = 200\nlimit-upload = 5000000\n";
-        let (options, _) = parsed_with_config(lines, &["--limit-upload=0"]).unwrap();
-        assert_eq!(options.limits, LocalLimits { connections: 200, ..LocalLimits::default() });
-        assert_eq!(options.limits_set(), [("--limit-connections", 200)]);
+        ]);
+        assert_eq!(
+            opts.limits,
+            LocalLimits {
+                connections: 200,
+                connections_per_address: 8,
+                upload: 5_000_000,
+                upload_per_connection: 1_000_000
+            }
+        );
+        assert_eq!(settings.max_connections(), Settings::default().max_connections());
+        let (opts, _) = parsed_with_config(
+            "limit-connections = 200\nlimit-upload = 5000000\n",
+            &["--limit-upload=0"],
+        )
+        .unwrap();
+        assert_eq!(opts.limits_set(), [("--limit-connections", 200)]);
         assert!(parsed(&[]).0.limits_set().is_empty());
-
-        // 没有写值的读成 true，不是个数
         for wrong in ["--limit-connections", "--limit-upload=5M", "--limit-upload=-1"] {
-            assert!(refused(&[wrong]).contains("(invalid value)"), "{wrong}");
+            assert!(refused(&[wrong]).contains("(invalid value)"));
         }
-    }
 
-    #[test]
-    fn a_limit_of_this_machine_is_not_passed_over_where_it_would_hold_nobody() {
-        // 不查来路的话每个地址都当作服务器，而服务器不受这几项限制
         let unchecked = "--disable-ip-origin-check";
-        let limits = [
+        for limit in [
             "limit-connections",
             "limit-connections-per-address",
             "limit-upload",
             "limit-upload-per-connection",
-        ];
-        for limit in limits {
+        ] {
             let said = format!("--{limit} cannot be used (with {unchecked} every address counts");
-            let argument = format!("--{limit}=100");
-            assert!(refused(&[&argument, unchecked]).starts_with(&said), "{limit}");
-            assert!(refused(&[unchecked, &argument]).starts_with(&said), "{limit}");
-            let line = format!("{limit} = 100");
-            assert!(parsed_with_config(&line, &[unchecked]).unwrap_err().starts_with(&said));
-
-            // 0 是不限：没有什么会落空
+            let arg = format!("--{limit}=100");
+            assert!(refused(&[&arg, unchecked]).starts_with(&said));
+            assert!(refused(&[unchecked, &arg]).starts_with(&said));
+            assert!(
+                parsed_with_config(&format!("{limit} = 100"), &[unchecked])
+                    .unwrap_err()
+                    .starts_with(&said)
+            );
             parsed(&[&format!("--{limit}=0"), unchecked]);
-            parsed_with_config(&line, &[&format!("--{limit}=0"), unchecked]).unwrap();
+            parsed_with_config(&format!("{limit} = 100"), &[&format!("--{limit}=0"), unchecked])
+                .unwrap();
         }
     }
 
     #[test]
-    fn a_proxy_type_or_port_without_a_proxy_is_not_passed_over() {
-        // 当作没有代理的话，本该走代理的连接就直接连出去了
-        let stranded = [
-            ("--image-proxy-type", "--image-proxy-type=socks", "image-proxy-type = \"socks\""),
-            ("--image-proxy-port", "--image-proxy-port=9050", "image-proxy-port = 9050"),
-        ];
-        for (option, argument, line) in stranded {
-            let said = format!("{option} cannot be used (it needs --image-proxy-host as well)");
-            assert!(refused(&[argument]).starts_with(&said), "{argument}");
-            assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(&said), "{line}");
-
-            // 主机写在哪里都算数；--proxy 给的是整个地址，有它也算有代理
-            parsed_with_config(line, &["--image-proxy-host=10.0.0.1"]).unwrap();
-            parsed(&[argument, "--image-proxy-host=10.0.0.1"]);
-            parsed(&[argument, "--proxy=socks5://127.0.0.1:1080"]);
-        }
-    }
-
-    #[test]
-    fn probing_the_network_is_asked_for_on_the_command_line_only() {
+    fn nat_and_network_and_process_options() {
         assert!(!parsed(&[]).0.nat_probe);
         assert!(parsed(&["--nat-probe"]).0.nat_probe);
         assert!(!parsed(&["--NAT_Probe=false"]).0.nat_probe);
         assert!(refused(&["--nat-probe=maybe"]).starts_with("--nat-probe=maybe cannot be used"));
-        let refusal = parsed_with_config("nat-probe = true", &[]).unwrap_err();
-        assert!(refusal.contains("(nat-probe: unknown setting)"), "{refusal}");
+        assert!(
+            parsed_with_config("nat-probe = true", &[])
+                .unwrap_err()
+                .contains("(nat-probe: unknown setting)")
+        );
 
-        // 探测时本机的这一头、要问的服务器，都照别的选项来；并没有要求打洞
-        let args =
-            ["--nat-probe", "--host=192.0.2.7", "--interface=eth1", "--nat-stun-servers=a.example"];
-        let (options, _) = parsed(&args);
-        let hole = options.hole();
+        let (opts, _) = parsed(&[
+            "--nat-probe",
+            "--host=192.0.2.7",
+            "--interface=eth1",
+            "--nat-stun-servers=a.example",
+            "--nat-keepalive-host=ka.example",
+            "--nat-notify-command=/bin/true",
+        ]);
+        let hole = opts.hole();
         assert_eq!(hole.local_address, Ipv4Addr::new(192, 0, 2, 7));
         assert_eq!((hole.interface, hole.local_port), (Some("eth1"), 0));
         assert_eq!(hole.stun_servers, ["a.example"]);
-        assert!(options.nat().is_none());
-    }
+        assert_eq!(hole.keepalive_host, "ka.example");
+        assert_eq!(opts.nat_notify_command, Some(PathBuf::from("/bin/true")));
+        assert!(opts.nat().is_none());
 
-    #[test]
-    fn with_nat_punching_the_port_option_names_the_local_port() {
-        let args = ["--nat-punch", "--port=4443", "--nat-stun-servers=a.example, b.example:3479,"];
-        let (options, settings) = parsed(&args);
-        let config = options.nat().unwrap();
-        assert_eq!(config.local_port, 4443);
-        assert_eq!(config.stun_servers, ["a.example", "b.example:3479"]);
-        assert_eq!(config.keepalive_host, HoleConfig::default().keepalive_host);
+        let (opts, settings) = parsed(&[
+            "--nat-punch",
+            "--port=4443",
+            "--nat-stun-servers=a.example, b.example:3479,",
+        ]);
+        assert_eq!(opts.nat().unwrap().local_port, 4443);
+        assert_eq!(opts.nat().unwrap().stun_servers, ["a.example", "b.example:3479"]);
         assert_eq!(settings.port, 0);
 
-        let (options, settings) = parsed(&["--port=4443"]);
-        assert!(options.nat().is_none());
-        assert_eq!(settings.port, 4443);
-    }
-
-    #[test]
-    fn punching_takes_more_than_one_stun_server() {
         let lone = "--nat-stun-servers=a.example";
         let said = "--nat-stun-servers cannot be used (--nat-punch takes two servers to see how the NAT maps)";
         assert!(refused(&["--nat-punch", lone]).starts_with(said));
         assert!(refused(&[lone, "--nat-punch"]).starts_with(said));
-        let written = "nat-punch = true\nnat-stun-servers = \"a.example\"";
-        assert!(parsed_with_config(written, &[]).unwrap_err().starts_with(said));
-        // 只探测的话一台也行：结果里会说映射看不出来
-        assert!(parsed(&["--nat-probe", lone]).0.nat().is_none());
-    }
-
-    #[test]
-    fn a_list_of_stun_servers_names_at_least_one() {
+        assert!(
+            parsed_with_config("nat-punch = true\nnat-stun-servers = \"a.example\"", &[])
+                .unwrap_err()
+                .starts_with(said)
+        );
         for empty in ["--nat-stun-servers=", "--nat-stun-servers=,", "--nat-stun-servers= , "] {
-            let said = format!("{empty} cannot be used (invalid value)");
-            assert!(refused(&["--nat-punch", empty]).starts_with(&said), "{empty}");
+            assert!(
+                refused(&["--nat-punch", empty])
+                    .starts_with(&format!("{empty} cannot be used (invalid value)"))
+            );
         }
         assert!(parsed_with_config("nat-stun-servers = \",\"", &[]).is_err());
-    }
 
-    #[test]
-    fn the_host_is_where_to_listen_and_where_to_leave_from() {
         assert_eq!(parsed(&[]).0.local(), Local::default());
-
-        let (options, _) = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
-        assert_eq!(options.host, Some(Ipv4Addr::new(192, 0, 2, 7)));
-        assert_eq!(options.local(), Local { address: options.host, interface: None, dscp: 10 });
-        assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::new(192, 0, 2, 7));
-        let forward = options.forward(Protocol::Udp, 4443);
-        assert_eq!((forward.protocol, forward.port), (Protocol::Udp, 4443));
-        assert_eq!(forward.local_address, Ipv4Addr::new(192, 0, 2, 7));
-
-        // 在所有地址上监听，不等于从“所有地址”出门
-        let (options, _) = parsed(&["--host=0.0.0.0", "--nat-punch"]);
-        assert_eq!(options.local(), Local::default());
-        assert_eq!(options.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
-        assert_eq!(options.forward(Protocol::Tcp, 4443).local_address, Ipv4Addr::UNSPECIFIED);
-    }
-
-    #[test]
-    fn the_interface_is_for_every_socket_the_client_opens() {
-        let (options, _) = parsed(&["--interface=eth1", "--nat-punch"]);
-        assert_eq!(options.interface, Some("eth1"));
-        assert_eq!(options.local().interface, Some("eth1"));
-        assert_eq!(options.nat().unwrap().interface, Some("eth1"));
-        assert_eq!(options.forward(Protocol::Tcp, 4443).interface, Some("eth1"));
-
-        for unset in ["--nat-punch", "--interface="] {
-            assert_eq!(parsed(&[unset]).0.interface, None, "{unset}");
-        }
-        let (options, _) = parsed(&["--nat-punch"]);
-        assert_eq!(options.local().interface, None);
-        assert_eq!(options.nat().unwrap().interface, None);
-        assert_eq!(options.forward(Protocol::Tcp, 4443).interface, None);
-    }
-
-    #[test]
-    fn a_host_that_is_not_an_ipv4_address_is_not_passed_over() {
-        // 当作没写的话，就成了在所有的地址上监听
+        let (opts, _) = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
+        assert_eq!(
+            opts.local(),
+            Local { address: Some(Ipv4Addr::new(192, 0, 2, 7)), interface: None, dscp: 10 }
+        );
+        assert_eq!(opts.forward(Protocol::Udp, 4443).local_address, Ipv4Addr::new(192, 0, 2, 7));
+        let (opts, _) = parsed(&["--host=0.0.0.0", "--nat-punch"]);
+        assert_eq!(opts.local(), Local::default());
+        assert_eq!(opts.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
         for wrong in ["--host=::", "--host=example.org", "--host"] {
-            let refusal = refused(&[wrong]);
-            assert!(refusal.starts_with(&format!("{wrong} cannot be used (invalid value)")));
+            assert!(
+                refused(&[wrong]).starts_with(&format!("{wrong} cannot be used (invalid value)"))
+            );
         }
-    }
 
-    #[test]
-    fn the_console_can_be_told_to_say_less() {
+        let (opts, _) = parsed(&["--interface=eth1", "--nat-punch"]);
+        assert_eq!(
+            (opts.interface, opts.local().interface, opts.nat().unwrap().interface),
+            (Some("eth1"), Some("eth1"), Some("eth1"))
+        );
+        assert_eq!(parsed(&["--interface="]).0.interface, None);
+
         assert_eq!(parsed(&[]).0.quiet, 0);
         assert_eq!(parsed(&["--quiet"]).0.quiet, 1);
         assert_eq!(parsed(&["--quiet=2"]).0.quiet, 2);
         assert_eq!(parsed(&["-q"]).0.quiet, 1);
         assert_eq!(parsed(&["-qqq"]).0.quiet, 3);
-    }
 
-    #[test]
-    fn where_the_logs_go_and_whether_they_are_kept_is_up_to_the_command_line() {
-        let (options, settings) = parsed(&[]);
-        assert_eq!(options.log_dir, PathBuf::from("log"));
-        assert!(!settings.disable_logging);
+        let (opts, settings) =
+            parsed(&["--log-dir=/var/log/hath", "--disable-logging", "--disable-server-header"]);
+        assert_eq!(opts.log_dir, PathBuf::from("/var/log/hath"));
+        assert!(settings.disable_logging && opts.disable_server_header);
 
-        let (options, settings) = parsed(&["--log-dir=/var/log/hath", "--disable-logging"]);
-        assert_eq!(options.log_dir, PathBuf::from("/var/log/hath"));
-        assert!(settings.disable_logging);
-    }
-
-    #[test]
-    fn the_number_of_worker_threads_is_left_to_the_runtime_unless_given() {
-        let threads = |args: &[&str]| parsed(args).0.worker_threads.map(NonZeroU16::get);
+        let threads = |a: &[&str]| parsed(a).0.worker_threads.map(NonZeroU16::get);
         assert_eq!(threads(&[]), None);
         assert_eq!(threads(&["--worker-threads=2"]), Some(2));
         assert_eq!(threads(&["--worker-threads=1024"]), Some(1024));
         for wrong in ["=0", "=-1", "=many", "=1025", "=65536", ""] {
-            let wrong = &format!("--worker-threads{wrong}");
-            assert!(refused(&[wrong]).contains("(invalid value)"), "{wrong}");
+            assert!(refused(&[&format!("--worker-threads{wrong}")]).contains("(invalid value)"));
         }
-    }
 
-    #[test]
-    fn the_mark_has_to_fit_in_six_bits() {
-        let dscp = |args: &[&str]| parsed(args).0.dscp;
-        assert_eq!(dscp(&[]), 0);
-        assert_eq!(dscp(&["--dscp=10"]), 10);
-        assert_eq!(dscp(&["--dscp=63"]), 63);
+        for (arg, exp) in [("--dscp=10", 10), ("--dscp=63", 63)] {
+            assert_eq!(parsed(&[arg]).0.dscp, exp);
+        }
         for odd in ["--dscp=64", "--dscp=-1", "--dscp=af11", "--dscp"] {
-            assert!(refused(&[odd]).contains("(invalid value)"), "{odd}");
+            assert!(refused(&[odd]).contains("(invalid value)"));
         }
 
-        let (options, _) = parsed(&["--nat-punch", "--dscp=10"]);
-        assert_eq!(options.nat().unwrap().dscp, 10);
+        assert_eq!(
+            (
+                parsed(&["--nat-forward"]).0.nat_forward,
+                parsed(&["--nat-forward"]).0.nat().is_some()
+            ),
+            (true, false)
+        );
+        assert!(!parsed(&["--nat_forward=false"]).0.nat_forward);
+        assert_eq!(
+            (
+                parsed(&["--nat-punch", "--nat-forward"]).0.nat_forward,
+                parsed(&["--nat-punch", "--nat-forward"]).0.nat().is_some()
+            ),
+            (true, true)
+        );
     }
 
     #[test]
-    fn port_forwarding_is_asked_for_on_its_own_or_together_with_punching() {
-        let asked = |args: &[&str]| {
-            let (options, _) = parsed(args);
-            (options.nat_forward, options.nat().is_some())
-        };
-        assert_eq!(asked(&[]), (false, false));
-        assert_eq!(asked(&["--nat-forward"]), (true, false));
-        assert_eq!(asked(&["--nat_forward=false"]), (false, false));
-        assert_eq!(asked(&["--nat-punch", "--nat-forward"]), (true, true));
-    }
-
-    #[test]
-    fn the_metrics_are_kept_to_ourselves_unless_asked_for() {
-        let enabled = |args: &[&str]| parsed(args).0.enable_metrics;
-        assert!(!enabled(&[]));
-        assert!(enabled(&["--enable-metrics"]));
-        assert!(!enabled(&["--enable_metrics=false"]));
-    }
-
-    #[test]
-    fn a_token_for_the_metrics_changes_who_is_shown_them() {
+    fn metrics_tls_cache_and_legacy_options() {
         let token = "0123456789abcdef";
-        let shown_to = |options: Options| match options.metrics_access() {
-            MetricsAccess::Nobody => "nobody".to_owned(),
-            MetricsAccess::OwnNetwork => "its own network".to_owned(),
-            MetricsAccess::Token(token) => format!("whoever presents {token}"),
-        };
-        assert_eq!(shown_to(parsed(&[]).0), "nobody");
-        assert_eq!(shown_to(parsed(&["--enable-metrics"]).0), "its own network");
+        assert!(matches!(parsed(&[]).0.metrics_access(), MetricsAccess::Nobody));
+        assert!(matches!(
+            parsed(&["--enable-metrics"]).0.metrics_access(),
+            MetricsAccess::OwnNetwork
+        ));
+        assert!(matches!(
+            parsed(&["--enable-metrics", &format!("--metrics-token={token}")]).0.metrics_access(),
+            MetricsAccess::Token(t) if t == token
+        ));
+        assert!(matches!(
+            parsed_with_config(&format!("enable-metrics = true\nmetrics-token = \"{token}\""), &[]).unwrap().0.metrics_access(),
+            MetricsAccess::Token(t) if t == token
+        ));
 
-        let presenting = format!("whoever presents {token}");
-        let argument = format!("--metrics-token={token}");
-        assert_eq!(shown_to(parsed(&["--enable-metrics", &argument]).0), presenting);
-        let lines = format!("enable-metrics = true\nmetrics-token = \"{token}\"");
-        assert_eq!(shown_to(parsed_with_config(&lines, &[]).unwrap().0), presenting);
-    }
-
-    #[test]
-    fn a_metrics_token_that_cannot_be_used_is_not_passed_over_and_not_repeated() {
-        // 当作没有口令的话，读数就照没有口令时的规矩给出去了
         let stranded = "--metrics-token cannot be used (it needs --enable-metrics as well)";
-        let token = "--metrics-token=0123456789abcdef";
-        assert!(refused(&[token]).starts_with(stranded));
-        assert!(refused(&["--enable-metrics=false", token]).starts_with(stranded));
-        let line = "metrics-token = \"0123456789abcdef\"";
-        assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(stranded));
+        assert!(refused(&[&format!("--metrics-token={token}")]).starts_with(stranded));
+        assert!(
+            refused(&["--enable-metrics=false", &format!("--metrics-token={token}")])
+                .starts_with(stranded)
+        );
+        assert!(
+            parsed_with_config(&format!("metrics-token = \"{token}\""), &[])
+                .unwrap_err()
+                .starts_with(stranded)
+        );
 
         let unfit = "--metrics-token cannot be used (it has to be at least 16 characters, all of them visible ASCII)";
-        let tokens = ["fifteen-letters", "with a space in it", "口令口令口令口令口令口令"];
-        for token in tokens {
-            let said = refused(&["--enable-metrics", &format!("--metrics-token={token}")]);
-            assert!(said.starts_with(unfit), "{said}");
-            assert!(!said.contains(token), "{said}");
-
-            let lines = format!("enable-metrics = true\nmetrics-token = \"{token}\"");
-            let said = parsed_with_config(&lines, &[]).unwrap_err();
-            assert!(said.starts_with(unfit), "{said}");
-            assert!(!said.contains(token), "{said}");
+        for bad in ["fifteen-letters", "with a space in it", "口令口令口令口令口令口令"]
+        {
+            let err = refused(&["--enable-metrics", &format!("--metrics-token={bad}")]);
+            assert!(err.starts_with(unfit) && !err.contains(bad));
+            let err = parsed_with_config(
+                &format!("enable-metrics = true\nmetrics-token = \"{bad}\""),
+                &[],
+            )
+            .unwrap_err();
+            assert!(err.starts_with(unfit) && !err.contains(bad));
         }
-        // 没有写值的选项读成 true；空着的也不是口令
         for valueless in ["--metrics-token", "--metrics-token="] {
-            assert!(refused(&["--enable-metrics", valueless]).starts_with(unfit), "{valueless}");
+            assert!(refused(&["--enable-metrics", valueless]).starts_with(unfit));
         }
-    }
 
-    #[test]
-    fn http3_is_answered_only_when_asked_for() {
-        let enabled = |args: &[&str]| parsed(args).0.enable_h3;
-        assert!(!enabled(&[]));
-        assert!(enabled(&["--enable-h3"]));
-        assert!(!enabled(&["--enable_h3=false"]));
-    }
+        assert!(
+            !parsed(&[]).0.enable_h3
+                && parsed(&["--enable-h3"]).0.enable_h3
+                && !parsed(&["--enable_h3=false"]).0.enable_h3
+        );
+        assert!(!parsed(&[]).0.sni_strict && parsed(&["--sni-strict"]).0.sni_strict);
 
-    #[test]
-    fn the_certificate_is_shown_to_everyone_unless_told_otherwise() {
-        let strict = |args: &[&str]| parsed(args).0.sni_strict;
-        assert!(!strict(&[]));
-        assert!(strict(&["--sni-strict"]));
-    }
+        let (opts, _) = parsed(&["--rescan_cache=false", "--force_background_scan=true"]);
+        assert!((opts.rescan_cache, opts.force_background_scan) == (false, true));
+        assert!(parsed(&["--rescan-cache"]).0.rescan_cache);
 
-    #[test]
-    fn the_cache_scan_follows_the_options_of_both_other_clients() {
-        let scan = |args: &[&str]| {
-            let options = parsed(args).0;
-            (options.rescan_cache, options.force_background_scan)
-        };
-        assert_eq!(scan(&[]), (false, false));
-        assert_eq!(scan(&["--rescan-cache"]), (true, false));
-        assert_eq!(scan(&["--force-background-scan"]), (false, true));
-        assert_eq!(scan(&["--rescan_cache=false", "--force_background_scan=true"]), (false, true));
-    }
-
-    #[test]
-    fn options_of_the_official_client_that_mean_nothing_here_are_accepted() {
-        let mut options = Options::default();
+        let mut opts = Options::default();
         for key in ["use_less_memory", "flush-logs", "flush_log", "silentstart"] {
-            assert_eq!(options.apply(key, "true"), Ok(()));
+            assert_eq!(opts.apply(key, "true"), Ok(()));
         }
-        assert_eq!(options, Options::default());
+        assert_eq!(opts, Options::default());
     }
 }

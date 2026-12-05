@@ -1,127 +1,101 @@
-# hath-rs 的配置示例。用法：hath-rs --config=<本文件的副本>
-#
-# 每个选项就是命令行上去掉 -- 的那个名字，写成“名字 = 值”；命令行上同名的选项压过这里的。
-# 所有选项都是可选的，下面都注释掉了：原样使用等于什么都没有设置。要用哪一个，删掉那一行
-# 行首的 #，把值改成自己的。与命令行上一样，有一处写错（不认识的名字、不合适的值），客户端
-# 就不启动。开关只认 true 和 false。
-#
-# 客户端 ID 和密钥不写在这里：从环境变量 HATH_CLIENT_ID、HATH_CLIENT_KEY 读，没有的话读
-# data-dir 下的 client_login。网站账号的两个 cookie（nat-punch 时让客户端自己改设置页用的）
-# 也不写在这里：从环境变量 HATH_IPB_MEMBER_ID、HATH_IPB_PASS_HASH 读。相对路径相对于启动时的
-# 工作目录，不是本文件所在的目录。
-#
-# 一台机器上跑几个客户端时，每个客户端一份配置，五个目录各用各的（可以都在同一块盘上）；
-# 要各走各的线路，再各写一个 interface。五个目录里有哪一个正被另一个运行着的客户端用着，
-# 客户端就不启动。
+# hath-rs 配置示例（hath-rs --config=<路径>）。键名即去掉 -- 的选项名，命令行参数优先；均可选，开关仅认 true/false。
+# 凭据读自 HATH_CLIENT_ID / HATH_CLIENT_KEY 或 <data-dir>/client_login；nat-punch 账号 cookie 读自 HATH_IPB_MEMBER_ID / HATH_IPB_PASS_HASH。
+# 相对路径相对于工作目录；同机多开时每个实例须独占五个目录。
 
 # ---- 目录 ----
-
-# 可选：存放 client_login（客户端 ID 和密钥）和缓存清单的目录；默认 data。每个客户端各用各的。
+# 可选：存放 client_login 与缓存清单的目录，默认 data。
 #data-dir = "/srv/hath/1/data"
-# 可选：缓存文件的目录；默认 cache。每个客户端各用各的：启动清点时，不在自己 static range 里的文件会被删掉，共用一个目录就是互相删。
+# 可选：缓存文件目录（勿与他实例共用，否则清点互删），默认 cache。
 #cache-dir = "/srv/hath/1/cache"
-# 可选：从上游取来的文件收进缓存之前放在这里；默认 tmp。每个客户端各用各的，并且与 cache-dir 放在同一个文件系统上：收进缓存时只用改名，不用复制。
+# 可选：上游临时文件目录（须与 cache-dir 同文件系统以便改名入库），默认 tmp。
 #temp-dir = "/srv/hath/1/tmp"
-# 可选：下载的画廊放在这里；默认 download。每个客户端各用各的。
+# 可选：画廊下载目录，默认 download。
 #download-dir = "/srv/hath/1/download"
-# 可选：日志文件 log_out 和 log_err 放在这里；默认 log。每个客户端各用各的。
+# 可选：日志 log_out / log_err 目录，默认 log。
 #log-dir = "/srv/hath/1/log"
 
 # ---- 日志 ----
-
-# 可选：只把告警和错误记进日志文件，即只写 log_err、不写 log_out；默认 false。
+# 可选：仅写 log_err、不写 log_out，默认 false。
 #disable-logging = true
-# 可选：控制台上少打一些：1 只打告警和错误，2 只打错误，3 什么都不打；默认 0。
+# 可选：控制台输出级别：1 仅告警与错误，2 仅错误，3 静默，默认 0。
 #quiet = 1
 
 # ---- 网络 ----
-
-# 可选：监听的端口；默认用 H@H 设置页上登记的那个，路由器把登记的端口转到另一个端口上时才需要写。启用 nat-punch 时指的是本地端口，默认由系统挑。
+# 可选：监听端口（nat-punch 时为本地端口，默认系统分配），默认用设置页端口。
 #port = 4443
-# 可选：只在这个 IPv4 地址上监听，向外的连接也从它出门；默认不挑地址。
+# 可选：绑定入站与出站 IPv4 地址，默认不指定。
 #host = "192.168.1.10"
-# 可选，只在 Linux 上有：只走这块网卡，连进来的只收它上面的，向外的连接也只从它出门，不管路由表怎么选；默认由系统挑。这块网卡要有自己的路由（比如一条默认路由，跃点数大也行），它的 rp_filter 不能是 1。几个客户端各拴一块网卡时，可以用同一个端口号。
+# 可选（仅 Linux）：绑定网卡（须有独立路由且 rp_filter != 1），默认由系统选路。
 #interface = "eth1"
-# 可选：同时接受的入站连接数；默认按服务器给的限速算，20 + 限速（字节/秒）/ 10000，最多 500。
+# 可选：最大并发入站连接数，默认 20 + 限速(B/s)/10000（上限 500）。
 #max-connections = 500
-# 可选：接受任何地址发来的服务器指令；默认 false。代理或者 NAT 改写了来源地址时才需要。
+# 可选：接受任意来源的服务器指令（反向代理/NAT 改写源地址时），默认 false。
 #disable-ip-origin-check = true
-# 可选：不封连得太频繁的地址；默认 false。
+# 可选：禁用高频连接封禁，默认 false。
 #disable-flood-control = true
-# 可选：不限制上传速度，画廊的下载速度也跟着不限；默认 false。
+# 可选：不限上传速度（画廊下载同步不限），默认 false。
 #disable-bwm = true
-# 可选：不限制画廊的下载速度；默认 false。不限速时一个画廊同时下载四个文件，限速时一次一个。
+# 可选：不限画廊下载速度（不限时并发 4 文件，限速时 1），默认 false。
 #disable-download-bwm = true
-# 可选：响应里不带 Server 头，免得扫描器认出这是 H@H 客户端；默认 false。
+# 可选：响应省略 Server 头，默认 false。
 #disable-server-header = true
-# 可选：证书只出示给要对了名字的对端，扫描器拿地址直接来试时看不到；默认 false。可能把本来能服务的访问者挡在外面。
+# 可选：仅对匹配 SNI 出示证书，默认 false。
 #sni-strict = true
-# 可选：在同一个端口上答复 /metrics，给 Prometheus 抓；默认 false。没有定 metrics-token 时只答复本机和私有地址；别处来要的当作没有这个地址。
+# 可选：同端口暴露 Prometheus /metrics（无 token 时仅限回环与私网），默认 false。
 #enable-metrics = true
-# 可选：/metrics 的口令，要与 enable-metrics 一起写；默认没有口令。定了口令，就只答复请求头里带着 Authorization: Bearer 口令 的请求，不管它从哪里来，本机上的也一样。至少 16 个字符，都得是看得见的 ASCII 字符。
+# 可选：/metrics Bearer 口令（>=16 可见 ASCII，须配合 enable-metrics），默认无。
 #metrics-token = "replace-with-a-long-random-string"
-# 可选，实验性：在同号的 UDP 端口上也用 HTTP/3 答复；默认 false。那个 UDP 端口得从外面以同一个号连得进来；与 nat-punch 同用时不起作用。
+# 可选（实验性）：同号 UDP 端口启用 HTTP/3（nat-punch 下无效），默认 false。
 #enable-h3 = true
-# 可选：经这个代理向上游取文件，socks5://[用户:口令@]主机:端口 或者 http://...；默认不用代理。代理连不上时、以及下载的最后一次重试，改为直连。
+# 可选：上游代理 socks5://[user:pass@]host:port 或 http://...（失败及末次重试直连），默认直连。
 #proxy = "socks5://127.0.0.1:1080"
-# 可选：同一个代理，官方客户端的写法；写了 proxy 就听 proxy 的。
+# 可选：官方风格代理主机（proxy 优先）。
 #image-proxy-host = "127.0.0.1"
-# 可选：image-proxy-host 那个代理的类型，socks 或者 http；默认 socks。只写它、不写代理（image-proxy-host 或者 proxy），客户端不启动。
+# 可选：image-proxy-host 代理类型（socks 或 http），默认 socks。
 #image-proxy-type = "socks"
-# 可选：image-proxy-host 那个代理的端口；默认 socks 是 1080，http 是 8080。只写它、不写代理，客户端不启动。
+# 可选：image-proxy-host 代理端口，默认 socks=1080 / http=8080。
 #image-proxy-port = 1080
-# 可选：给本客户端发出去的和接进来的每一条连接的包打上 DSCP 标记（1-63），好让路由器或者代理认出这些流量；默认 0，不打。
+# 可选：出入站连接 DSCP 标记（1-63），默认 0。
 #dscp = 10
 
-# ---- 本机自己的限制 ----
-#
-# 与服务器给这个客户端定的那一套（max-connections、设置页上的限速）各算各的：那一套照旧，一条
-# 连接两边都得过。这几项都是 0 表示不限。RPC 服务器和本地网络（回环、私有地址）不受限；
-# HTTP/3 上一个请求算一条连接。不能与 disable-ip-origin-check 同用：那时每个地址都当作服务器，
-# 这几项管不着谁，客户端不启动。
-
-# 可选：同时处理的连接最多这么多条，都占满了再来的直接回绝；默认 0，不限。
+# ---- 本机限额（0 为不限；与服务器限额各自生效；RPC 与私网不受限；不可与 disable-ip-origin-check 同用）----
+# 可选：本机全局并发连接上限，默认 0。
 #limit-connections = 200
-# 可选：同一个地址同时最多这么多条连接；默认 0，不限。访客的浏览器一次会开好几条，定得太小它那边就有图片打不开。
+# 可选：本机单 IP 并发连接上限，默认 0。
 #limit-connections-per-address = 8
-# 可选：发给访客的数据合起来每秒最多这么多字节；默认 0，不限。5000000 是 5 MB/s。
+# 可选：本机全局上行限速（B/s），默认 0。
 #limit-upload = 5000000
-# 可选：每条连接每秒最多发这么多字节；默认 0，不限。
+# 可选：本机单连接上行限速（B/s），默认 0。
 #limit-upload-per-connection = 1000000
 
 # ---- NAT 穿透 ----
-
-# 可选：请路由器经 NAT-PMP 或者 UPnP 把监听的端口转给本机，客户端运行期间一直续着；默认 false。启用 enable-h3 时 UDP 端口也转。在 Docker 里要用 --network host。
+# 可选：经 NAT-PMP/UPnP 请求并续期端口转发（Docker 需 host 网络），默认 false。
 #nat-forward = true
-# 可选：用于转发不了端口的完全锥形 NAT（NAT1），比如运营商的：在 NAT 上守住一个端口并在上面监听；默认 false。公网端口由 NAT 挑，启动时打在日志里，要填到 H@H 设置页上；环境变量 HATH_IPB_MEMBER_ID、HATH_IPB_PASS_HASH 给了网站账号的 cookie（ipb_member_id、ipb_pass_hash）时，客户端自己去填。打洞之前先看 e-hentai.org 够不够得着（有 proxy 就经它），够不着客户端就不启动。自家的路由器也隔在中间时，同时启用 nat-forward。
+# 可选：完全锥形 NAT（NAT1）TCP 打洞（先检查 e-hentai.org 可达性），默认 false。
 #nat-punch = true
-# 可选：端口打通之后执行“这个程序 <公网 IP> <公网端口>”并等它结束，好让脚本去改设置页；默认不执行。
+# 可选：打洞成功后执行并等待：<命令> <公网 IP> <公网端口>，默认无。
 #nat-notify-command = "/usr/local/bin/hath-port-opened"
-# 可选：nat-punch 用的 STUN 服务器，逗号分隔的 主机[:端口]，得支持 TCP；默认用内置的列表。至少写两台：要有两台答复、看到的地址一样，洞才打。
+# 可选：逗号分隔的 TCP STUN 服务器（至少 2 台），默认内置列表。
 #nat-stun-servers = "stun.example.org,stun.example.net:3479"
-# 可选：nat-punch 用来维持映射的 HTTP 服务器，主机[:端口]；默认 www.baidu.com。
+# 可选：打洞保活目标 host[:port]，默认 www.baidu.com。
 #nat-keepalive-host = "www.baidu.com"
 
-# ---- 进程 ----
-
-# 可选：处理连接的工作线程数，1 到 1024；默认每个 CPU 核一个，少一些占的内存也少一些。等磁盘、核对文件用的线程不算在内，用到时才起。
+# ---- 进程与缓存 ----
+# 可选：网络工作线程数（1-1024），默认 CPU 核数。
 #worker-threads = 4
-
-# ---- 缓存 ----
-
-# 可选：开始服务之前核对每个缓存文件的 SHA-1；默认 false。
+# 可选：启动服务前校验所有缓存 SHA-1，默认 false。
 #verify-cache = true
-# 可选：与 verify-cache 同用时立刻开始服务，文件放到后台去核对；默认 false。
+# 可选：配合 verify-cache 立即开服并在后台校验，默认 false。
 #force-background-scan = true
-# 可选：启动时每个缓存文件都重新看一遍，不信上次运行存下的清单；默认 false。
+# 可选：启动时忽略缓存清单并全量扫描，默认 false。
 #rescan-cache = true
-# 可选：发送缓存文件时不核对内容；默认 false。
+# 可选：发送缓存文件时不校验内容，默认 false。
 #disable-file-verification = true
-# 可选：不检查磁盘的剩余空间；默认 false。
+# 可选：跳过磁盘剩余空间检查，默认 false。
 #skip-free-space-check = true
-# 可选：估算磁盘占用时用的块大小，以字节计；默认 4096。
+# 可选：磁盘占用估算块大小（字节），默认 4096。
 #filesystem-blocksize = 4096
-# 可选：从上游接受的最大文件，以字节计；默认 1073741824。
+# 可选：上游接收最大文件字节数，默认 1073741824。
 #max-allowed-filesize = 1073741824
-# 可选：画廊目录名的最大长度；默认 125。
+# 可选：画廊目录名最大长度，默认 125。
 #max-filename-length = 125

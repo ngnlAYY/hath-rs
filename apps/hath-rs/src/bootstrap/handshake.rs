@@ -1,21 +1,19 @@
-//! 向服务器报到的几步：对时、登录、报告启动完成。对应官方客户端的 ServerHandler。
+//! Server handshake stages: server_stat clock sync, client_login, and client_start registration.
 
 use std::error::Error;
 use std::time::Duration;
 
+use crate::rpc::RpcClient;
 use hath_protocol::CLIENT_BUILD;
 use hath_protocol::rpc::RpcError;
 use hath_protocol::settings::Settings;
-use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
 use super::notice;
 
-/// 接连几次启动失败的客户端，服务器把它关在门外这么久。
 const STARTUP_LOOP_BLOCK: Duration = Duration::from_secs(900);
 
-/// 向服务器同步时钟，并确认它还接受这个版本。
 pub(super) async fn contact(
     rpc: &RpcClient,
     settings: &RwLock<Settings>,
@@ -44,7 +42,6 @@ pub(super) async fn contact(
     Ok(())
 }
 
-/// 登录，取得服务器下发的设置。false 是服务器不认这份凭据：换一份还可以再试。
 pub(super) async fn log_in(rpc: &RpcClient) -> Result<bool, Box<dyn Error>> {
     info!("Reading Hentai@Home client settings from server...");
     let code = match rpc.login().await {
@@ -61,8 +58,6 @@ pub(super) async fn log_in(rpc: &RpcClient) -> Result<bool, Box<dyn Error>> {
             "Fix whatever is preventing the client from starting, and try again in a bit.",
             "The program will terminate when the block is over; hit Ctrl+C to exit right away.",
         ]);
-        // 与 hath-rust 一样等到解禁才退：守着本程序的东西（docker、systemd）多半立刻把它再拉
-        // 起来，那样每一次都撞在门上
         tokio::time::sleep(STARTUP_LOOP_BLOCK).await;
         return Err(
             "The client has failed too many recent startup attempts; wait 15 minutes and try again."
@@ -84,8 +79,6 @@ pub(super) async fn log_in(rpc: &RpcClient) -> Result<bool, Box<dyn Error>> {
     Ok(false)
 }
 
-/// 告诉服务器启动完成了。它会回连测试，通过后把本客户端登记到网络里。
-/// 返回 false 表示测试没有通过，但客户端应当留着不退，方便排查。
 pub(super) async fn register(
     rpc: &RpcClient,
     settings: &RwLock<Settings>,
@@ -139,74 +132,76 @@ pub(super) async fn register(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use hath_fetch::{Fetcher, Local};
-    use hath_protocol::sign::{Credentials, sha1_hex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use crate::rpc::mock::{closed_addr, http_reply, rpc_client, serve_http, signed_ok};
 
     use super::*;
 
-    const KEY: &str = "abcdefghij0123456789";
-
-    /// 一个客户端，它的 RPC 服务器是本机上的一台假的：不管问什么都答复 body。
-    async fn client_of_a_server_answering(body: String) -> RpcClient {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut head = Vec::new();
-                while !head.ends_with(b"\r\n\r\n") {
-                    let mut buffer = [0; 1024];
-                    let read = socket.read(&mut buffer).await.unwrap();
-                    assert!(read > 0, "request ended before its headers did");
-                    head.extend_from_slice(&buffer[..read]);
-                }
-                let length = body.len();
-                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{body}");
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &address.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &address.port().to_string()).unwrap();
-        let credentials = Credentials::new(12345, KEY).unwrap();
-        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
-        RpcClient::new(credentials, Arc::new(RwLock::new(settings)), fetcher)
+    async fn mock_rpc(body: Vec<u8>) -> (RpcClient, std::sync::Arc<RwLock<Settings>>) {
+        let (addr, _) = serve_http(move |_, _| http_reply(200, body.clone())).await;
+        rpc_client(addr)
     }
 
     #[tokio::test]
-    async fn a_login_goes_through_when_the_server_accepts_it() {
-        let data = "\nport=4321";
-        let accepted = format!("OK-1-{}{data}", sha1_hex(&format!("1-{KEY}{data}")));
-        let rpc = client_of_a_server_answering(accepted).await;
+    async fn contact_checks_builds_and_errors() {
+        let (rpc, settings) = mock_rpc(signed_ok(&[
+            &format!("min_client_build={}", CLIENT_BUILD),
+            &format!("cur_client_build={}", CLIENT_BUILD + 1),
+        ]))
+        .await;
+        contact(&rpc, &settings).await.unwrap();
 
-        assert!(log_in(&rpc).await.unwrap());
+        let (rpc, settings) =
+            mock_rpc(signed_ok(&[&format!("min_client_build={}", CLIENT_BUILD + 1)])).await;
+        let err = contact(&rpc, &settings).await.unwrap_err().to_string();
+        assert!(err.contains("requires build"), "{err}");
+
+        let (rpc, settings) = rpc_client(closed_addr());
+        let err = contact(&rpc, &settings).await.unwrap_err().to_string();
+        assert!(err.contains("Failed to get initial stats"), "{err}");
     }
 
     #[tokio::test]
-    async fn credentials_that_the_server_does_not_accept_may_be_swapped_for_others() {
-        let rpc = client_of_a_server_answering("FAIL_CLIENT_KEY_INVALID".to_owned()).await;
+    async fn log_in_handles_accept_reject_and_errors() {
+        assert!(log_in(&mock_rpc(signed_ok(&["port=4321"])).await.0).await.unwrap());
+        assert!(!log_in(&mock_rpc(b"FAIL_CLIENT_KEY_INVALID".to_vec()).await.0).await.unwrap());
 
-        assert!(!log_in(&rpc).await.unwrap());
+        let err = log_in(&mock_rpc(b"FAIL_UNSUPPORTED_LOCATION".to_vec()).await.0)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("a country that H@H does not support"), "{err}");
+
+        let err = log_in(&rpc_client(closed_addr()).0).await.unwrap_err().to_string();
+        assert!(err.contains("Failed to log in"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_loop_waits_before_failing() {
+        let (rpc, _) = mock_rpc(b"FAIL_STARTUP_LOOP".to_vec()).await;
+        let started = tokio::time::Instant::now();
+        let err = log_in(&rpc).await.unwrap_err().to_string();
+        assert!(err.contains("too many recent startup attempts"), "{err}");
+        assert!(started.elapsed() >= STARTUP_LOOP_BLOCK);
     }
 
     #[tokio::test]
-    async fn a_place_that_is_not_supported_is_the_end_of_it() {
-        let rpc = client_of_a_server_answering("FAIL_UNSUPPORTED_LOCATION".to_owned()).await;
+    async fn register_handles_success_and_all_rejections() {
+        let (rpc, settings) = mock_rpc(signed_ok(&[])).await;
+        assert!(register(&rpc, &settings).await.unwrap());
 
-        let error = log_in(&rpc).await.unwrap_err().to_string();
-        assert!(error.contains("a country that H@H does not support"), "{error}");
-    }
+        let (rpc, settings) = mock_rpc(b"FAIL_CONNECT_TEST".to_vec()).await;
+        settings.write().host = "::ffff:192.0.2.1".to_owned();
+        settings.write().port = 4443;
+        assert!(!register(&rpc, &settings).await.unwrap());
 
-    #[tokio::test]
-    async fn a_client_caught_in_a_startup_loop_waits_for_the_block_to_end() {
-        let rpc = client_of_a_server_answering("FAIL_STARTUP_LOOP".to_owned()).await;
+        for code in ["FAIL_OTHER_CLIENT_CONNECTED", "FAIL_CID_IN_USE", "FAIL_UNKNOWN"] {
+            let (rpc, settings) = mock_rpc(code.as_bytes().to_vec()).await;
+            let err = register(&rpc, &settings).await.unwrap_err().to_string();
+            assert!(err.contains(code), "{err}");
+        }
 
-        // 立刻返回的话，守着本程序的东西就会马上把它再拉起来
-        let waited = tokio::time::timeout(Duration::from_millis(500), log_in(&rpc)).await;
-        assert!(waited.is_err(), "the login came back at once");
+        let (rpc, settings) = rpc_client(closed_addr());
+        let err = register(&rpc, &settings).await.unwrap_err().to_string();
+        assert!(err.contains("Startup notification failed"), "{err}");
     }
 }

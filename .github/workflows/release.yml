@@ -1,26 +1,13 @@
-# 推送 v 开头、与 Cargo.toml 的版本号一致的标签（比如 v0.2.0）就发布这一版：
-# 1. 核对标签与 Cargo.toml 的版本号一致，不一致什么都不发布；
-# 2. 四种 CPU（x86_64、aarch64、armv7、riscv64）各做一次发布构建（build.yml）；
-# 3. 用这些程序做四种 CPU 的镜像，按摘要推到 GitHub 的镜像仓库（image.yml；ghcr.io/<所有者>/<仓库>，
-#    全是小写），再合成一个多平台的镜像，标签是版本号（0.2.0）；不是预发布的（标签里没有 -，比如
-#    不是 v0.2.0-rc.1）再加上 主.次（0.2）和 latest；
-# 4. 在 GitHub 上建这一版的 Release，附上四种 CPU 的程序（hath-rs-<版本号>-<目标三元组>.tar.gz）和它们
-#    的 SHA-256（SHA256SUMS），说明由 GitHub 照上一版以来的提交生成。
-# 镜像里的程序就是 Release 上的那一个。哪一步失败了，在 GitHub 上重跑就是：推镜像、合成镜像、建
-# Release 都可以重来。
-#
-# 用到的 action 都固定在一个提交上，后面注着它是哪一版；升级时各个工作流一起改。
+# 推送与 Cargo.toml 版本匹配的 v* 标签时，构建产物、合成多平台 ghcr.io 镜像并创建 Release。
 name: Release
 
 on:
   push:
     tags: ['v*']
 
-# 默认只读；推镜像、建 Release 的那几步各自再要。
 permissions:
   contents: read
 
-# 同一个标签不同时发布两回。
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
@@ -84,13 +71,12 @@ jobs:
       - working-directory: ${{ runner.temp }}/digests
         run: |
           tags=$(jq --raw-output '.tags | map("--tag " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          # shellcheck disable=SC2046,SC2086 # 标签和摘要都要拆成一个一个的参数
+          # shellcheck disable=SC2046,SC2086 # 标签和摘要都要拆成独立参数
           docker buildx imagetools create $tags $(printf "$IMAGE@sha256:%s " *)
       - env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: docker buildx imagetools inspect "$IMAGE:$VERSION"
-      # GitHub 上新建的镜像默认是私有的，也没有 API 能改：头一回发布之后，要到它的设置里改成公开一次。
-      # 不登录拉不到就提醒一声，不算失败：镜像已经推上去了
+      # 首次发布需在 GitHub Package settings 手动改为 Public，否则匿名拉取失败。
       - env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -121,12 +107,10 @@ jobs:
               mv "$packed" "hath-rs-$version-${packed#hath-rs-}"
           done
           sha256sum hath-rs-*.tar.gz > SHA256SUMS
-          # 重跑的时候这一版的 Release 可能已经在了：把附件换成这一回的
           if gh release view "$GITHUB_REF_NAME" > /dev/null; then
               gh release upload "$GITHUB_REF_NAME" --clobber hath-rs-*.tar.gz SHA256SUMS
               exit
           fi
-          # 标签里带 - 的（v0.2.0-rc.1）是预发布
           prerelease=()
           case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${prerelease[@]}" \

@@ -1,10 +1,6 @@
-# hath-rs 最简单的配置：只定五个目录放在哪里，别的都照默认。用法：hath-rs --config=<本文件的副本>
-# 别的选项和每一项的说明见同一个目录里的 hath-rs.toml。
-#
-# 客户端 ID 和密钥不写在这里：从环境变量 HATH_CLIENT_ID、HATH_CLIENT_KEY 读；没有的话读 data-dir
-# 下的 client_login；那也没有的话，在终端里运行时会问，答了就存进 client_login。
-#
-# temp-dir 与 cache-dir 要在同一个文件系统上：收进缓存时只用改名，不用复制。
+# 最简配置：仅指定五个目录（用法：hath-rs --config=<路径>）；全选项见同目录 hath-rs.toml。
+# 凭据从环境变量 HATH_CLIENT_ID / HATH_CLIENT_KEY 或 <data-dir>/client_login 读取（终端下亦可交互输入）。
+# temp-dir 须与 cache-dir 处于同一文件系统，以便收进缓存时直接改名。
 
 data-dir = "/srv/hath/data"
 cache-dir = "/srv/hath/cache"

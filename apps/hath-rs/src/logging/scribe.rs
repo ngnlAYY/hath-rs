@@ -1,39 +1,31 @@
-//! 写日志的线程：记日志的一边把格式化好的整条记录交给它，自己不等磁盘、不等控制台那头的管道。
+//! Dedicated background log-writer thread so callers never block on slow disk or stdout pipes.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Condvar, Mutex};
+
 use super::LogFile;
 
-/// 交给写日志的线程、还没写出去的记录最多这么多条；再多，记日志的一边就等着，不丢。
 const BACKLOG: usize = 4096;
-
-/// 要它把手上的记录写完时（退出、出了岔子、往控制台上直接打字之前），最多等这么久：写不出去
-/// （比如控制台那头的管道堵住了）的时候，这些事不能跟着一直等。
 const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
-/// 一条记录写到哪里。
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Place {
     Console,
-    /// log_out
     Out,
-    /// log_err
     Err,
 }
 
-/// 写日志的线程手上的事。
 enum Task {
-    /// 把一条记录写到 Place。
     Write(Place, Vec<u8>),
-    /// 前面交来的都写完了，回个话。
     Flush(SyncSender<()>),
 }
 
-/// 日志真正写进去的地方：控制台，和日志目录下的两个文件。
 pub(super) struct Desk {
     pub(super) out: Arc<LogFile>,
     pub(super) err: Arc<LogFile>,
@@ -46,28 +38,84 @@ impl Desk {
             Place::Out => self.out.append(entry),
             Place::Err => self.err.append(entry),
         };
-        // 日志本身写不出去，只剩 stderr 可说
         if let Err(error) = written {
             eprintln!("Could not write a log entry ({place:?}): {error}");
         }
     }
 }
 
-/// 把记录交给写日志的线程。线程起不来的话，就在记日志的线程上直接写。
+struct Queue {
+    state: Mutex<QueueState>,
+    space: Condvar,
+    items: Condvar,
+}
+
+struct QueueState {
+    items: VecDeque<Task>,
+    closed: bool,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState { items: VecDeque::new(), closed: false }),
+            space: Condvar::new(),
+            items: Condvar::new(),
+        }
+    }
+
+    fn push(&self, task: Task) -> bool {
+        let mut state = self.state.lock();
+        while state.items.len() >= BACKLOG && !state.closed {
+            self.space.wait(&mut state);
+        }
+        if state.closed {
+            return false;
+        }
+        state.items.push_back(task);
+        self.items.notify_one();
+        true
+    }
+
+    fn push_until(&self, task: Task, deadline: Instant) -> bool {
+        let mut state = self.state.lock();
+        while state.items.len() >= BACKLOG && !state.closed {
+            if self.space.wait_until(&mut state, deadline).timed_out() {
+                return false;
+            }
+        }
+        if state.closed {
+            return false;
+        }
+        state.items.push_back(task);
+        self.items.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<Task> {
+        let mut state = self.state.lock();
+        while state.items.is_empty() && !state.closed {
+            self.items.wait(&mut state);
+        }
+        let task = state.items.pop_front()?;
+        self.space.notify_one();
+        Some(task)
+    }
+}
+
 pub(super) struct Scribe {
     pub(super) desk: Arc<Desk>,
-    /// 交给写日志的线程的通道，和那个线程是谁。
-    thread: Option<(SyncSender<Task>, ThreadId)>,
+    thread: Option<(Arc<Queue>, ThreadId)>,
 }
 
 impl Scribe {
     pub(super) fn start(desk: Desk) -> Self {
         let desk = Arc::new(desk);
-        let (queue, tasks) = mpsc::sync_channel(BACKLOG);
-        let working = desk.clone();
+        let queue = Arc::new(Queue::new());
+        let working = (desk.clone(), queue.clone());
         let spawned = thread::Builder::new()
             .name("hath-log".to_owned())
-            .spawn(move || work(&working, &tasks));
+            .spawn(move || work(&working.0, &working.1));
         match spawned {
             Ok(handle) => Self { desk, thread: Some((queue, handle.thread().id())) },
             Err(error) => {
@@ -79,43 +127,30 @@ impl Scribe {
         }
     }
 
-    /// 交出一条记录，写到 place。
     pub(super) fn write(&self, place: Place, entry: &[u8]) {
-        let handed = self
-            .queue()
-            .is_some_and(|queue| queue.send(Task::Write(place, entry.to_vec())).is_ok());
-        // 没有写日志的线程可交（没起来、已经没了，或者记日志的就是它自己），就自己写
+        let handed =
+            self.queue().is_some_and(|queue| queue.push(Task::Write(place, entry.to_vec())));
         if !handed {
             self.desk.write(place, entry);
         }
     }
 
-    /// 交给写日志的线程的通道。记日志的就是那个线程自己时（比如它出了岔子）没有：交给自己的
-    /// 记录，队列满着的时候会一直等下去。
-    fn queue(&self) -> Option<&SyncSender<Task>> {
+    fn queue(&self) -> Option<&Queue> {
         let (queue, writer) = self.thread.as_ref()?;
-        (thread::current().id() != *writer).then_some(queue)
+        (thread::current().id() != *writer).then_some(queue.as_ref())
     }
 
-    /// 等已经交出去的记录都写出去，最多等 FLUSH_WAIT。
     pub(super) fn flush(&self) {
+        self.flush_within(FLUSH_WAIT);
+    }
+
+    fn flush_within(&self, wait: Duration) {
         let Some(queue) = self.queue() else {
             return;
         };
-        let deadline = Instant::now() + FLUSH_WAIT;
+        let deadline = Instant::now() + wait;
         let (done, finished) = mpsc::sync_channel(1);
-        let mut task = Task::Flush(done);
-        // 队列满着的时候也不能一直等下去：send 没有时限，只好隔一会儿试一次
-        let handed = loop {
-            match queue.try_send(task) {
-                Ok(()) => break true,
-                Err(TrySendError::Full(again)) if Instant::now() < deadline => {
-                    task = again;
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break false,
-            }
-        };
+        let handed = queue.push_until(Task::Flush(done), deadline);
         let left = deadline.saturating_duration_since(Instant::now());
         if !(handed && finished.recv_timeout(left).is_ok()) {
             eprintln!("Some log entries may not have been written out.");
@@ -123,13 +158,21 @@ impl Scribe {
     }
 }
 
-/// 写日志的线程：交来一条写一条；要回话的，排在它前面的都写完了才轮到它。交东西的一边都没了
-/// 才结束。
-fn work(desk: &Desk, tasks: &Receiver<Task>) {
-    for task in tasks {
+impl Drop for Scribe {
+    fn drop(&mut self) {
+        if let Some((queue, _)) = &self.thread {
+            let mut state = queue.state.lock();
+            state.closed = true;
+            queue.items.notify_all();
+            queue.space.notify_all();
+        }
+    }
+}
+
+fn work(desk: &Desk, queue: &Queue) {
+    while let Some(task) = queue.pop() {
         match task {
             Task::Write(place, entry) => desk.write(place, &entry),
-            // 等着的那一边可能已经不等了（见 flush），回不了话也不要紧
             Task::Flush(done) => {
                 let _ = done.send(());
             }
@@ -137,13 +180,11 @@ fn work(desk: &Desk, tasks: &Receiver<Task>) {
     }
 }
 
-/// 一层日志用的笔：这一层格式化好的每一条交给 Scribe，写到 place。
 pub(super) struct Pen {
     pub(super) scribe: Arc<Scribe>,
     pub(super) place: Place,
 }
 
-/// 日志的每一条是一次写进来的。
 impl Write for &Pen {
     fn write(&mut self, entry: &[u8]) -> io::Result<usize> {
         self.scribe.write(self.place, entry);
@@ -152,5 +193,33 @@ impl Write for &Pen {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_times_out_when_writer_is_blocked_with_full_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Arc::new(LogFile::new(100));
+        out.open(dir.path().join("log_out")).unwrap();
+        let err = Arc::new(LogFile::new(10));
+        let scribe = Scribe::start(Desk { out, err });
+
+        let held = scribe.desk.out.open.lock();
+        scribe.write(Place::Out, b"first\n");
+        let queue = &scribe.thread.as_ref().unwrap().0;
+        while !queue.state.lock().items.is_empty() {
+            thread::yield_now();
+        }
+        // Fill the backlog while the worker is blocked on `open.lock()`.
+        for _ in 0..BACKLOG {
+            scribe.write(Place::Out, b"x\n");
+        }
+        scribe.flush_within(Duration::from_millis(5));
+        drop(held);
+        scribe.flush();
     }
 }

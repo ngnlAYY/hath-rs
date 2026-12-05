@@ -1,18 +1,12 @@
-//! 训练时客户端出示的证书。真的服务器发下来的证书是 RSA-2048 的密钥，握手里最费工夫的就是拿它
-//! 签名，所以训练也得用 RSA 的。这里带着一把现成的，不必每回训练都现生成一把。
+//! 训练用 RSA-2048 自签名证书（公开测试私钥，仅用于本机回环握手）。
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::CertificateDer;
 
 use crate::Failure;
 
-/// 证书上写的名字，也是访客握手时报的名字。
 pub(crate) const NAME: &str = "hath.network";
-
-/// 一把 RSA-2048 私钥（PKCS#8，DER 的 base64）。它是公开的，什么也保护不了：只在训练时拿来在
-/// 本机回环上握手。
 const KEY: &str = "\
     MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCeP7wRuBs+B2BJ8598uNEikRDLDnRsA7AbTR/r\
     af5IGgcxSmXqWp7OhKLf+aFQhayY5gw/MXgrziedO/tkIeQ1IZoZDMRmi2JsvqrHGcqCJC5K2TcH3ZQ5Pfa7lf4y\
@@ -32,44 +26,52 @@ const KEY: &str = "\
     htnNFqmufMO7NxTmFiAv+BCstO7gOSSJPKnZQltgATUXv42kxajD2cULnYeJMxoBfTzCaDjfy2tVplXNbzPIPhLH\
     aTl0r4PeyHZGfCIzHofnpy8SPIXEzoqJaJHYdtl9AoGADfE60uR/RQUTnnbSUhZXhz+hSllpMaEZA+iMuyF5SJIt\
     qrlTufRUS33BI+mWADoqhx+bnQDvXG96sqOHCCIv1MbFGsmbp1KYfgmWkBE6gtM9QxdDr22HQ5EyM9fXNm6ElaPq\
-    KGGHmtvCqBW7v79FxsPyQ2UWSw2LrQi6USDhGvI=\
-    ";
+    KGGHmtvCqBW7v79FxsPyQ2UWSw2LrQi6USDhGvI=";
 
-/// 一张自签名证书，和服务器下发的那种 PKCS#12。
 pub(crate) struct Identity {
-    /// 访客要信任的就是这一张。
     pub(crate) certificate: CertificateDer<'static>,
-    /// 证书连同私钥。
     pub(crate) p12: Vec<u8>,
 }
 
-/// 签一张证书，包成 PKCS#12。口令是 password：服务器用的是客户端密钥。
 pub(crate) fn issue(password: &str) -> Result<Identity, Failure> {
     let key = BASE64_STANDARD.decode(KEY)?;
     let pair = KeyPair::try_from(key.as_slice())?;
-    let certificate = CertificateParams::new(vec![NAME.to_owned()])?.self_signed(&pair)?;
-    let certificate = certificate.der().clone();
-    let p12 = p12::PFX::new(&certificate, &key, None, password, NAME)
+    let cert = CertificateParams::new(vec![NAME.to_owned()])?.self_signed(&pair)?.der().clone();
+    let p12 = p12::PFX::new(&cert, &key, None, password, NAME)
         .ok_or("the certificate could not be packed as PKCS#12")?
         .to_der();
-    Ok(Identity { certificate, p12 })
+    Ok(Identity { certificate: cert, p12 })
+}
+
+#[cfg(test)]
+pub(crate) fn server_tls(alpn: &[&[u8]]) -> rustls::ServerConfig {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let cert = issue("t").unwrap().certificate;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(BASE64_STANDARD.decode(KEY).unwrap()));
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    cfg
 }
 
 #[cfg(test)]
 mod tests {
-    use rustls::SignatureAlgorithm;
-    use rustls::crypto::aws_lc_rs::sign::any_supported_type;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{SignatureAlgorithm, crypto::aws_lc_rs::sign::any_supported_type};
 
     use super::*;
 
     #[test]
-    fn the_packed_certificate_opens_with_the_password_and_holds_an_rsa_key() {
-        let identity = issue("secret").unwrap();
-        let packed = p12::PFX::parse(&identity.p12).unwrap();
-
+    fn packed_certificate_opens_and_holds_rsa_key() {
+        let id = issue("secret").unwrap();
+        let packed = p12::PFX::parse(&id.p12).unwrap();
         assert!(packed.verify_mac("secret"));
-        assert_eq!(packed.cert_x509_bags("secret").unwrap(), [identity.certificate.to_vec()]);
+        assert_eq!(packed.cert_x509_bags("secret").unwrap(), [id.certificate.to_vec()]);
         let keys = packed.key_bags("secret").unwrap();
         let [key] = keys.as_slice() else { panic!("{} keys", keys.len()) };
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));

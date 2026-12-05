@@ -1,11 +1,10 @@
 //! 入站请求的去向，对应官方客户端的 HTTPResponse.parseRequest。
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 use crate::hvfile::HvFile;
 use crate::sign::Credentials;
 
-/// servercmd 的 speed_test 没有指定大小时发送的字节数。
 const DEFAULT_SPEED_TEST_SIZE: u32 = 1_000_000;
 
 /// 一个 GET/HEAD 请求经过校验后的去向。
@@ -72,8 +71,7 @@ pub struct ProxyTest {
 
 /// 判定一个请求的去向。
 ///
-/// target 是请求行里的原始路径，不做百分号解码；from_rpc_server 表示连接来自 RPC 服务器，
-/// 只有它们可以下发 servercmd。
+/// target 是请求行里的原始路径，不做百分号解码；from_rpc_server 表示连接来自 RPC 服务器。
 pub fn route(
     target: &str,
     from_rpc_server: bool,
@@ -81,58 +79,67 @@ pub fn route(
     server_time: i64,
 ) -> Route {
     // 官方客户端只还原小写的 %3d
-    let target = target.replace("%3d", "=");
-    let mut parts: Vec<&str> = target.split('/').collect();
-    while parts.last().is_some_and(|part| part.is_empty()) {
-        parts.pop();
-    }
-    match parts[..] {
-        // /h/{fileid}/{additional}/{filename}
-        ["", "h", fileid, additional, ..] => {
-            file_route(fileid, additional, credentials, server_time)
-        }
-        // /t/{size}/{time}/{key}
-        ["", "t", size, time, key, ..] => match (size.parse(), time.parse()) {
-            (Ok(size), Ok(time)) if credentials.verify_speedtest(size, time, key, server_time) => {
-                Route::SpeedTest(size)
+    let target = if target.contains("%3d") {
+        Cow::Owned(target.replace("%3d", "="))
+    } else {
+        Cow::Borrowed(target)
+    };
+    let Some(rest) = target.trim_end_matches('/').strip_prefix('/') else {
+        return Route::Reject(404);
+    };
+    let mut parts = rest.split('/');
+    match parts.next() {
+        Some("h") => match (parts.next(), parts.next()) {
+            (Some(fileid), Some(additional)) => {
+                file_route(fileid, additional, credentials, server_time)
             }
-            _ => Route::Reject(403),
+            _ => Route::Reject(400),
         },
-        ["", "h" | "t", ..] => Route::Reject(400),
-        // /servercmd/{command}/{additional}/{time}/{key}
-        ["", "servercmd", command, additional, time, key, ..] if from_rpc_server => {
-            let signed = time.parse().is_ok_and(|time| {
-                credentials.verify_servercmd(command, additional, time, key, server_time)
-            });
-            if signed {
-                Route::Command(Command::parse(command, additional))
-            } else {
-                Route::Reject(403)
+        Some("t") => match (parts.next(), parts.next(), parts.next()) {
+            (Some(size), Some(time), Some(key)) => match (size.parse(), time.parse()) {
+                (Ok(size), Ok(time))
+                    if credentials.verify_speedtest(size, time, key, server_time) =>
+                {
+                    Route::SpeedTest(size)
+                }
+                _ => Route::Reject(403),
+            },
+            _ => Route::Reject(400),
+        },
+        Some("servercmd") if from_rpc_server => {
+            match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                (Some(command), Some(additional), Some(time), Some(key))
+                    if time.parse().is_ok_and(|time| {
+                        credentials.verify_servercmd(command, additional, time, key, server_time)
+                    }) =>
+                {
+                    Route::Command(Command::parse(command, additional))
+                }
+                _ => Route::Reject(403),
             }
         }
-        ["", "servercmd", ..] => Route::Reject(403),
-        ["", "favicon.ico"] => Route::Favicon,
-        ["", "robots.txt"] => Route::Robots,
+        Some("servercmd") => Route::Reject(403),
+        Some("favicon.ico") if parts.next().is_none() => Route::Favicon,
+        Some("robots.txt") if parts.next().is_none() => Route::Robots,
         _ => Route::Reject(404),
     }
 }
 
-/// keystamp 不对时一律 403，哪怕 fileid 本身就不合规。
 fn file_route(
     fileid: &str,
     additional: &str,
     credentials: &Credentials,
     server_time: i64,
 ) -> Route {
-    let additional = parse_additional(additional);
-    let signed = additional
+    let additional = Additional(additional);
+    if !additional
         .get("keystamp")
-        .is_some_and(|keystamp| credentials.verify_keystamp(keystamp, fileid, server_time));
-    if !signed {
+        .is_some_and(|ks| credentials.verify_keystamp(ks, fileid, server_time))
+    {
         return Route::Reject(403);
     }
     match (HvFile::parse(fileid), additional.get("fileindex"), additional.get("xres")) {
-        (Some(file), Some(&fileindex), Some(&xres))
+        (Some(file), Some(fileindex), Some(xres))
             if is_digits(fileindex) && (xres == "org" || is_digits(xres)) =>
         {
             Route::File { file, fileindex: fileindex.to_owned(), xres: xres.to_owned() }
@@ -143,46 +150,53 @@ fn file_route(
 
 impl Command {
     fn parse(command: &str, additional: &str) -> Self {
-        let additional = parse_additional(additional);
-        match command.to_ascii_lowercase().as_str() {
-            "still_alive" => Self::StillAlive,
-            "speed_test" => match additional.get("testsize") {
+        let additional = Additional(additional);
+        if command.eq_ignore_ascii_case("still_alive") {
+            Self::StillAlive
+        } else if command.eq_ignore_ascii_case("speed_test") {
+            match additional.get("testsize") {
                 None => Self::SpeedTest(DEFAULT_SPEED_TEST_SIZE),
                 Some(size) => size.parse().map_or(Self::Invalid, Self::SpeedTest),
-            },
-            "threaded_proxy_test" => {
-                ProxyTest::parse(&additional).map_or(Self::Invalid, Self::ProxyTest)
             }
-            "refresh_settings" => Self::RefreshSettings,
-            "start_downloader" => Self::StartDownloader,
-            "refresh_certs" => Self::RefreshCerts,
-            _ => Self::Invalid,
+        } else if command.eq_ignore_ascii_case("threaded_proxy_test") {
+            ProxyTest::parse(additional).map_or(Self::Invalid, Self::ProxyTest)
+        } else if command.eq_ignore_ascii_case("refresh_settings") {
+            Self::RefreshSettings
+        } else if command.eq_ignore_ascii_case("start_downloader") {
+            Self::StartDownloader
+        } else if command.eq_ignore_ascii_case("refresh_certs") {
+            Self::RefreshCerts
+        } else {
+            Self::Invalid
         }
     }
 }
 
 impl ProxyTest {
-    fn parse(additional: &HashMap<&str, &str>) -> Option<Self> {
+    fn parse(additional: Additional<'_>) -> Option<Self> {
         Some(Self {
-            protocol: additional.get("protocol").unwrap_or(&"http").to_string(),
-            hostname: additional.get("hostname")?.to_string(),
+            protocol: additional.get("protocol").unwrap_or("http").to_owned(),
+            hostname: additional.get("hostname")?.to_owned(),
             port: additional.get("port")?.parse().ok()?,
             size: additional.get("testsize")?.parse().ok()?,
             count: additional.get("testcount")?.parse().ok()?,
             time: additional.get("testtime")?.parse().ok()?,
-            key: additional.get("testkey")?.to_string(),
+            key: additional.get("testkey")?.to_owned(),
         })
     }
 }
 
-/// 附加参数：分号分隔的 key=value，重复的键以最后一个为准。
-/// 与官方客户端一样，不足三个字符的条目不可能是 k=v，直接忽略。
-fn parse_additional(additional: &str) -> HashMap<&str, &str> {
-    additional
-        .split(';')
-        .filter(|pair| pair.len() > 2)
-        .filter_map(|pair| pair.split_once('='))
-        .collect()
+struct Additional<'a>(&'a str);
+
+impl<'a> Additional<'a> {
+    fn get(&self, key: &str) -> Option<&'a str> {
+        // 重复的键以最后一个为准；不足三个字符的条目不可能是 k=v，与官方客户端一致直接忽略
+        self.0
+            .rsplit(';')
+            .filter(|pair| pair.len() > 2)
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+    }
 }
 
 fn is_digits(s: &str) -> bool {
@@ -210,12 +224,10 @@ mod tests {
             Command::ProxyTest(expected.clone())
         );
 
-        // 没有 protocol 时用 http
         let plain = additional.replace("protocol=https;", "");
         let expected = ProxyTest { protocol: "http".to_owned(), ..expected };
         assert_eq!(Command::parse("threaded_proxy_test", &plain), Command::ProxyTest(expected));
 
-        // 其余参数缺一不可
         let incomplete = additional.replace("port=443;", "");
         assert_eq!(Command::parse("threaded_proxy_test", &incomplete), Command::Invalid);
     }

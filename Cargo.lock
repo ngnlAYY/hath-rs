@@ -546,102 +546,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
-name = "hath-cache"
-version = "0.1.1"
-dependencies = [
- "aws-lc-rs",
- "hath-protocol",
- "hex",
- "libc",
- "parking_lot",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "hath-fetch"
-version = "0.1.1"
-dependencies = [
- "base64",
- "bytes",
- "hath-protocol",
- "hath-resolve",
- "hyper",
- "hyper-util",
- "rcgen",
- "rustls",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
-]
-
-[[package]]
-name = "hath-gallery"
-version = "0.1.1"
-dependencies = [
- "aws-lc-rs",
- "fs4",
- "hath-fetch",
- "hath-metrics",
- "hath-protocol",
- "hath-rpc",
- "hath-throttle",
- "hex",
- "parking_lot",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "hath-http"
-version = "0.1.1"
-dependencies = [
- "aws-lc-rs",
- "fastrand",
- "h3",
- "h3-quinn",
- "hath-cache",
- "hath-fetch",
- "hath-metrics",
- "hath-protocol",
- "hath-rpc",
- "hath-throttle",
- "httpdate",
- "hyper",
- "hyper-util",
- "libc",
- "p12",
- "parking_lot",
- "quinn",
- "rcgen",
- "rustls",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "hath-metrics"
-version = "0.1.1"
-dependencies = [
- "prometheus-client",
-]
-
-[[package]]
-name = "hath-nat"
-version = "0.1.1"
-dependencies = [
- "fastrand",
- "hath-resolve",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "hath-protocol"
 version = "0.1.1"
 dependencies = [
@@ -651,64 +555,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "hath-resolve"
-version = "0.1.1"
-dependencies = [
- "fastrand",
- "tokio",
-]
-
-[[package]]
-name = "hath-rpc"
-version = "0.1.1"
-dependencies = [
- "fastrand",
- "hath-fetch",
- "hath-protocol",
- "parking_lot",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "hath-rs"
 version = "0.1.1"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "bytes",
  "fastrand",
  "fs4",
- "hath-cache",
- "hath-fetch",
- "hath-gallery",
- "hath-http",
- "hath-metrics",
- "hath-nat",
+ "h3",
+ "h3-quinn",
  "hath-protocol",
- "hath-rpc",
- "hath-site",
+ "hex",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "p12",
  "parking_lot",
+ "prometheus-client",
+ "quinn",
+ "rcgen",
  "rustix",
+ "rustls",
  "socket2",
+ "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "hath-site"
-version = "0.1.1"
-dependencies = [
- "hath-fetch",
- "tokio",
-]
-
-[[package]]
-name = "hath-throttle"
-version = "0.1.1"
-dependencies = [
- "parking_lot",
- "tokio",
+ "webpki-roots",
 ]
 
 [[package]]

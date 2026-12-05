@@ -69,8 +69,6 @@ impl FileType {
 }
 
 /// 一个缓存文件的身份：内容的 SHA-1、字节数、可选的分辨率和类型。
-///
-/// 文本形式是 {sha1}-{size}-{xres}-{yres}-{type}，没有分辨率时是 {sha1}-{size}-{type}。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HvFile {
     hash: [u8; 20],
@@ -83,13 +81,17 @@ pub struct HvFile {
 impl HvFile {
     /// 解析 fileid；格式不合规时返回 None。
     pub fn parse(fileid: &str) -> Option<Self> {
-        let parts: Vec<&str> = fileid.split('-').collect();
-        let (hash, size, xres, yres, kind) = match *parts.as_slice() {
-            [hash, size, kind] => (hash, size, 0, 0, kind),
-            [hash, size, xres, yres, kind] => {
-                (hash, size, decimal(xres, 5)?, decimal(yres, 5)?, kind)
+        let mut parts = fileid.split('-');
+        let (hash, size, third) = (parts.next()?, parts.next()?, parts.next()?);
+        let (xres, yres, kind) = match parts.next() {
+            None => (0, 0, third),
+            Some(yres) => {
+                let kind = parts.next()?;
+                if parts.next().is_some() {
+                    return None;
+                }
+                (decimal(third, 5)?, decimal(yres, 5)?, kind)
             }
-            _ => return None,
         };
         Some(Self {
             hash: parse_hash(hash)?,
@@ -122,23 +124,58 @@ impl HvFile {
 
     /// 在缓存目录中的位置：{cache_dir}/{哈希第 1-2 位}/{哈希第 3-4 位}/{fileid}。
     pub fn local_path(&self, cache_dir: &Path) -> PathBuf {
-        cache_dir
-            .join(format!("{:02x}", self.hash[0]))
-            .join(format!("{:02x}", self.hash[1]))
-            .join(self.to_string())
+        let mut buf = [0u8; 80];
+        let fileid = self.encode(&mut buf);
+        let mut path = PathBuf::with_capacity(cache_dir.as_os_str().len() + fileid.len() + 7);
+        path.push(cache_dir);
+        path.push(&fileid[0..2]);
+        path.push(&fileid[2..4]);
+        path.push(fileid);
+        path
     }
+
+    fn encode<'a>(&self, buf: &'a mut [u8; 80]) -> &'a str {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut pos = 0;
+        for &b in &self.hash {
+            buf[pos] = HEX[usize::from(b >> 4)];
+            buf[pos + 1] = HEX[usize::from(b & 0x0f)];
+            pos += 2;
+        }
+        push_dash_u32(buf, &mut pos, self.size);
+        if self.xres > 0 {
+            push_dash_u32(buf, &mut pos, self.xres);
+            push_dash_u32(buf, &mut pos, self.yres);
+        }
+        buf[pos] = b'-';
+        pos += 1;
+        let kind = self.kind.as_str().as_bytes();
+        buf[pos..pos + kind.len()].copy_from_slice(kind);
+        pos += kind.len();
+        std::str::from_utf8(&buf[..pos]).unwrap_or_default()
+    }
+}
+
+fn push_dash_u32(buf: &mut [u8], pos: &mut usize, mut n: u32) {
+    buf[*pos] = b'-';
+    *pos += 1;
+    let start = *pos;
+    loop {
+        buf[*pos] = b'0' + (n % 10) as u8;
+        *pos += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf[start..*pos].reverse();
 }
 
 /// 规范化的 fileid。与官方客户端一样，xres 为 0 时输出三段式。
 impl fmt::Display for HvFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let hash = hex::encode(self.hash);
-        let kind = self.kind.as_str();
-        if self.xres > 0 {
-            write!(f, "{hash}-{}-{}-{}-{kind}", self.size, self.xres, self.yres)
-        } else {
-            write!(f, "{hash}-{}-{kind}", self.size)
-        }
+        let mut buf = [0u8; 80];
+        f.write_str(self.encode(&mut buf))
     }
 }
 
@@ -147,9 +184,8 @@ pub fn is_lower_hex(s: &str) -> bool {
     s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// 40 位小写十六进制的 SHA-1。不接受大写：缓存的目录名和文件名都直接取自它。
 fn parse_hash(s: &str) -> Option<[u8; 20]> {
-    if !is_lower_hex(s) {
+    if s.len() != 40 || !is_lower_hex(s) {
         return None;
     }
     let mut hash = [0u8; 20];
@@ -157,10 +193,26 @@ fn parse_hash(s: &str) -> Option<[u8; 20]> {
     Some(hash)
 }
 
-/// 1 到 max_len 位的十进制数。超出 Java int 范围的值视为无效，与官方客户端一致。
 fn decimal(s: &str, max_len: usize) -> Option<u32> {
     if s.is_empty() || s.len() > max_len || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     s.parse().ok().filter(|&n: &u32| n <= i32::MAX.unsigned_abs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_exposes_decoded_bytes() {
+        let f = HvFile::parse("00112233445566778899aabbccddeeff00112233-1-jpg").unwrap();
+        assert_eq!(
+            f.hash(),
+            &[
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
+            ]
+        );
+    }
 }

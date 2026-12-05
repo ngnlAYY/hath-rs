@@ -1,35 +1,19 @@
 [workspace]
 resolver = "3"
-# apps/ 放可执行程序，crates/ 放库；这两个目录下的包自动纳入工作区。
 members = ["apps/*", "crates/*"]
 
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
-# 与 rust-toolchain.toml 的 channel 相同，升级工具链时两处一起改：只保证固定的这一版能用，
-# 不为更旧的 Rust 保留兼容。
+# 与 rust-toolchain.toml 的 channel 保持一致，升级工具链时两处同步。
 rust-version = "1.100.1"
-# 这些包只在本仓库里用，不发布到 crates.io。
 publish = false
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# 工作区内部 crate
-hath-cache = { path = "crates/hath-cache" }
-hath-fetch = { path = "crates/hath-fetch" }
-hath-gallery = { path = "crates/hath-gallery" }
-hath-http = { path = "crates/hath-http" }
-hath-metrics = { path = "crates/hath-metrics" }
-hath-nat = { path = "crates/hath-nat" }
 hath-protocol = { path = "crates/hath-protocol" }
-hath-resolve = { path = "crates/hath-resolve" }
-hath-rpc = { path = "crates/hath-rpc" }
-hath-site = { path = "crates/hath-site" }
-hath-throttle = { path = "crates/hath-throttle" }
 
-# 只用它算 SHA-1；TLS 那边的密码学也是它（见 rustls）。在没有 SHA 指令的 CPU 上它比纯 Rust 的 sha1
-# 快，实测：带 --verify-cache 启动时核对整个缓存，CPU 和时间都少 45%；向上游取文件 CPU 少 13%。
-# 有 SHA 指令的 CPU 上没有量过。
+# SHA-1 与 TLS 密码学均使用 aws-lc-rs（无 SHA 指令的 CPU 上较纯 Rust sha1 更快）。
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 bytes = "1"
@@ -41,83 +25,56 @@ hex = "0.4.3"
 httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-# 只为了不等磁盘地读页缓存里现成的数据（preadv2 加 RWF_NOWAIT），而且读进没有初始化的缓冲里：
-# rustix 的 preadv2 只收初始化过的。
+# 用于 preadv2(RWF_NOWAIT) 直接读入未初始化缓冲。
 libc = "0.2.191"
 p12 = "0.6.3"
 parking_lot = "0.12.5"
 prometheus-client = "0.26.0"
-# QUIC：只要 tokio 上的运行时、aws-lc 做的 TLS，和记住发过哪些地址验证令牌的布隆过滤器。
 quinn = { version = "0.11.12", default-features = false, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"] }
-# 只为了启动时提高能同时打开的描述符数的上限（setrlimit）。
+# 启动时通过 setrlimit 提高文件描述符上限。
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
-# TLS 里的密码学由 aws-lc 来做：握手里的密钥交换（X25519，和后量子那一组里的 ML-KEM）比 ring 加纯
-# Rust 的 ml-kem 快一倍多。实测（量客户端自己花的 CPU）：续上回会话的小请求少两成，完整握手的少
-# 6%，发大文件不变；经 HTTP/3 发大文件贵 3% 到 8%；程序大 2.5 MB。后量子的 X25519MLKEM768 它
-# 自己就会，用不着 prefer-post-quantum：那只管这一头发起握手时把它排在前面。
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
-# 只为了在绑定地址之前把 UDP 套接字拴在网卡上：tokio 的 UdpSocket 开出来就已经绑定了。
+# 用于在 bind 之前设置 SO_BINDTODEVICE。
 socket2 = { version = "0.6.5", features = ["all"] }
-# 比较口令：花的时间不随对上了几个字符而变。
 subtle = "2.6.1"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
-# 配置文件：只要读，用不着 serde 的派生，也用不着往回写。
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 tracing = "0.1.44"
-# 默认特性里的 tracing-log 不要：它把经 log 打的日志接过来，而依赖里没有哪个经 log 打日志
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "smallvec", "std"] }
 webpki-roots = "1.0.12"
-
-# 只在测试和训练程序（apps/hath-train）里用到
+# 仅测试与 hath-train 使用。
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 
 [profile.release]
-# 整个程序一起优化。实测（发缓存里的文件，量客户端自己花的 CPU）：小文件、每个请求一次握手，
-# 少 7%；大文件少 4%；连同下面的 strip，程序从 11.7 MB 变成 9.2 MB。代价是全新的发布构建慢
-# 五成到一倍（46 秒变成 70 到 100 秒）。fat 再小 5%、再慢 40 秒，快慢上量不出差别。
-# 同样量不出差别的还有：只给新 CPU 用的指令（target-cpu=x86-64-v3）、换一个分配器（jemalloc 发
-# 大文件反而慢 7%）。量得出来的是按剖面优化（PGO），它不是这里的一项设置：见 mise.toml 的 build 任务。
 lto = "thin"
 codegen-units = 1
-# 标准库自带的调试信息不要；函数名留着：出了岔子时设 RUST_BACKTRACE=1 还看得出是在哪里。
 strip = "debuginfo"
-# panic 的处理不写在这里，照默认的 unwind：主流程出了岔子要接得住，才能把该收的尾收完。
 
 [profile.train]
-# 只给训练程序（apps/hath-train）用，见 mise.toml 的 build 任务。它只管把插了桩的 hath-rs 练一遍，
-# 自己快不快量不出差别，所以不做链接时优化、分开来并行编译：实测全新构建它从 70 秒上下变成 57 秒，
-# 练一遍用的时间不变（9 秒多）。
+# hath-train 无需 LTO，以缩短 PGO 构建耗时。
 inherits = "release"
 lto = false
 codegen-units = 16
 
 [workspace.lints.cargo]
-# 没用到的依赖在编译时就拒绝：普通依赖在 check/clippy 时报告，开发依赖在编译测试时报告。
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 
 [workspace.lints.rust]
-# 不许悄悄丢掉 Result 和各种 guard。
 unused_must_use = "deny"
-# unsafe fn 里的操作也要写在 unsafe 块里，审计的边界看得见。
 unsafe_op_in_unsafe_fn = "deny"
-# 库对外的每一项都要有文档注释。
 missing_docs = "warn"
-# crate 外面够不着的条目不写成 pub：只在本 crate 里用的写 pub(crate) 或者 pub(super)。
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]
-# 调试时留下的和没写完的标记一律拦住。
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-# 生产路径不许因为 unwrap/expect 而 panic；测试的豁免写在各 crate 根的 cfg_attr(test, allow(...))
-# 和各个集成测试的根上。
+# 生产路径禁止 unwrap/expect；测试豁免写在各 crate 根或集成测试根。
 unwrap_used = "deny"
 expect_used = "deny"
-# 多余的克隆、转换和字符串拼接只会多分配。
 redundant_clone = "warn"
 implicit_clone = "warn"
 inefficient_to_string = "warn"
@@ -127,7 +84,6 @@ string_lit_as_bytes = "warn"
 single_char_pattern = "warn"
 or_fun_call = "warn"
 needless_collect = "warn"
-# 写法统一：方法引用代替只做转发的闭包，map_or 代替 map 加 unwrap_or，没有返回值的语句末尾加分号。
 redundant_closure_for_method_calls = "warn"
 map_unwrap_or = "warn"
 semicolon_if_nothing_returned = "warn"

@@ -1,19 +1,10 @@
-# 最简单的 Compose 部署：一个服务，直接发布端口，用发布在 GitHub 上的镜像（x86_64、aarch64、armv7、
-# riscv64 都有，拉下来的是本机这一种）。
-#
-# 在这个文件旁边放一个 .env，写上 H@H 设置页上的客户端 ID 和密钥：
-#     HATH_CLIENT_ID=<客户端 ID>
-#     HATH_CLIENT_KEY=<客户端密钥>
-# 把下面 ports 里的两个 4443 换成 H@H 设置页上登记的端口，然后：
-#     docker compose -f minimal.yml up --detach
-#
-# 五个目录（data、cache、tmp、download、log）都在卷 hath 里。选项都照默认；要改的话把选项写在
-# command 里（比如 command: ["--enable-h3"]，那样还要再发布同号的 UDP 端口），见 hath-rs --help。
+# 最简 Compose 部署：旁放 .env（写 HATH_CLIENT_ID / HATH_CLIENT_KEY），将 4443 改为设置页端口后：
+#   docker compose -f minimal.yml up --detach
 services:
   hath:
     image: ghcr.io/ngnlayy/hath-rs:latest
     restart: unless-stopped
-    # 客户端停下来要收尾，最长四十多秒，Compose 默认只等 10 秒：见 ops/README.md
+    # 优雅退出最长约 44s，默认 10s 不够（见 ops/README.md）
     stop_grace_period: 1m
     environment:
       HATH_CLIENT_ID: ${HATH_CLIENT_ID:?在 .env 里写上客户端 ID}

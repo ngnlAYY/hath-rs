@@ -1,13 +1,7 @@
-# 本仓库的工具与命令入口。工具只有 Rust 工具链一样，版本在 rust-toolchain.toml 里维护，由
-# mise.lock 锁住；任务（`mise run <名字>`）总在这套工具链的环境里执行。
-# 第一次使用先 mise trust，再 mise install。改过工具链的版本之后跑 mise install 和 mise lock，
-# 把 mise.lock 一并提交。
-#
-# 本文件的写法和 mise.lock 的格式是在这一版 mise 上生成并验证的，更早的版本没有试过。
+# 首次使用先 mise trust && mise install；更新工具链版本后执行 mise install && mise lock。
 min_version = "2026.11.12"
 
 [settings]
-# Rust 的版本和组件只在 rust-toolchain.toml 维护，这里不另写一份：rustup 和 cargo 读的也是那个文件。
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tasks.rust-version]
@@ -40,7 +34,7 @@ run = "cargo test --locked --workspace"
 
 [tasks.verify]
 description = "提交前的完整检查：工具链版本 → 格式 → Clippy → rustdoc → 测试"
-# 几项依次执行，前一项失败就停下。后三项共用 target，写成 depends 会被并行启动、互相等锁。
+# 串行执行：lint/doc/test 共用 target，避免互相等锁。
 run = [
     { task = "rust-version" },
     { task = "fmt" },
@@ -50,46 +44,16 @@ run = [
 ]
 
 [tasks.build]
-description = "发布构建，产物是 target/<本机的目标三元组>/release/hath-rs，x86_64 上是 target/x86_64-unknown-linux-gnu/release/hath-rs"
-# Dockerfile 的构建阶段执行的就是这个任务，构建命令只写在这里。
-#
-# 构建是按剖面优化的（PGO）：先构建一个插了桩的 hath-rs，拿 apps/hath-train 练它一遍，再照它
-# 记下的剖面构建真正的产物。实测（量客户端自己花的 CPU）比不看剖面的构建：续上回会话的小请求少
-# 9%，发大文件少 5%，经 HTTP/3 发少 3%，完整握手的小请求少 2%；密码学那部分是 aws-lc 的汇编，
-# 剖面管不到。代价是全新的构建要两倍半还多的时间（实测 88 秒变成 230 到 240 秒）；中间的产物都在
-# target/pgo 里。
-#
-# 程序是静态链接的（-Ctarget-feature=+crt-static），glibc 也链在里面：不看运行它的机器上是哪一版
-# glibc，拿到同一种 CPU 的别的 Linux 上就能用。实测它花的 CPU 同动态链接的没有差别，程序大 1.2 MB。
-# 链接时要有 glibc 的静态库：Debian、Ubuntu 的 libc6-dev 里就有，Fedora 那一系要另装 glibc-static。
-# 静态链接的 glibc 有一样做不好：它的域名解析（getaddrinfo）要到运行时去加载机器上的 glibc。所以
-# 域名解析不经它，见 crates/hath-resolve 和 clippy.toml。getaddrinfo 的代码仍然链在产物里：引用它
-# 的是 quinn-udp 里拿写死的地址（"[::]:0"）绑定套接字的那两处，std 给字符串地址留着解析名字的那
-# 一支，写死的地址走不到那里。经 GNU ld 链接时还会看到它为 getaddrinfo、getpwuid_r 告警：那是冲着
-# std 的目标文件说的，不看这些函数最后留没留在产物里；rustc 自带的 lld（默认的链接器）不告警。
-#
-# 两遍构建除了 -Cprofile-* 之外要一模一样（同一个包，同一个 --target），剖面里的函数才对得上号：
-# cargo 给各个 crate 的符号加的哈希不看 rustflags，别的都看。对没对上，最后一步会核对。
-# --target 要写明：有了它，rustflags 只管产物，不管在构建机上运行的构建脚本和过程宏。目标就是本机
-# （rustc --print host-tuple）：训练要在构建的机器上运行插了桩的程序，所以不交叉编译，别的 CPU 的
-# 产物到那种机器上去构建（CI 里 x86_64 和 aarch64 各在自己的机器上）；找不到那种机器的交叉编译，
-# 不按剖面优化，见下面的 cross 任务。
-# rustflags 经 CARGO_ENCODED_RUSTFLAGS 给：参数之间用 \037 这个字符隔开，路径里有空格也不怕；它还
-# 盖过环境和 cargo 配置里别的 rustflags，产物不随机器上的设置变。
+description = "发布构建，产物是 target/<本机的目标三元组>/release/hath-rs"
+# 两阶段静态链接 PGO 构建（依赖本机 glibc 静态库如 libc6-dev / glibc-static，纯回环训练不联网）；
+# 两遍须使用相同 --target 以保证符号哈希一致，最后核对符号哈希与无动态库依赖。
 env = { PGO = "{{config_root}}/target/pgo" }
 run = [
-    # 插桩的构建。上一回训练留下的剖面不要。
     'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-generate=$PGO/raw" cargo build --locked --release -p hath-rs --bin hath-rs --target "$(rustc --print host-tuple)" --target-dir "$PGO"',
     'rm -rf "${PGO:?}/raw"',
-    # 训练。只在本机回环上，用不着外面的网络。训练程序自己用不着优化到头（Cargo.toml 的 profile.train）。
     'cargo run --locked --profile train -p hath-train --target-dir "$PGO" -- "$PGO/$(rustc --print host-tuple)/release/hath-rs"',
-    # 合并剖面的 llvm-profdata 要同 rustc 的 LLVM 是一版：用工具链自带的（llvm-tools 组件）。
     '"$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin/llvm-profdata" merge --output "$PGO/hath-rs.profdata" "$PGO/raw"',
     'CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static$(printf "\037")-Cprofile-use=$PGO/hath-rs.profdata" cargo build --locked --release -p hath-rs --bin hath-rs --target "$(rustc --print host-tuple)"',
-    # 核对剖面对上了号。两遍构建在 cargo 眼里只要有一处不一样，各个 crate 的符号哈希就变了，剖面
-    # 一个函数也对不上，构建却照样成功，只是产物白白慢了。hath-rs 依赖着所有别的 crate，哪一个的
-    # 哈希变了它的都跟着变，所以只比它的：剖面里记的，和产物的符号表里的。
-    # 再核对产物确实是静态链接的：一个动态库都不要。
     '''
 tools="$(rustc --print sysroot)/lib/rustlib/$(rustc --print host-tuple)/bin"
 product="target/$(rustc --print host-tuple)/release/hath-rs"
@@ -108,13 +72,8 @@ fi
 ]
 
 [tasks.cross]
-description = "交叉编译到别的 CPU 的发布构建，不按剖面优化：mise run cross <目标三元组>，产物是 target/<目标三元组>/release/hath-rs"
-# 按剖面优化的构建（build 任务）要在构建机上把程序练一遍，只能构建构建机这一种 CPU 的。别的 CPU
-# 没有现成的构建机（GitHub 上没有 armv7、riscv64 的机器），就交叉编译：不按剖面优化，别的同 build
-# 任务一样，静态链接，最后核对产物一个动态库都不要。链接器和在本机运行它们的 QEMU 写在
-# .cargo/config.toml 里。Debian、Ubuntu 上要装的包：armv7 是 gcc-arm-linux-gnueabihf 和
-# libc6-dev-armhf-cross，riscv64 是 gcc-riscv64-linux-gnu 和 libc6-dev-riscv64-cross；在本机运行
-# 还要 qemu-user。
+description = "交叉编译发布构建（无 PGO）：mise run cross <目标三元组>"
+# 需对应交叉编译器与静态 C 库（armv7: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross；riscv64: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross）。
 usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
 run = [
     'rustup target add "$usage_target"',
@@ -129,19 +88,16 @@ fi
 ]
 
 [tasks.cross-test]
-description = "工作区的测试交叉编译到别的 CPU，经 QEMU 在本机运行：mise run cross-test <目标三元组>"
-# 要装的包同 cross 任务。测试同产物一样静态链接，QEMU 就用不着那种 CPU 的动态库。
-# 跳过的四个测试要读回套接字绑定的网卡（getsockopt 的 SO_BINDTODEVICE），QEMU 的用户态模拟答不了，
-# 回 EINVAL：本机 x86_64 的测试程序放到 qemu-x86_64 下也一样失败，直接跑就过，所以毛病在 QEMU，
-# 不在那种 CPU。绑定本身在 QEMU 下照常；这四个测试在 x86_64 和 aarch64 的机器上（verify 任务）照常跑。
+description = "交叉编译测试并经 QEMU 运行：mise run cross-test <目标三元组>"
+# QEMU 用户态模拟下 getsockopt(SO_BINDTODEVICE) 返回 EINVAL，跳过依赖回读绑定网卡的四项测试。
 usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
 run = [
     'rustup target add "$usage_target"',
     '''
 CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static" cargo test --locked --workspace --target "$usage_target" -- \
-    --skip client::dial::tests::the_connection_is_tied_to_the_interface_it_was_given \
-    --skip origin::tests::sockets_leave_from_the_address_and_the_interface_they_were_given \
-    --skip shared_port::tests::everything_is_tied_to_the_interface_it_was_given \
+    --skip fetch::dial::tests::the_connection_is_tied_to_the_interface_it_was_given \
+    --skip nat::origin::tests::sockets_leave_from_the_address_and_the_interface_they_were_given \
+    --skip nat::shared_port::tests::everything_is_tied_to_the_interface_it_was_given \
     --skip bootstrap::listener::tests::an_interface_ties_both_ports_and_what_is_let_in_down_to_it
 ''',
 ]

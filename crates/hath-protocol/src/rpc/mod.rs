@@ -32,16 +32,13 @@ impl fmt::Display for RpcError {
 impl Error for RpcError {}
 
 /// 校验一次 RPC 的响应体，返回首行之后的数据行。
-///
-/// 与官方客户端一样只按 \n 分行并丢弃末尾的空行；签名覆盖的正是这样得到的数据行。
 pub fn parse_response(body: &str, credentials: &Credentials) -> Result<Vec<String>, RpcError> {
-    let mut lines: Vec<&str> = body.split('\n').collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    let Some((&status, data)) = lines.split_first() else {
+    let trimmed = body.trim_end_matches('\n');
+    if trimmed.is_empty() {
         return Err(RpcError::NoResponse);
-    };
+    }
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    let (status, data) = (lines[0], &lines[1..]);
     if status.starts_with("TEMPORARILY_UNAVAILABLE") {
         return Err(RpcError::Unavailable);
     }
@@ -49,9 +46,8 @@ pub fn parse_response(body: &str, credentials: &Credentials) -> Result<Vec<Strin
         return Err(RpcError::Rejected(status.to_owned()));
     };
 
-    // 首行是 OK-{time}-{signature}；time 只用来让每次的签名都不一样
     let mut fields = header.split('-');
-    let time = fields.next().and_then(|time| time.parse::<i32>().ok());
+    let time = fields.next().and_then(|t| t.parse::<i32>().ok());
     match (time, fields.next()) {
         (Some(time), Some(signature))
             if same_signature(signature, &credentials.response_signature(time, data)) =>
@@ -67,10 +63,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_body_is_no_response() {
-        // 官方客户端把空响应体当作失败码为空串的拒绝；这里把它和没有响应同等对待，
-        // 这样“没有任何行”只有一种含义，而且下一次请求会换一台服务器
-        let credentials = Credentials::new(12345, "abcdefghij0123456789").unwrap();
-        assert_eq!(parse_response("", &credentials), Err(RpcError::NoResponse));
+    fn empty_body_and_error_formatting() {
+        let c = Credentials::new(12345, "abcdefghij0123456789").unwrap();
+        assert_eq!(parse_response("", &c), Err(RpcError::NoResponse));
+        assert_eq!(parse_response("\n\n", &c), Err(RpcError::NoResponse));
+
+        for (err, expected) in [
+            (RpcError::NoResponse, "no response from the RPC server"),
+            (RpcError::Unavailable, "the RPC server is temporarily unavailable"),
+            (RpcError::BadSignature, "the RPC response has an invalid signature"),
+            (RpcError::Rejected("FAIL".into()), "the server answered FAIL"),
+        ] {
+            assert_eq!(err.to_string(), expected);
+        }
     }
 }

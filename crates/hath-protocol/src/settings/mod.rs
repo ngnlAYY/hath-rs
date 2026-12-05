@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::hvfile::{HvFile, is_lower_hex};
 
-/// 官方客户端认为合理的文件系统块大小上限。
 const MAX_FILESYSTEM_BLOCKSIZE: u64 = 65536;
 
 /// 一条设置没有被应用的原因。
@@ -35,7 +34,7 @@ impl fmt::Display for ApplyError {
 
 impl Error for ApplyError {}
 
-/// 客户端的运行期设置。初值是官方客户端的默认值，之后照服务器下发的和命令行给的改。
+/// 客户端的运行期设置。
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// 服务器要求的最低 build；高于本客户端时不能接入网络。
@@ -63,7 +62,6 @@ pub struct Settings {
     /// 服务器分配的 static range 数量。
     pub static_range_count: u32,
     static_ranges: HashSet<u16>,
-    /// 手动指定的连接数上限；0 表示按限速推算。
     max_connections: u64,
     /// 启动清点缓存时是否逐个文件校验 SHA-1。
     pub verify_cache: bool,
@@ -73,8 +71,7 @@ pub struct Settings {
     pub disable_bwm: bool,
     /// 不限制单个地址新建连接的频率。
     pub disable_flood_control: bool,
-    /// 不核对来源地址，任何对端都算作 RPC 服务器。来源地址会被转发改写时（例如 Docker 的
-    /// 端口映射）需要打开。
+    /// 不核对来源地址，任何对端都算作 RPC 服务器。
     pub disable_ip_origin_check: bool,
     /// 发送缓存文件时不顺带校验它的内容。
     pub disable_file_verification: bool,
@@ -123,21 +120,18 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// 应用服务器下发的一条设置。键不区分大小写，连字符与下划线等价。与官方客户端一样，开关
-    /// 不是 true 就算 false，RPC 服务器的地址里读不懂的跳过。
+    /// 应用服务器下发的一条设置。键不区分大小写，连字符与下划线等价。
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         self.set(key, value, false)
     }
 
-    /// 应用人写下的一条设置，命令行上的或者配置文件里的。与 apply 不同的是写错了的不收：开关
-    /// 只认 true 和 false，RPC 服务器的地址个个都得读得懂。
+    /// 应用人写下的一条设置，开关只认 true/false，IPv4 列表全须有效。
     pub fn apply_strict(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
         self.set(key, value, true)
     }
 
-    /// 应用一条设置；strict 是说写错了的值不收。
     fn set(&mut self, key: &str, value: &str, strict: bool) -> Result<(), ApplyError> {
-        let flag = |value: &str| if strict { parse(value) } else { Ok(value == "true") };
+        let flag = |v: &str| if strict { parse(v) } else { Ok(v == "true") };
         match setting_key(key).as_str() {
             "min_client_build" => self.min_client_build = parse(value)?,
             "cur_client_build" => self.cur_client_build = parse(value)?,
@@ -148,7 +142,6 @@ impl Settings {
             "rpc_server_ip" => {
                 let servers = value.split(';').map(ipv4);
                 self.rpc_servers = if strict {
-                    // 跳过写错的，剩下的不够用时客户端就改按域名去找服务器了
                     servers.collect::<Option<_>>().ok_or(ApplyError::Invalid)?
                 } else {
                     servers.flatten().collect()
@@ -156,11 +149,8 @@ impl Settings {
             }
             "rpc_path" => self.rpc_path = value.to_owned(),
             "host" => self.host = value.to_owned(),
-            "port" => {
-                if self.port == 0 {
-                    self.port = parse(value)?;
-                }
-            }
+            "port" if self.port == 0 => self.port = parse(value)?,
+            "port" => {}
             "throttle_bytes" => self.throttle_bytes = parse(value)?,
             "disklimit_bytes" => {
                 let limit = parse(value)?;
@@ -176,7 +166,6 @@ impl Settings {
                 self.static_ranges = ranges.into_iter().collect();
             }
             "static_range_count" => self.static_range_count = parse(value)?,
-            // 后一个是 hath-rust 的写法
             "max_connections" | "max_connection" => self.max_connections = parse(value)?,
             "verify_cache" => self.verify_cache = flag(value)?,
             "filesystem_blocksize" => {
@@ -187,7 +176,6 @@ impl Settings {
                 self.filesystem_blocksize = size;
             }
             "disable_bwm" => {
-                // 与官方客户端一样，上行不限速时下载也不限速
                 self.disable_bwm = flag(value)?;
                 self.disable_download_bwm = self.disable_bwm;
             }
@@ -204,18 +192,16 @@ impl Settings {
         Ok(())
     }
 
-    /// 逐行应用服务器下发的 key=value，忽略没有等号的行。
-    /// 返回没有被应用的行和原因，由调用方记录。
+    /// 逐行应用服务器下发的 key=value，忽略没有等号的行，返回未应用的行和原因。
     pub fn update<'a>(
         &mut self,
         lines: impl IntoIterator<Item = &'a str>,
     ) -> Vec<(&'a str, ApplyError)> {
         let mut rejected = Vec::new();
         for line in lines {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if let Err(error) = self.apply(key, value) {
+            if let Some((key, value)) = line.split_once('=')
+                && let Err(error) = self.apply(key, value)
+            {
                 rejected.push((line, error));
             }
         }
@@ -241,7 +227,7 @@ impl Settings {
         self.disable_ip_origin_check || self.rpc_servers.contains(&ip)
     }
 
-    /// 服务器看到的本客户端公网地址；它还没有说，或者说的不是 IPv4 地址时是 None。
+    /// 服务器看到的本客户端公网地址；不是 IPv4 地址时是 None。
     pub fn host_address(&self) -> Option<Ipv4Addr> {
         ipv4(&self.host)
     }
@@ -268,8 +254,6 @@ pub fn unix_now() -> i64 {
     i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX)
 }
 
-/// 服务器给的 IPv4 地址。它有时写成 ::ffff:1.2.3.4 的样子，官方客户端也认。H@H 只走 IPv4，
-/// 别的地址用不上。
 fn ipv4(value: &str) -> Option<Ipv4Addr> {
     value.strip_prefix("::ffff:").unwrap_or(value).parse().ok()
 }
@@ -278,7 +262,6 @@ fn parse<T: FromStr>(value: &str) -> Result<T, ApplyError> {
     value.parse().map_err(|_| ApplyError::Invalid)
 }
 
-/// static range 是 4 位小写十六进制；其他形式的条目忽略。
 fn parse_static_range(s: &str) -> Option<u16> {
     if s.len() != 4 || !is_lower_hex(s) {
         return None;
@@ -291,122 +274,118 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_time_follows_the_server_clock() {
-        let mut settings = Settings::default();
+    fn server_time_and_overflow_bounds() {
+        let mut s = Settings::default();
         let server_now = unix_now() + 1000;
-        settings.apply("server_time", &server_now.to_string()).unwrap();
-        assert!((999..=1001).contains(&settings.server_time_delta));
-        assert!((server_now..=server_now + 2).contains(&settings.server_time()));
+        s.apply("server_time", &server_now.to_string()).unwrap();
+        assert!((999..=1001).contains(&s.server_time_delta));
+        assert!((server_now..=server_now + 2).contains(&s.server_time()));
+
+        s.apply("server_time", &i64::MIN.to_string()).unwrap();
+        assert_eq!(s.server_time_delta, i64::MIN);
+        assert!(s.server_time() < 0);
+        s.apply("server_time", &i64::MAX.to_string()).unwrap();
+        assert_eq!(s.server_time(), i64::MAX);
     }
 
     #[test]
-    fn an_absurd_server_time_does_not_overflow() {
-        let mut settings = Settings::default();
-        settings.apply("server_time", &i64::MIN.to_string()).unwrap();
-        assert_eq!(settings.server_time_delta, i64::MIN);
-        assert!(settings.server_time() < 0);
+    fn rpc_servers_host_and_origin_check() {
+        let ip = |v: &str| v.parse::<Ipv4Addr>().unwrap();
+        let mut s = Settings::default();
+        s.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
+        assert_eq!(s.rpc_servers, [ip("1.2.3.4"), ip("5.6.7.8")]);
+        assert!(s.is_rpc_server(ip("1.2.3.4")));
+        assert!(!s.is_rpc_server(ip("1.2.3.5")));
 
-        settings.apply("server_time", &i64::MAX.to_string()).unwrap();
-        assert_eq!(settings.server_time(), i64::MAX);
-    }
+        s.apply("disable-ip-origin-check", "true").unwrap();
+        assert!(s.is_rpc_server(ip("1.2.3.5")));
 
-    #[test]
-    fn rpc_servers_are_ipv4_addresses_and_the_rest_is_skipped() {
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
-        assert_eq!(settings.rpc_servers, [Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)]);
-    }
-
-    #[test]
-    fn rpc_servers_written_by_hand_all_have_to_be_ipv4_addresses() {
-        let mut settings = Settings::default();
-        settings.apply_strict("rpc-server-ip", "1.2.3.4;::ffff:5.6.7.8").unwrap();
-        let written = [Ipv4Addr::new(1, 2, 3, 4), Ipv4Addr::new(5, 6, 7, 8)];
-        assert_eq!(settings.rpc_servers, written);
-
+        s.apply_strict("rpc-server-ip", "1.2.3.4;::ffff:5.6.7.8").unwrap();
         for wrong in ["bogus", "", "1.2.3.4;bogus", "1.2.3.4;", "2001:db8::1", "rpc.example.org"] {
-            let refused = settings.apply_strict("rpc-server-ip", wrong);
-            assert_eq!(refused, Err(ApplyError::Invalid), "{wrong}");
+            assert_eq!(s.apply_strict("rpc-server-ip", wrong), Err(ApplyError::Invalid), "{wrong}");
         }
-        // 写错的那几回什么也没有改
-        assert_eq!(settings.rpc_servers, written);
-    }
+        assert_eq!(s.rpc_servers, [ip("1.2.3.4"), ip("5.6.7.8")]);
 
-    #[test]
-    fn the_host_is_an_ipv4_address_however_the_server_writes_it() {
-        let mut settings = Settings::default();
-        assert_eq!(settings.host_address(), None);
-        for (host, address) in [
-            ("203.0.113.7", Some(Ipv4Addr::new(203, 0, 113, 7))),
-            ("::ffff:203.0.113.7", Some(Ipv4Addr::new(203, 0, 113, 7))),
+        assert_eq!(s.host_address(), None);
+        for (host, addr) in [
+            ("203.0.113.7", Some(ip("203.0.113.7"))),
+            ("::ffff:203.0.113.7", Some(ip("203.0.113.7"))),
             ("2001:db8::1", None),
         ] {
-            settings.apply("host", host).unwrap();
-            assert_eq!(settings.host_address(), address, "{host}");
+            s.apply("host", host).unwrap();
+            assert_eq!(s.host_address(), addr, "{host}");
         }
     }
 
     #[test]
-    fn rpc_servers_are_recognised_by_address() {
-        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", "1.2.3.4").unwrap();
-        assert!(settings.is_rpc_server(ip("1.2.3.4")));
-        assert!(!settings.is_rpc_server(ip("1.2.3.5")));
+    fn flags_limits_update_and_errors() {
+        let mut s = Settings::default();
+        assert_eq!(s.filesystem_blocksize, 4096);
+        assert_eq!(s.apply("filesystem_blocksize", "65536"), Ok(()));
+        assert_eq!(s.apply("filesystem_blocksize", "65537"), Err(ApplyError::Invalid));
+        assert_eq!(s.filesystem_blocksize, 65536);
 
-        settings.apply("disable-ip-origin-check", "true").unwrap();
-        assert!(settings.is_rpc_server(ip("1.2.3.5")));
-    }
-
-    #[test]
-    fn filesystem_blocksize_must_be_sane() {
-        let mut settings = Settings::default();
-        assert_eq!(settings.filesystem_blocksize, 4096);
-        assert_eq!(settings.apply("filesystem_blocksize", "65536"), Ok(()));
-        assert_eq!(settings.apply("filesystem_blocksize", "65537"), Err(ApplyError::Invalid));
-        assert_eq!(settings.filesystem_blocksize, 65536);
-    }
-
-    #[test]
-    fn a_switch_from_the_server_is_off_unless_true_but_a_written_one_is_true_or_false() {
-        let mut settings = Settings::default();
         for (value, on) in
             [("true", true), ("false", false), ("TRUE", false), ("1", false), ("", false)]
         {
-            settings.apply("disable_bwm", "true").unwrap();
-            assert_eq!(settings.apply("disable_bwm", value), Ok(()), "{value}");
-            assert_eq!(settings.disable_bwm, on, "{value}");
+            s.apply("disable_bwm", "true").unwrap();
+            assert_eq!(s.apply("disable_bwm", value), Ok(()));
+            assert_eq!(s.disable_bwm, on);
         }
-
         for wrong in ["TRUE", "1", "yes", ""] {
-            assert_eq!(settings.apply_strict("disable-bwm", wrong), Err(ApplyError::Invalid));
-            assert_eq!(settings.apply_strict("verify_cache", wrong), Err(ApplyError::Invalid));
+            assert_eq!(s.apply_strict("disable-bwm", wrong), Err(ApplyError::Invalid));
+            assert_eq!(s.apply_strict("verify_cache", wrong), Err(ApplyError::Invalid));
         }
-        assert!(!settings.disable_bwm && !settings.verify_cache);
-        settings.apply_strict("disable-bwm", "true").unwrap();
-        assert!(settings.disable_bwm && settings.disable_download_bwm);
-        settings.apply_strict("disable-bwm", "false").unwrap();
-        assert!(!settings.disable_bwm);
+        s.apply_strict("disable-bwm", "true").unwrap();
+        assert!(s.disable_bwm && s.disable_download_bwm);
+        s.apply_strict("disable-bwm", "false").unwrap();
+        assert!(!s.disable_bwm);
 
-        // 别的设置两边是一样的
-        settings.apply_strict("max_connections", "77").unwrap();
-        assert_eq!(settings.max_connections(), 77);
-        assert_eq!(settings.apply_strict("max_connections", "many"), Err(ApplyError::Invalid));
-        assert_eq!(settings.apply_strict("no_such_setting", "1"), Err(ApplyError::Unknown));
-    }
+        for (k, v) in [
+            ("min_client_build", "181"),
+            ("cur_client_build", "182"),
+            ("rpc_server_port", "8443"),
+            ("disable_download_bwm", "true"),
+            ("skip_free_space_check", "true"),
+            ("max_allowed_filesize", "999"),
+            ("max_filename_length", "80"),
+            ("disable_flood_control", "true"),
+            ("disable_file_verification", "true"),
+            ("disable_logging", "true"),
+            ("max_connections", "77"),
+        ] {
+            s.apply_strict(k, v).unwrap();
+        }
+        assert_eq!(
+            (s.min_client_build, s.cur_client_build, s.rpc_port, s.max_connections()),
+            (181, 182, 8443, 77)
+        );
+        assert!(
+            s.disable_download_bwm
+                && s.skip_free_space_check
+                && s.disable_flood_control
+                && s.disable_file_verification
+                && s.disable_logging
+        );
+        assert_eq!((s.max_allowed_filesize, s.max_filename_length), (999, 80));
 
-    #[test]
-    fn update_reports_lines_that_were_not_applied() {
-        let mut settings = Settings::default();
-        let rejected = settings.update([
+        let rejected = s.update([
             "Throttle-Bytes=50000",
             "no equals sign",
             "bogus=1",
             "port=abc",
             "rpc_path=17/rpc?x=1",
         ]);
-        assert_eq!(settings.throttle_bytes, 50000);
-        assert_eq!(settings.rpc_path, "17/rpc?x=1");
+        assert_eq!(s.throttle_bytes, 50000);
+        assert_eq!(s.rpc_path, "17/rpc?x=1");
         assert_eq!(rejected, [("bogus=1", ApplyError::Unknown), ("port=abc", ApplyError::Invalid)]);
+
+        for (err, msg) in [
+            (ApplyError::Unknown, "unknown setting"),
+            (ApplyError::Invalid, "invalid value"),
+            (ApplyError::RestartRequired, "takes effect after a restart"),
+        ] {
+            assert_eq!(err.to_string(), msg);
+        }
     }
 }

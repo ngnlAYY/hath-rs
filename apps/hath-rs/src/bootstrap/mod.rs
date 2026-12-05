@@ -1,5 +1,4 @@
-//! 启动流程：读命令行和凭据、登录、清点缓存、开始监听、向服务器报到；之后转入正常运行，
-//! 直到被要求退出，或者出了没法继续的错。对应官方客户端的 HentaiAtHomeClient。
+//! Client startup lifecycle: credentials, cache scan, listener, registration, operation, and shutdown.
 
 pub(crate) mod cli;
 mod config;
@@ -21,16 +20,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hath_cache::Cache;
-use hath_fetch::Fetcher;
-use hath_gallery::Downloader;
-use hath_http::{Context, Server};
-use hath_metrics::Metrics;
-use hath_nat::Forward;
+use crate::cache::Cache;
+use crate::fetch::Fetcher;
+use crate::gallery::Downloader;
+use crate::http::{Context, Server};
+use crate::logging::Logs;
+use crate::metrics::Metrics;
+use crate::nat::Forward;
+use crate::rpc::RpcClient;
+use crate::upkeep::{self, Upkeep};
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
-use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
@@ -41,29 +42,13 @@ use self::signals::exit_requested;
 use self::site::Site;
 use self::storage::Scan;
 use self::survive::surviving;
-use crate::logging::Logs;
-use crate::upkeep::{self, Upkeep};
 
-/// 启动完成后回看这么久的黑名单，与官方客户端一致。
 const STARTUP_BLACKLIST_WINDOW: Duration = Duration::from_secs(3 * 24 * 3600);
-
-/// 告诉服务器要下线之后，它还会有一小会儿把请求派过来：这段时间里继续接受连接。
 const LINGER: Duration = Duration::from_secs(5);
-
-/// 向服务器道别最多等这么久。它迟迟不答的话，收尾也得接着往下走：还有连接要等、路由器上的
-/// 转发要撤，而守着本程序的东西（docker、systemd）不会一直等下去。
 const FAREWELL_WAIT: Duration = Duration::from_secs(10);
-
-/// 没法继续的时候，说完缘故歇这么久才退，与 hath-rust 一样。守着本程序的东西（docker、
-/// systemd）多半立刻把它再拉起来，而接连启动几次，服务器就把这个客户端关在门外。
 const FAILURE_PAUSE: Duration = Duration::from_secs(5);
-
-/// 停止接受连接之后，最多再等这么多秒，让已经在处理的请求做完。
 const DRAIN_SECONDS: u64 = 25;
-
-/// 主流程自己出了岔子（panic）时，说给用户的缘故。
 const PANICKED: &str = "An internal error (a panic) stopped the client; the log says where.";
-
 const FAREWELLS: [&str; 5] = [
     "I don't hate you",
     "Whyyyyyyyy...",
@@ -71,8 +56,6 @@ const FAREWELLS: [&str; 5] = [
     "Your business is appreciated",
     "Good-night",
 ];
-
-/// 官方客户端百回里有一回不道别，画这个。
 const SKULL: &str = r"
                              .,---.
                            ,/XM#MMMX;,
@@ -96,7 +79,6 @@ const SKULL: &str = r"
                          .,    ..
 ";
 
-/// 把客户端从头跑到尾；返回的是进程的退出码。
 pub(crate) async fn run(parsed: Result<(Options, Settings), String>, logs: &Logs) -> ExitCode {
     signals::spare_continue_requests();
     let Err(failure) = run_client(parsed, logs).await else {
@@ -114,7 +96,6 @@ async fn run_client(
     parsed: Result<(Options, Settings), String>,
     logs: &Logs,
 ) -> Result<(), Box<dyn Error>> {
-    // 日志往哪里写、控制台上打多少都看选项；这之前的话只上得了控制台
     let (options, settings) = parsed?;
     logs.quiet(options.quiet);
     if let Some(interface) = options.interface
@@ -126,7 +107,6 @@ async fn run_client(
         return nat::probe(&options).await;
     }
     storage::create_directories(&options)?;
-    // 占着这几个目录，直到退出
     #[cfg(unix)]
     let _occupied = storage::occupy_directories(&options)?;
     logs.write_out(!settings.disable_logging);
@@ -148,16 +128,13 @@ async fn run_client(
     #[cfg(unix)]
     descriptors::raise_limit();
 
-    // 启动阶段被打断就直接退出：还没有登记到网络里，没有什么要收尾的
     let (mut client, scanning) = tokio::select! {
-        started = Client::start(options, settings) => started?,
+        started = Box::pin(Client::start(options, settings)) => started?,
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
             return Ok(());
         }
     };
-    // 这时路由器上可能已经有转发了：报到没有做成的话，不管是出了错、出了岔子还是被打断，
-    // 都先把它撤掉再走
     tokio::select! {
         registered = surviving(client.register()) => {
             if let Err(error) = registered.unwrap_or_else(|| Err(PANICKED.into())) {
@@ -171,10 +148,9 @@ async fn run_client(
             return Ok(());
         }
     }
-    client.serve(scanning, logs).await
+    Box::pin(client.serve(scanning, logs)).await
 }
 
-/// 把一段说明醒目地打出来。
 fn notice(lines: &[&str]) {
     let rule = "*".repeat(100);
     info!("{rule}");
@@ -184,7 +160,6 @@ fn notice(lines: &[&str]) {
     info!("{rule}");
 }
 
-/// 启动完成的客户端。
 struct Client {
     options: Options,
     credentials: Credentials,
@@ -193,25 +168,17 @@ struct Client {
     cache: Arc<Cache>,
     fetcher: Arc<Fetcher>,
     server: Server,
-    /// HTTPS 服务和画廊下载器做了什么都记在这里面。
     metrics: Arc<Metrics>,
-    /// 打洞得到的穿过 NAT 的映射；没有要求打洞时是 None。
     mapping: Option<Mapping>,
-    /// 请路由器转发监听的端口的那些差事，一个端口一份；没有要求转发时是空的。
     forwards: Vec<Forward>,
-    /// 路由器这一回答应了转发 TCP 的那个端口。
     forwarded: bool,
-    /// 服务器要求下载画廊时，HTTPS 服务在这上面通知。
     start_downloader: Arc<Notify>,
-    /// 服务器已经把本客户端登记到网络里：可以正常服务，退出时要告诉它。
     registered: bool,
 }
 
 impl Client {
-    /// 走完启动流程里向服务器报到之前的那些步骤。返回的第二项是缓存还在后台进行的清点。
     async fn start(options: Options, settings: Settings) -> Result<(Self, Scan), Box<dyn Error>> {
         let mut credentials = login::load(&options.data_dir).await?;
-
         let settings = Arc::new(RwLock::new(settings));
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
         let mut rpc =
@@ -224,13 +191,11 @@ impl Client {
         handshake::contact(&rpc, &settings).await?;
         let (punched, mapping) = match options.nat() {
             Some(config) => {
-                let notify = options.nat_notify_command.as_deref();
-                Some(Mapping::open(config, notify, &site).await?)
+                Some(Mapping::open(config, options.nat_notify_command.as_deref(), &site).await?)
             }
             None => None,
         }
         .unzip();
-        // 服务器不认这份凭据时，与官方客户端一样到终端上另问一份再试
         while !handshake::log_in(&rpc).await? {
             let Some(entered) = login::renew(&options.data_dir).await? else {
                 return Err("Authentication failed; check your Client ID and Key.".into());
@@ -304,11 +269,9 @@ impl Client {
                 limits.iter().map(|(name, limit)| format!("{name}={limit}")).collect();
             info!("Limits of this machine's own, besides the server's: {}", limits.join(", "));
         }
-
         if let Some(mapping) = &mapping {
             mapping.check()?;
         }
-        // 有人在听了才请路由器放行；服务器的回连测试紧跟在后面
         let (forwards, forwarded) = if options.nat_forward {
             Some(nat::forward(&options, server.local_addr().port(), http3).await)
         } else {
@@ -333,7 +296,6 @@ impl Client {
         Ok((client, scanning))
     }
 
-    /// 向服务器报到：它回连测试通过了，才把本客户端登记到网络里。
     async fn register(&mut self) -> Result<(), Box<dyn Error>> {
         self.registered = handshake::register(&self.rpc, &self.settings).await?;
         if !self.registered && self.mapping.is_some() {
@@ -348,22 +310,19 @@ impl Client {
         Ok(())
     }
 
-    /// 运行到被要求退出，或者出了没法继续的错为止，然后收尾。
     async fn serve(mut self, scanning: Scan, logs: &Logs) -> Result<(), Box<dyn Error>> {
         if !self.registered {
-            // 留着不退：服务器的测试连接仍然进得来，用户可以边改转发边看日志
             exit_requested().await;
             self.withdraw_forward().await;
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = surviving(self.operate(scanning, logs)) => Some(reason.unwrap_or_else(|| PANICKED.to_owned())),
+            reason = surviving(Box::pin(self.operate(scanning, logs))) => Some(reason.unwrap_or_else(|| PANICKED.to_owned())),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
             error!("Critical Error: {reason}");
         }
-
         info!("Shutting down...");
         tokio::select! {
             () = self.shut_down() => {}
@@ -380,7 +339,6 @@ impl Client {
         }
     }
 
-    /// 正常运行；只有出了没法继续的错才返回，返回值是原因。
     async fn operate(&self, scanning: Scan, logs: &Logs) -> String {
         self.server.allow_normal_connections();
         if self.cache.count() < 1 {
@@ -417,16 +375,14 @@ impl Client {
             self.credentials.id(),
         );
         tokio::select! {
-            reason = upkeep.run() => reason,
+            reason = Box::pin(upkeep.run()) => reason,
             reason = self.mapping_lost() => reason,
             reason = scanned => reason,
             reason = self.listening_lost() => reason,
-            never = self.download_galleries() => match never {},
+            never = Box::pin(self.download_galleries()) => match never {},
         }
     }
 
-    /// 打洞得到的映射变了，或者没有人守着它了，就没有人连得进来了：等到那时，返回原因。没有
-    /// 打洞时一直等下去。
     async fn mapping_lost(&self) -> String {
         match &self.mapping {
             Some(mapping) => mapping.lost().await,
@@ -434,13 +390,11 @@ impl Client {
         }
     }
 
-    /// 接受连接的任务半路没了，就没有人连得进来了：等到那时，返回原因。
     async fn listening_lost(&self) -> String {
         self.server.stopped_listening().await;
         "The task that accepts incoming connections has stopped; nobody can connect to this client any more.".to_owned()
     }
 
-    /// 服务器每叫一次，就把排着队的画廊下载完。
     async fn download_galleries(&self) -> Infallible {
         let downloader = Downloader {
             credentials: self.credentials.clone(),
@@ -456,16 +410,13 @@ impl Client {
         }
     }
 
-    /// 请路由器撤掉转发。
     async fn withdraw_forward(&mut self) {
         for forward in self.forwards.drain(..) {
             forward.close().await;
         }
     }
 
-    /// 告诉服务器要下线了，再给已经在路上的请求一点时间。
     async fn shut_down(&mut self) {
-        // 先存清单：等不到下面这些做完就被杀掉的话，至少它已经落盘了
         let cache_state = storage::cache_state_file(&self.options);
         upkeep::save_cache_state(&self.cache, &cache_state).await;
         match tokio::time::timeout(FAREWELL_WAIT, self.rpc.stop()).await {
@@ -492,9 +443,126 @@ impl Client {
                 );
             }
         }
-        // 上面那几十秒里还在收文件、删文件：再存一次，下次启动时这些 static range 才对得上数，
-        // 不必重新清点
         upkeep::save_cache_state(&self.cache, &cache_state).await;
         self.withdraw_forward().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use crate::logging;
+    use crate::rpc::mock::{ID, KEY, http_reply, issue_p12, param, serve_http, signed_ok};
+
+    use super::*;
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_handles_early_parse_and_interface_failures() {
+        let logs = logging::test_logs();
+        assert_eq!(run(Err("bad option".to_owned()), &logs).await, ExitCode::FAILURE);
+
+        let mut opts = Options::default();
+        opts.interface = Some("no-such-nic0");
+        assert_eq!(run(Ok((opts, Settings::default())), &logs).await, ExitCode::FAILURE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_lifecycle_starts_operates_and_shuts_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = storage::tests::options_in(dir.path());
+        opts.host = Some(Ipv4Addr::LOCALHOST);
+        opts.enable_h3 = true;
+        opts.enable_metrics = true;
+        opts.metrics_token = Some("0123456789abcdef".to_owned());
+        opts.limits.connections = 10;
+        std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
+            .unwrap();
+
+        let listen_port = free_port();
+        let p12 = issue_p12(KEY);
+        let (rpc_addr, requests) = serve_http(move |head, _| match param(head, "act") {
+            "server_stat" => http_reply(
+                200,
+                signed_ok(&[
+                    &format!("min_client_build={CLIENT_BUILD}"),
+                    &format!("cur_client_build={CLIENT_BUILD}"),
+                ]),
+            ),
+            "client_login" => http_reply(200, signed_ok(&[&format!("port={listen_port}")])),
+            "get_cert" => http_reply(200, p12.clone()),
+            "still_alive" => http_reply(200, "TERM_BAD_NETWORK"),
+            _ => http_reply(200, signed_ok(&[])),
+        })
+        .await;
+
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
+        settings.apply("skip_free_space_check", "true").unwrap();
+
+        let logs = logging::test_logs();
+        assert_eq!(run(Ok((opts, settings)), &logs).await, ExitCode::FAILURE);
+
+        let acts: Vec<String> =
+            requests.lock().iter().map(|h| param(h, "act").to_owned()).collect();
+        for expected in [
+            "server_stat",
+            "client_login",
+            "get_cert",
+            "client_start",
+            "client_settings",
+            "get_blacklist",
+            "still_alive",
+            "client_stop",
+        ] {
+            assert!(acts.iter().any(|a| a == expected), "missing {expected} in {acts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_start_rejects_bad_login_and_registration_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = storage::tests::options_in(dir.path());
+        std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
+            .unwrap();
+
+        let (rpc_addr, _) = serve_http(|head, _| match param(head, "act") {
+            "server_stat" => http_reply(200, signed_ok(&[])),
+            _ => http_reply(200, "FAIL_CLIENT_KEY_INVALID"),
+        })
+        .await;
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            let err = Client::start(opts.clone(), settings).await.err().unwrap().to_string();
+            assert!(err.contains("Authentication failed"), "{err}");
+        }
+
+        let listen_port = free_port();
+        let p12 = issue_p12(KEY);
+        let (rpc_addr, _) = serve_http(move |head, _| match param(head, "act") {
+            "get_cert" => http_reply(200, p12.clone()),
+            "client_login" => http_reply(200, signed_ok(&[&format!("port={listen_port}")])),
+            "client_start" => http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"),
+            _ => http_reply(200, signed_ok(&[])),
+        })
+        .await;
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
+
+        let mut opts2 = storage::tests::options_in(&dir.path().join("c2"));
+        opts2.host = Some(Ipv4Addr::LOCALHOST);
+        std::fs::write(opts2.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
+            .unwrap();
+        let logs = logging::test_logs();
+        let err = run_client(Ok((opts2, settings)), &logs).await.unwrap_err().to_string();
+        assert!(err.contains("FAIL_OTHER_CLIENT_CONNECTED"), "{err}");
     }
 }

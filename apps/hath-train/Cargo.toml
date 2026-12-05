@@ -26,5 +26,4 @@ tokio-rustls.workspace = true
 rustix.workspace = true
 
 [lints]
-# 照工作区统一的 lint 来，不在单个包里放宽。
 workspace = true

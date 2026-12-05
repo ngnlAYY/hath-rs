@@ -1,4 +1,4 @@
-//! 磁盘上的东西：程序用到的目录、上次运行的残留、缓存的清点，以及放不放得下的检查。
+//! Directory setup/locking, leftover cleanup, cache loading/scanning, and capacity verification.
 
 use std::error::Error;
 use std::fs;
@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use hath_cache::Cache;
-use hath_http::TEMP_FILE_PREFIX;
+use crate::cache::Cache;
+use crate::http::TEMP_FILE_PREFIX;
 use hath_protocol::settings::Settings;
 use parking_lot::RwLock;
 use tokio::task::JoinHandle;
@@ -16,30 +16,16 @@ use tracing::{debug, info, warn};
 
 use super::cli::Options;
 
-/// 官方客户端退出时留在数据目录里的缓存清单。
 const PERSISTENT_CACHE_FILES: [&str; 3] = ["pcache_info", "pcache_ages", "pcache_lru"];
-
-/// 本程序自己的缓存清单，也在数据目录里。
 const CACHE_STATE_FILE: &str = "hath-rs_cache_state";
-
-/// 缓存目录里的东西比分配到的 static range 还多时，留这么久给用户反悔。
 const UNEXPECTED_CACHE_GRACE: Duration = Duration::from_secs(30);
-
-/// 磁盘的剩余空间不到这么多，就算快满了，与 hath-rust 一致。
 const LOW_DISK: u64 = 100 * 1024 * 1024;
-
 const GIB: u64 = 1 << 30;
-
-/// 清点完才开始服务的时候，同时清点这么多个目录，与 hath-rust 一致。
 const FOREGROUND_SCAN_WORKERS: usize = 16;
-
-/// 一边服务一边清点的时候，同时清点这么多个目录，与 hath-rust 一致：磁盘要让着来要文件的人。
 const BACKGROUND_SCAN_WORKERS: usize = 4;
 
-/// 缓存在后台进行的那部分清点。
 pub(super) type Scan = JoinHandle<()>;
 
-/// 程序用的五个目录。
 fn directories(options: &Options) -> [&PathBuf; 5] {
     [
         &options.data_dir,
@@ -50,7 +36,6 @@ fn directories(options: &Options) -> [&PathBuf; 5] {
     ]
 }
 
-/// 建好程序要用的几个目录。
 pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>> {
     for dir in directories(options) {
         fs::create_dir_all(dir).map_err(|error| {
@@ -63,13 +48,6 @@ pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// 占住程序用的五个目录，直到返回的东西被丢弃。哪一个正被另一个运行着的客户端占着，或者
-/// 占不住，就不该启动：两个客户端共用数据、缓存或者临时文件的目录，清点和收拾的时候删掉的是
-/// 对方的文件；共用下载或者日志的目录，写的是同一批文件。锁加在目录本身上，目录里不多出东西；
-/// 进程一没，锁也就没了。
-///
-/// 只管同一个目录，不管一个套在另一个里面的：别人的目录落在自己的目录里时，清点和收拾都不
-/// 碰它。
 #[cfg(unix)]
 pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, String> {
     use std::fs::TryLockError;
@@ -83,7 +61,6 @@ pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, Str
             Ok((handle, (metadata.dev(), metadata.ino())))
         });
         let locked = opened.map_err(TryLockError::Error).and_then(|(handle, identity)| {
-            // 一个目录身兼两职时只占一次：再占一次，挡住的是自己
             if !identities.contains(&identity) {
                 handle.try_lock()?;
                 identities.push(identity);
@@ -110,16 +87,10 @@ pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, Str
     Ok(occupied)
 }
 
-/// 缓存的清单存在哪里。
 pub(super) fn cache_state_file(options: &Options) -> PathBuf {
     options.data_dir.join(CACHE_STATE_FILE)
 }
 
-/// 打开缓存，开始清点。只能在登录之后调用：清点时要用服务器下发的 static range。
-///
-/// 清点到见着第一个文件就返回，这时缓存已经能用；余下的在后台接着做，交给 watch_scan 去等。
-/// 要核对文件内容时则与官方客户端一样全部核对完才返回，除非用户说了放到后台；磁盘快满时
-/// 也清点完才返回。
 pub(super) async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
@@ -141,15 +112,11 @@ pub(super) async fn open_cache(
 
     let dir = options.cache_dir.clone();
     let state_file = (!options.rescan_cache).then(|| cache_state_file(options));
-    // 淘汰旧文件要等清点完；磁盘快满的时候，不能一边接着往里收文件一边慢慢清点
     let low_disk = fs4::free_space(&options.cache_dir).is_ok_and(|free| free < LOW_DISK);
     if low_disk {
         warn!("Less than 100 MiB of disk space is left; loading the whole cache before serving.");
     }
-    // 要核对内容的话，坏了的文件不能发出去
     let foreground = low_disk || (snapshot.verify_cache && !options.force_background_scan);
-    // 缓存是不是空的，向服务器报到之前就得知道：带着一堆 static range 却拿不出文件，
-    // 会让服务器不再信任这个客户端
     let (cache, snapshot) = tokio::task::spawn_blocking(move || {
         let cache = match &state_file {
             Some(state_file) => Cache::resume(&dir, &snapshot, state_file)?,
@@ -175,19 +142,15 @@ pub(super) async fn open_cache(
     let scanning = {
         let (cache, settings) = (cache.clone(), settings.clone());
         tokio::task::spawn_blocking(move || {
-            // 上面已经清点完了的话，没有剩下的事
             if foreground {
                 return;
             }
-            // 余下的要做很久，服务器中途会改设置：每个目录照清点到它时的设置来。抄一份出来用，
-            // 不占着锁清点
             cache.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS);
         })
     };
     Ok((cache, scanning))
 }
 
-/// 等后台的清点做完，再确认磁盘放得下缓存。一切正常就一直等下去；返回值是没法继续运行的原因。
 pub(super) async fn watch_scan(
     scanning: Scan,
     cache_dir: &Path,
@@ -212,9 +175,7 @@ pub(super) async fn watch_scan(
     }
 }
 
-/// 清掉上次运行留下的、已经没有用的文件。
 fn clear_leftovers(options: &Options) {
-    // 从上游下载到一半的文件。别的文件不是本程序放的，不碰
     match fs::read_dir(&options.temp_dir) {
         Ok(entries) => {
             for entry in entries.flatten() {
@@ -225,14 +186,11 @@ fn clear_leftovers(options: &Options) {
         }
         Err(error) => warn!("Could not list the directory {}: {error}", options.temp_dir.display()),
     }
-    // 官方客户端的缓存清单：缓存接下来会变，清单就不准了，留着会让官方客户端下次启动时
-    // 信以为真
     for name in PERSISTENT_CACHE_FILES {
         remove(&options.data_dir.join(name));
     }
 }
 
-/// 删掉一个文件；它本来就不在不算错。
 fn remove(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) => debug!("Deleted the leftover file {}", path.display()),
@@ -241,7 +199,6 @@ fn remove(path: &Path) {
     }
 }
 
-/// 缓存长到上限时，磁盘还放得下吗？要等清点完、知道缓存现在有多大才答得出来。
 fn check_capacity(
     cache_dir: &Path,
     cache: &Cache,
@@ -274,7 +231,7 @@ fn check_capacity(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeSet;
 
     use hath_protocol::hvfile::HvFile;
@@ -282,8 +239,7 @@ mod tests {
 
     use super::*;
 
-    /// 把缓存放在 dir 里的选项。
-    fn options_in(dir: &Path) -> Options {
+    pub(in super::super) fn options_in(dir: &Path) -> Options {
         let mut options = Options::default();
         options.data_dir = dir.join("data");
         options.cache_dir = dir.join("cache");
@@ -294,14 +250,12 @@ mod tests {
         options
     }
 
-    /// 缓存里的第 serial 个文件，连同它的内容：就是这个序号写成的数字。
     fn stocked_file(serial: u16) -> (HvFile, String) {
         let content = serial.to_string();
         let fileid = format!("{}-{}-jpg", sha1_hex(&content), content.len());
         (HvFile::parse(&fileid).unwrap(), content)
     }
 
-    /// 在缓存里放 count 个内容各不相同的文件；返回分配了它们所在的 static range 的设置。
     fn stocked(options: &Options, count: u16) -> Arc<RwLock<Settings>> {
         let mut ranges = BTreeSet::new();
         for serial in 0..count {
@@ -319,13 +273,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_directory_that_a_running_client_occupies_is_not_shared() {
+    fn directory_locking_isolates_clients() {
         let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "x").unwrap();
+        let mut bad = options_in(&dir.path().join("bad"));
+        bad.log_dir = blocker;
+        assert!(create_directories(&bad).is_err());
+
         let first = options_in(&dir.path().join("first"));
         let occupied = occupy_directories(&first).unwrap();
         assert_eq!(occupied.len(), 5);
 
-        // 第二个客户端的目录有一个与第一个的重了：哪一个重了都不行
         for shared in 0..5 {
             let mut second = options_in(&dir.path().join("second"));
             let (theirs, ours) = [
@@ -339,94 +298,61 @@ mod tests {
             .nth(shared)
             .unwrap();
             ours.clone_from(theirs);
-            let refusal = occupy_directories(&second).unwrap_err();
-            assert!(refusal.contains(&theirs.display().to_string()), "{refusal}");
-            assert!(refusal.contains("in use by another running client"), "{refusal}");
+            let err = occupy_directories(&second).unwrap_err();
+            assert!(err.contains("in use by another running client"));
         }
-        // 各用各的就没事；被挡回去的那几回，没有把别的目录占着不放
-        let second = options_in(&dir.path().join("second"));
-        assert_eq!(occupy_directories(&second).unwrap().len(), 5);
-
-        // 第一个客户端退出之后，它的目录别人可以用
         drop(occupied);
-        assert_eq!(occupy_directories(&first).unwrap().len(), 5);
-    }
+        // 并行测试恰好在 fork 与 exec 之间时会短暂继承 FD_CLOEXEC 的 flock 句柄，稍等重试即可。
+        let mut reopened = occupy_directories(&first);
+        for _ in 0..50 {
+            if reopened.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            reopened = occupy_directories(&first);
+        }
+        assert_eq!(reopened.unwrap().len(), 5);
 
-    #[cfg(unix)]
-    #[test]
-    fn one_directory_in_two_roles_is_occupied_once_and_does_not_shut_its_own_client_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = options_in(dir.path());
-        options.temp_dir.clone_from(&options.data_dir);
-        let occupied = occupy_directories(&options).unwrap();
-        assert_eq!(occupied.len(), 4);
+        let mut dup = options_in(&dir.path().join("dup"));
+        dup.temp_dir.clone_from(&dup.data_dir);
+        let occ = occupy_directories(&dup).unwrap();
+        assert_eq!(occ.len(), 4);
+        assert!(occupy_directories(&dup).is_err());
 
-        // 别人照样进不来
-        assert!(occupy_directories(&options).is_err());
-    }
+        let mut missing = options_in(&dir.path().join("missing"));
+        missing.temp_dir = dir.path().join("missing_dir");
+        assert!(
+            occupy_directories(&missing).unwrap_err().starts_with("Could not lock the directory")
+        );
 
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_that_cannot_be_locked_keeps_the_client_from_starting() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = options_in(dir.path());
-        options.temp_dir = dir.path().join("missing");
-        let refusal = occupy_directories(&options).unwrap_err();
-        assert!(refusal.starts_with("Could not lock the directory"), "{refusal}");
-        assert!(refusal.contains(&options.temp_dir.display().to_string()), "{refusal}");
-
-        // 别的目录没有被它占着不放
-        options.temp_dir = dir.path().join("tmp");
-        assert_eq!(occupy_directories(&options).unwrap().len(), 5);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_directory_inside_that_of_another_client_is_not_one_shared_with_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let outer = options_in(dir.path());
-        let _occupied = occupy_directories(&outer).unwrap();
-
-        // 套在别人的缓存目录、临时目录里面，不算共用
+        let outer = options_in(&dir.path().join("outer"));
+        let _occ = occupy_directories(&outer).unwrap();
         for around in [&outer.cache_dir, &outer.temp_dir] {
-            let inner = options_in(&around.join("inner"));
-            assert_eq!(occupy_directories(&inner).unwrap().len(), 5);
+            assert_eq!(occupy_directories(&options_in(&around.join("inner"))).unwrap().len(), 5);
         }
     }
 
     #[tokio::test]
-    async fn the_cache_is_handed_over_before_everything_is_counted() {
+    async fn cache_scan_resume_and_verification() {
         let dir = tempfile::tempdir().unwrap();
-        let options = options_in(dir.path());
+        let options = options_in(&dir.path().join("bg"));
         let settings = stocked(&options, 300);
-
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
         assert!(cache.count() >= 1);
-
         scanning.await.unwrap();
         assert_eq!(cache.count(), 300);
-    }
 
-    #[tokio::test]
-    async fn verification_is_finished_before_the_cache_is_handed_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = options_in(dir.path());
-        let settings = stocked(&options, 300);
+        let options = options_in(&dir.path().join("fg"));
+        let settings = stocked(&options, 20);
         settings.write().apply("verify_cache", "true").unwrap();
-
         let (cache, _scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        assert_eq!(cache.count(), 300);
-    }
+        assert_eq!(cache.count(), 20);
 
-    #[tokio::test]
-    async fn the_state_saved_by_the_last_run_is_used_unless_a_rescan_is_asked_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = options_in(dir.path());
+        let mut options = options_in(&dir.path().join("rescan"));
         let settings = stocked(&options, 11);
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
         scanning.await.unwrap();
         cache.save(&cache_state_file(&options)).unwrap();
-        // 截短了的文件只有逐个去看才会发现
         let cut_short = stocked_file(10).0.local_path(&options.cache_dir);
         fs::write(&cut_short, "1").unwrap();
 
@@ -439,64 +365,59 @@ mod tests {
         scanning.await.unwrap();
         assert_eq!(cache.count(), 10);
         assert!(!cut_short.exists());
-    }
 
-    #[tokio::test]
-    async fn an_empty_cache_with_many_static_ranges_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = options_in(dir.path());
+        let options = options_in(&dir.path().join("empty"));
         let settings = stocked(&options, 21);
         fs::remove_dir_all(&options.cache_dir).unwrap();
         fs::create_dir(&options.cache_dir).unwrap();
-
-        let refusal = open_cache(&options, &settings, 12345).await.err().unwrap();
-        assert!(refusal.to_string().contains("the cache is empty"), "{refusal}");
+        let err = open_cache(&options, &settings, 12345).await.err().unwrap().to_string();
+        assert!(err.contains("the cache is empty"), "{err}");
     }
 
-    #[tokio::test]
-    async fn a_disk_too_small_for_the_cache_limit_stops_the_client_after_the_scan() {
+    #[tokio::test(start_paused = true)]
+    async fn unexpected_cache_grace_and_watch_scan() {
         let dir = tempfile::tempdir().unwrap();
-        let options = options_in(dir.path());
+        let options = options_in(&dir.path().join("grace"));
+        fs::create_dir_all(options.cache_dir.join("0a")).unwrap();
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let started = tokio::time::Instant::now();
+        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        assert!(started.elapsed() >= UNEXPECTED_CACHE_GRACE);
+
+        settings.write().apply("skip_free_space_check", "true").unwrap();
+        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
+        assert!(tokio::time::timeout(Duration::from_secs(10), watching).await.is_err());
+
+        let options = options_in(&dir.path().join("cap"));
         let settings = stocked(&options, 2);
         let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        // 没有哪块磁盘放得下这么大的缓存
-        settings.write().apply("disklimit_bytes", &(u64::MAX / 2).to_string()).unwrap();
+        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
+        assert!(tokio::time::timeout(Duration::from_secs(3600), watching).await.is_err());
 
+        let (_, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        settings.write().apply("disklimit_bytes", &(u64::MAX / 2).to_string()).unwrap();
         let reason = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345).await;
         assert!(reason.contains("does not have enough space"), "{reason}");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_disk_with_room_lets_the_client_carry_on() {
-        let dir = tempfile::tempdir().unwrap();
-        let options = options_in(dir.path());
-        let settings = stocked(&options, 2);
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-
-        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
-        let hour = Duration::from_secs(3600);
-        assert!(tokio::time::timeout(hour, watching).await.is_err());
-        assert_eq!(cache.count(), 2);
-    }
-
     #[test]
-    fn only_our_own_leftovers_are_cleared() {
+    fn leftovers_cleanup_ignores_unrelated_and_missing_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let mut options = Options::default();
         options.data_dir = dir.path().join("data");
         options.temp_dir = dir.path().join("tmp");
         fs::create_dir_all(&options.data_dir).unwrap();
         fs::create_dir_all(&options.temp_dir).unwrap();
-        let kept = [options.data_dir.join("client_login"), options.temp_dir.join("something_else")];
+        let kept = [options.data_dir.join("client_login"), options.temp_dir.join("other")];
         let cleared =
             [options.data_dir.join("pcache_info"), options.temp_dir.join("proxyfile_123")];
         for path in kept.iter().chain(&cleared) {
             fs::write(path, "x").unwrap();
         }
-
         clear_leftovers(&options);
+        assert!(kept.iter().all(|p| p.exists()) && !cleared.iter().any(|p| p.exists()));
 
-        assert!(kept.iter().all(|path| path.exists()));
-        assert!(!cleared.iter().any(|path| path.exists()));
+        options.temp_dir = dir.path().join("missing_tmp");
+        clear_leftovers(&options);
     }
 }

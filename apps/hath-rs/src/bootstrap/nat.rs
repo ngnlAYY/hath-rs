@@ -1,6 +1,4 @@
-//! 内置的 NAT 穿透在启动流程里的那一段：先看网站够不够得着，打洞，把公网地址告诉用户或者用户
-//! 的脚本，给了网站的账号就自己把它登记到设置页上，再等服务器那边登记的端口与公网端口对上；
-//! 以及请路由器转发端口。还有不启动、只把网络和网站看一遍的那一种跑法。
+//! NAT traversal bootstrap: hole punching, site registration, port forwarding, and --nat-probe.
 
 use std::error::Error;
 use std::iter;
@@ -9,10 +7,10 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use hath_fetch::Fetcher;
-use hath_nat::{Forward, ForwardConfig, Hole, HoleConfig, Protocol, survey};
+use crate::fetch::Fetcher;
+use crate::nat::{Forward, ForwardConfig, Hole, HoleConfig, Protocol, survey};
+use crate::rpc::RpcClient;
 use hath_protocol::settings::Settings;
-use hath_rpc::RpcClient;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -27,16 +25,12 @@ use super::signals::continue_requested;
 use super::site::Site;
 use crate::logging;
 
-/// 穿过 NAT 的映射，和打洞时它的公网地址。
 pub(super) struct Mapping {
     hole: Hole,
     public: SocketAddrV4,
 }
 
 impl Mapping {
-    /// 打洞。打洞之前先看网站（site）够不够得着，够不着就不往下走：公网端口得登记到它上面的
-    /// 设置页里。洞打好之后执行用户给的程序，等它结束；给了网站的账号的话，再把设置页上登记的
-    /// 端口改成公网端口。
     pub(super) async fn open(
         config: HoleConfig,
         notify: Option<&Path>,
@@ -56,7 +50,6 @@ impl Mapping {
         Ok((listener, Self { hole, public }))
     }
 
-    /// 等到服务器登记的端口与公网端口一致：在那之前它的连接测试进不来，报到也是白报。
     pub(super) async fn settle(
         &self,
         rpc: &RpcClient,
@@ -95,7 +88,6 @@ impl Mapping {
                 () = continue_requested() => {}
                 reason = self.lost() => return Err(reason.into()),
             }
-            // 设置里的端口是先设置的生效：清掉它，让服务器现在的值写进来
             settings.write().port = 0;
             if !log_in(rpc).await? {
                 return Err("The server no longer accepts this Client ID and Key.".into());
@@ -103,13 +95,11 @@ impl Mapping {
         }
     }
 
-    /// 映射还是打洞时的那个，才值得向服务器报到。
     pub(super) fn check(&self) -> Result<(), Box<dyn Error>> {
         let current = self.hole.public_addr();
         if current == self.public { Ok(()) } else { Err(self.changed_to(current).into()) }
     }
 
-    /// 等到映射变了，或者没有人守着它了，返回没法继续的原因。
     pub(super) async fn lost(&self) -> String {
         match self.hole.moved(self.public).await {
             Some(current) => self.changed_to(current),
@@ -125,23 +115,18 @@ impl Mapping {
     }
 }
 
-/// 把这台机器的网络看一遍，说出外面的连接有哪几条路进得来；再照打洞之前的办法看一眼网站够不够
-/// 得着。只看不改。说出来的那一页打在标准输出上，不进日志：要的就是它。
 pub(super) async fn probe(options: &Options) -> Result<(), Box<dyn Error>> {
     info!("Looking at the network. This takes a few seconds, and changes nothing on the router...");
     let fetcher = Fetcher::new(options.image_proxy().as_deref(), options.local())?;
     let site = Site::anonymous(Arc::new(fetcher));
-    // 端口用不着：只问路由器肯不肯转，不叫它转哪一个
     let (forward, hole) = (options.forward(Protocol::Tcp, 0), options.hole());
     let reached = async { site.reach().await.map_err(|error| error.to_string()) };
     let (network, reached) = tokio::join!(survey(&forward, &hole), reached);
-    // 已经记下的日志先打出来，不然它们会落在这一页的中间
     logging::flush();
     print!("{network}{}", site_line(reached));
     Ok(())
 }
 
-/// 探测结果里说网站的那一行：正式启动时，打洞之前要过的就是这一关。
 fn site_line(reached: Result<(), String>) -> String {
     match reached {
         Ok(()) => "e-hentai.org can be reached from here. --nat-punch needs that: the client checks it before it punches the hole.\n".to_owned(),
@@ -151,8 +136,6 @@ fn site_line(reached: Result<(), String>) -> String {
     }
 }
 
-/// 请路由器把它 WAN 口上的 port 转给本机的同一个端口：TCP 的，http3 的话还有 UDP 的。返回的
-/// 第二项说 TCP 的那一个这一回做成了没有。
 pub(super) async fn forward(options: &Options, port: u16, http3: bool) -> (Vec<Forward>, bool) {
     let udp = async {
         match http3 {
@@ -165,8 +148,6 @@ pub(super) async fn forward(options: &Options, port: u16, http3: bool) -> (Vec<F
     (iter::once(tcp).chain(udp).collect(), forwarded)
 }
 
-/// 请路由器转发一个端口；返回的第二项说这一回做成了没有。做不成只告警，不拦着启动：端口也
-/// 可能是用户自己在路由器上转好的。后台隔一阵再试。
 async fn forward_port(config: ForwardConfig) -> (Forward, bool) {
     let ForwardConfig { protocol, port, .. } = config;
     info!("Asking the router to forward {protocol} port {port} to this machine...");
@@ -179,7 +160,6 @@ async fn forward_port(config: ForwardConfig) -> (Forward, bool) {
     (forward, outcome.is_ok())
 }
 
-/// 执行用户给的程序，参数是公网 IP 和端口。它失败了只告警：端口对不上的话，后面还会拦住。
 async fn run(command: &Path, public: SocketAddrV4) {
     let command_line = format!("{} {} {}", command.display(), public.ip(), public.port());
     info!("Running {command_line}");
@@ -201,16 +181,121 @@ async fn run(command: &Path, public: SocketAddrV4) {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Duration;
+
+    use crate::fetch::Local;
+    use crate::rpc::mock::{http_reply, rpc_client, serve_http, signed_ok};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
-    #[test]
-    fn the_probe_says_whether_the_site_stands_in_the_way_of_punching() {
-        let line = site_line(Ok(()));
-        assert!(line.starts_with("e-hentai.org can be reached from here."), "{line}");
-        assert!(line.ends_with('\n'), "{line}");
+    const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
-        let line = site_line(Err("Could not reach e-hentai.org: no route.".to_owned()));
-        assert!(line.starts_with("With --nat-punch the client would stop"), "{line}");
-        assert!(line.ends_with("Could not reach e-hentai.org: no route.\n"), "{line}");
+    async fn stun_server(skew: Arc<AtomicU16>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, peer)) = listener.accept().await else { break };
+                let SocketAddr::V4(peer) = peer else { continue };
+                let mut req = [0; 20];
+                if stream.read_exact(&mut req).await.is_err() {
+                    continue;
+                }
+                let port = (peer.port() + skew.load(Ordering::Relaxed)).to_be_bytes();
+                let ip = peer.ip().octets();
+                let mut resp = vec![0x01, 0x01, 0x00, 0x0C];
+                resp.extend_from_slice(&req[4..]);
+                resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                resp.extend([port[0] ^ MAGIC[0], port[1] ^ MAGIC[1]]);
+                resp.extend(ip.iter().zip(MAGIC).map(|(b, m)| b ^ m));
+                let _ = stream.write_all(&resp).await;
+            }
+        });
+        addr.to_string()
+    }
+
+    #[test]
+    fn site_line_formats_reachability() {
+        let ok = site_line(Ok(()));
+        assert!(ok.starts_with("e-hentai.org can be reached") && ok.ends_with('\n'));
+        let err = site_line(Err("no route".to_owned()));
+        assert!(err.starts_with("With --nat-punch") && err.ends_with("no route\n"));
+    }
+
+    #[tokio::test]
+    async fn notify_command_handles_success_failure_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4443);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let out = dir.path().join("args.txt");
+            let ok_script = dir.path().join("ok.sh");
+            std::fs::write(&ok_script, format!("#!/bin/sh\necho \"$1:$2\" > {}\n", out.display()))
+                .unwrap();
+            std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run(&ok_script, addr).await;
+            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "198.51.100.1:4443");
+
+            let fail_script = dir.path().join("fail.sh");
+            std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            run(&fail_script, addr).await;
+        }
+
+        run(&dir.path().join("no_such_binary"), addr).await;
+    }
+
+    #[tokio::test]
+    async fn mapping_open_check_settle_and_lost() {
+        let skew = Arc::new(AtomicU16::new(0));
+        let s1 = stun_server(skew.clone()).await;
+        let s2 = stun_server(skew.clone()).await;
+        let (ka_addr, _) = serve_http(|_, _| http_reply(200, "")).await;
+        let (site_addr, _) = serve_http(|_, _| http_reply(200, "ok")).await;
+        let site = Site::Anonymous {
+            fetcher: Arc::new(Fetcher::new(None, Local::default()).unwrap()),
+            site: format!("http://{site_addr}"),
+        };
+        let config = HoleConfig {
+            local_address: Ipv4Addr::LOCALHOST,
+            stun_servers: vec![s1, s2],
+            keepalive_host: ka_addr.to_string(),
+            keepalive_interval: Duration::from_millis(1),
+            ..HoleConfig::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_listener, mapping) =
+            Mapping::open(config, Some(&dir.path().join("missing_notify")), &site).await.unwrap();
+        mapping.check().unwrap();
+
+        let port_str = format!("port={}", mapping.public.port());
+        let (rpc_addr, _) = serve_http(move |_, _| http_reply(200, signed_ok(&[&port_str]))).await;
+        let (rpc, settings) = rpc_client(rpc_addr);
+        settings.write().port = mapping.public.port();
+        settings.write().host = "198.51.100.9".to_owned();
+        mapping.settle(&rpc, &settings).await.unwrap();
+
+        // Flip STUN skew so mapping moves and `lost()` triggers.
+        skew.store(1, Ordering::Relaxed);
+        let reason = tokio::time::timeout(Duration::from_secs(5), mapping.lost()).await.unwrap();
+        assert!(reason.contains("The NAT mapping changed from"), "{reason}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forward_opens_and_closes_when_router_absent() {
+        let mut opts = Options::default();
+        opts.host = Some(Ipv4Addr::LOCALHOST);
+        let (forwards, ok) = forward(&opts, 4443, true).await;
+        assert!(!ok);
+        assert_eq!(forwards.len(), 2);
+        for f in forwards {
+            f.close().await;
+        }
     }
 }

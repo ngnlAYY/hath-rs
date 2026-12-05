@@ -1,85 +1,54 @@
-# hath-rs 的 Compose 配置示例。用法：复制一份，照自己的网络改，在副本所在的目录里执行命令。
-#
-# 用发布在 GitHub 上的镜像（x86_64、aarch64、armv7、riscv64 都有，拉下来的是本机这一种）。
-#
-# 三种接法各是一个服务，各在自己的 profile 里，一次只起一个（容器名相同，卷也是同一个）：
-#   docker compose --profile direct  up --detach    # 端口本来就通：机器有公网地址，或者路由器上已经手工转发好了
-#   docker compose --profile forward up --detach    # 路由器自己有公网地址，肯经 NAT-PMP 或者 UPnP 转发端口
-#   docker compose --profile punch   up --detach    # 转发不了端口的完全锥形 NAT（NAT1）：打洞
-# 停下和看日志带上同一个 --profile：
-#   docker compose --profile punch down
-#   docker compose --profile punch logs --follow
-#
-# 三个服务一样的部分在 x-hath 里；各自不一样的（网络、端口、选项、环境变量）写在各自名下。选项就是
-# hath-rs 命令行上的选项，全表见 hath-rs --help，每一项的说明见 ops/config/examples/hath-rs.toml。
-#
-# 客户端 ID 和密钥不写在这里：放在副本旁边的 .env 里（HATH_CLIENT_ID=...、HATH_CLIENT_KEY=...，
-# 一行一个），或者执行 docker compose 的环境里。
+# 按网络场景选一个 profile 启动（凭据放同目录 .env：HATH_CLIENT_ID=... / HATH_CLIENT_KEY=...）：
+#   docker compose --profile direct  up --detach   # 公网直连或已手工转发端口
+#   docker compose --profile forward up --detach   # 路由器支持 NAT-PMP/UPnP
+#   docker compose --profile punch   up --detach   # 完全锥形 NAT（NAT1）打洞
+# 停止/查看日志：docker compose --profile <name> down | logs --follow
+# 若改用宿主机目录挂载（如 /srv/hath:/hath），目录须允许 uid 1000 写入。
 
 x-hath: &hath
   image: ghcr.io/ngnlayy/hath-rs:latest
   container_name: hath
   restart: unless-stopped
-  # 客户端停下来要收尾，最长四十多秒，见 ops/README.md
   stop_grace_period: 1m
   environment:
-    # 只写名字：值从 .env 或者执行 docker compose 的环境里来
     - HATH_CLIENT_ID
     - HATH_CLIENT_KEY
   volumes:
-    # data、cache、tmp、download、log 五个目录都在 /hath 里。要放到自己挑的目录上，把冒号前面换成
-    # 那个目录（比如 /srv/hath:/hath），它得让 uid 1000 能写
     - hath:/hath
 
 services:
-  # 端口本来就通。
   direct:
     <<: *hath
     profiles: [direct]
     ports:
-      # H@H 设置页上登记的端口，两边同号
       - "4443:4443"
-      # 启用 --enable-h3 时，同号的 UDP 端口也要发布
-      #- "4443:4443/udp"
+      #- "4443:4443/udp"   # 配合 --enable-h3
     #command:
     #  - --enable-h3
 
-  # 请路由器转发端口。
   forward:
     <<: *hath
     profiles: [forward]
-    # 容器直接用主机的网络：路由器把端口转给它看到的那个地址。端口不用发布，监听的就是设置页上
-    # 登记的那个；容器里的用户（uid 1000）在主机的网络上默认绑不了 1024 以下的端口，登记的端口
-    # 不要比它小
+    # uid 1000 在 host 网络下默认不能绑定 <1024 端口
     network_mode: host
     command:
       - --nat-forward
-      # 启用 HTTP/3 的话 UDP 端口也一起转发
       #- --enable-h3
 
-  # 打洞。公网端口由 NAT 挑，启动时打在日志里，要登记到 H@H 设置页上才往下走。
   punch:
     <<: *hath
     profiles: [punch]
-    # 容器直接用主机的网络：隔着 Docker 自己的那一层 NAT，洞里进来的连接到不了容器
     network_mode: host
     environment:
       - HATH_CLIENT_ID
       - HATH_CLIENT_KEY
-      # 可选，只有打洞用得上，别的接法下给了客户端不启动：网站账号的两个 cookie（ipb_member_id、
-      # ipb_pass_hash），给了客户端就自己把设置页上的端口改过来。两个要么都给、要么都不给，
-      # 也放在 .env 里。不给的话，照日志里说的端口在设置页上改好，再执行
-      # docker kill --signal=USR1 hath 让它接着走
+      # 可选：提供网站 cookie 以自动更新设置页端口；否则改好设置页后执行 docker kill --signal=USR1 hath
       - HATH_IPB_MEMBER_ID
       - HATH_IPB_PASS_HASH
     command:
       - --nat-punch
-      # 可选：打洞时 --port 指的是本地端口，默认由系统挑。NAT 保留端口号的话，固定了它，公网端口
-      # 也就不变，设置页不用每回启动都改
-      #- --port=4443
-      # 可选：直连不到 e-hentai.org 的地方必须给，打洞之前要够得着它。向上游取文件也经这个代理
-      #- --proxy=socks5://127.0.0.1:1080
-      # --enable-h3 在打洞时不起作用：洞里只进得来 TCP
+      #- --port=4443                      # 固定本地端口（配合保留端口的 NAT）
+      #- --proxy=socks5://127.0.0.1:1080  # 直连不到 e-hentai.org 时必填
 
 volumes:
   hath:
