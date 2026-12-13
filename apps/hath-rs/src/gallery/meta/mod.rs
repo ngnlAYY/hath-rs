@@ -77,61 +77,44 @@ impl Gallery {
 }
 
 pub(crate) fn parse(meta: &str, client_key: &str) -> Result<Gallery, MetaError> {
-    enum Section {
-        Header,
-        Files,
-        Information,
-    }
-
     let (mut gid, mut file_count, mut minxres, mut dlhash, mut title) =
         (None, None, None, None, None);
-    let mut files = BTreeMap::new();
-    let mut signed = client_key.to_owned();
-    let mut information = String::new();
-    let mut section = Section::Header;
-    for line in meta.trim_end_matches('\n').split('\n') {
-        match (&section, line) {
-            (Section::Header, "FILELIST") => section = Section::Files,
-            (Section::Files, "INFORMATION") => section = Section::Information,
-            (Section::Header | Section::Files, "") => {}
-            (Section::Header, _) => {
-                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-                match key {
-                    "GID" => gid = Some(number(value, "the gallery ID is not a number")?),
-                    "FILECOUNT" => {
-                        file_count = Some(number(value, "the file count is not a number")?);
-                    }
-                    "MINXRES" => {
-                        let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-                        if value != "org" && !digits {
-                            return Err(MetaError::Malformed("the resolution is invalid"));
-                        }
-                        minxres = Some(value.to_owned());
-                    }
-                    "DLHASH" => {
-                        if value.len() != 40 || !is_lower_hex(value) {
-                            return Err(MetaError::Malformed(
-                                "the hash of the file list is invalid",
-                            ));
-                        }
-                        dlhash = Some(value);
-                    }
-                    "TITLE" => title = Some(sanitize_title(value)),
-                    _ => {}
+    let mut lines = meta.trim_end_matches('\n').split('\n');
+    // take_while 会把分隔的 FILELIST、INFORMATION 行一并吃掉。
+    for line in lines.by_ref().take_while(|&line| line != "FILELIST") {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "GID" => gid = Some(number(value, "the gallery ID is not a number")?),
+            "FILECOUNT" => file_count = Some(number(value, "the file count is not a number")?),
+            "MINXRES" => {
+                let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+                if value != "org" && !digits {
+                    return Err(MetaError::Malformed("the resolution is invalid"));
                 }
+                minxres = Some(value.to_owned());
             }
-            (Section::Files, _) => {
-                signed.push('\n');
-                signed.push_str(line);
-                let file = parse_file(line)?;
-                files.insert(file.page, file);
+            "DLHASH" => {
+                if value.len() != 40 || !is_lower_hex(value) {
+                    return Err(MetaError::Malformed("the hash of the file list is invalid"));
+                }
+                dlhash = Some(value);
             }
-            (Section::Information, _) => {
-                information.push_str(line);
-                information.push('\n');
-            }
+            "TITLE" => title = Some(sanitize_title(value)),
+            _ => {}
         }
     }
+
+    let mut files = BTreeMap::new();
+    let mut signed = client_key.to_owned();
+    for line in lines.by_ref().take_while(|&line| line != "INFORMATION") {
+        if !line.is_empty() {
+            signed.push('\n');
+            signed.push_str(line);
+            let file = parse_file(line)?;
+            files.insert(file.page, file);
+        }
+    }
+    let information = lines.flat_map(|line| [line, "\n"]).collect();
 
     if dlhash != Some(sha1_hex(&signed).as_str()) {
         return Err(MetaError::HashMismatch);
@@ -197,7 +180,9 @@ mod tests {
         "1 500 org da39a3ee5e6b4b0d3255bfef95601890afd80709 jpg first_page",
         "2 501 780 unknown png second-page",
     ];
-    const HEADER: &str = "GID 77\nFILECOUNT 2\nMINXRES 780\nTITLE  A \"test\":  gallery? ";
+    const HEADER: &str =
+        "GID 77\nFILECOUNT 2\nMINXRES 780\nTITLE  A \"test\":  gallery? \nSTRANGER 1";
+    const ONE_FILE: &str = "1 1 org unknown jpg a";
 
     fn meta(header: &str, files: &[&str]) -> String {
         let listed: String = files.iter().map(|file| format!("\n{file}")).collect();
@@ -206,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_sections_and_validates_headers_and_files() {
+    fn parses_sections_and_checks_the_hash() {
         let gallery = parse(&meta(HEADER, &FILES), KEY).unwrap();
         assert_eq!((gallery.gid, gallery.minxres.as_str()), (77, "780"));
         assert_eq!(gallery.title, "A test: gallery");
@@ -238,31 +223,59 @@ mod tests {
             Err(MetaError::HashMismatch)
         );
         assert_eq!(MetaError::HashMismatch.to_string(), "the file list does not match its hash");
+    }
 
-        for name in ["../escape", "a/b", "a..b", "", &"a".repeat(251)] {
-            let file = format!("1 500 org unknown jpg {name}");
-            let header = HEADER.replace("FILECOUNT 2", "FILECOUNT 1");
-            assert!(matches!(parse(&meta(&header, &[&file]), KEY), Err(MetaError::Malformed(_))));
+    #[test]
+    fn rejects_malformed_metadata() {
+        let base = HEADER.replace("FILECOUNT 2", "FILECOUNT 1");
+        let header = |from: &str, to: &str| base.replace(from, to);
+        let long_name = format!("1 500 org unknown jpg {}", "a".repeat(251));
+        let malformed = "a line of the file list is malformed";
+        let bad_files = [
+            (malformed, "1"),
+            (malformed, "1 500 org"),
+            (malformed, "1 500 org unknown jpg"),
+            ("a page number is invalid", "x 500 org unknown jpg a"),
+            ("a file index is invalid", "1 x org unknown jpg a"),
+            ("a file type is invalid", "1 500 org unknown exe a"),
+            ("a filename is invalid", "1 500 org unknown jpg ../escape"),
+            ("a filename is invalid", "1 500 org unknown jpg a/b"),
+            ("a filename is invalid", "1 500 org unknown jpg a..b"),
+            ("a filename is invalid", "1 500 org unknown jpg "),
+            ("a filename is invalid", &long_name),
+        ];
+        for (complaint, file) in bad_files {
+            let raw = meta(&base, &[file]);
+            assert_eq!(parse(&raw, KEY), Err(MetaError::Malformed(complaint)), "{file}");
         }
-        assert!(parse(&meta(HEADER, &["1 500 org unknown exe page", FILES[1]]), KEY).is_err());
-        assert!(parse(&meta(HEADER, &["1 500 org"]), KEY).is_err());
-        assert!(parse(&meta(HEADER, &FILES[..1]), KEY).is_err());
-        assert!(parse(&meta(&HEADER.replace("FILECOUNT 2", "FILECOUNT 3"), &FILES), KEY).is_err());
-        assert!(parse(&meta("GID 77\nFILECOUNT 2", &FILES), KEY).is_err());
-        for bad_header in [
-            "GID abc\nFILECOUNT 1\nMINXRES org\nTITLE x",
-            "GID 1\nFILECOUNT abc\nMINXRES org\nTITLE x",
-            "GID 1\nFILECOUNT 1\nMINXRES bad\nTITLE x",
-            "GID 1\nFILECOUNT 1\nMINXRES org\nDLHASH short\nFILELIST\n1 1 org unknown jpg a",
-        ] {
-            let raw = if bad_header.contains("DLHASH") {
-                bad_header.to_owned()
-            } else {
-                meta(bad_header, &["1 1 org unknown jpg a"])
-            };
-            let err = parse(&raw, KEY).unwrap_err();
-            assert!(!err.to_string().is_empty());
+
+        let header_cases = [
+            (header("GID 77", "GID abc"), "the gallery ID is not a number"),
+            (header("FILECOUNT 1", "FILECOUNT abc"), "the file count is not a number"),
+            (header("MINXRES 780", "MINXRES bad"), "the resolution is invalid"),
+            (header("GID 77\n", ""), "the header is incomplete"),
+            (header("FILECOUNT 1\n", ""), "the header is incomplete"),
+            (header("MINXRES 780\n", ""), "the header is incomplete"),
+            (header("TITLE  A \"test\":  gallery? \n", ""), "the header is incomplete"),
+            (header("GID 77", "GID 0"), "the file list is incomplete"),
+            (header("FILECOUNT 1", "FILECOUNT 0"), "the file list is incomplete"),
+            (header("FILECOUNT 1", "FILECOUNT 2"), "the file list is incomplete"),
+        ];
+        for (header, complaint) in header_cases {
+            let raw = meta(&header, &[ONE_FILE]);
+            assert_eq!(parse(&raw, KEY), Err(MetaError::Malformed(complaint)), "{header}");
         }
+        assert_eq!(
+            parse(&meta(HEADER, &FILES[..1]), KEY),
+            Err(MetaError::Malformed("the file list is incomplete"))
+        );
+
+        let bad_hash =
+            "GID 1\nFILECOUNT 1\nMINXRES org\nDLHASH short\nFILELIST\n1 1 org unknown jpg a";
+        assert_eq!(
+            parse(bad_hash, KEY),
+            Err(MetaError::Malformed("the hash of the file list is invalid"))
+        );
     }
 
     #[test]

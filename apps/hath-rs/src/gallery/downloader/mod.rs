@@ -73,21 +73,17 @@ impl Downloader {
 
     async fn next_gallery(&self, finished: Option<(u32, &str)>) -> Option<Gallery> {
         let meta = self.rpc.fetch_queue(finished).await?;
-        match meta.as_str() {
-            "INVALID_REQUEST" => {
-                warn!("GalleryDownloader: Request was rejected by the server");
-                return None;
-            }
-            "NO_PENDING_DOWNLOADS" => return None,
-            _ => {}
+        if meta == "INVALID_REQUEST" {
+            warn!("GalleryDownloader: Request was rejected by the server");
         }
-        match meta::parse(&meta, self.credentials.key()) {
-            Ok(gallery) => Some(gallery),
-            Err(error) => {
+        if matches!(meta.as_str(), "INVALID_REQUEST" | "NO_PENDING_DOWNLOADS") {
+            return None;
+        }
+        meta::parse(&meta, self.credentials.key())
+            .inspect_err(|error| {
                 warn!("GalleryDownloader: Failed to parse metadata for new gallery: {error}");
-                None
-            }
-        }
+            })
+            .ok()
     }
 
     async fn prepare_directory(&self, gallery: &Gallery) -> Option<PathBuf> {
@@ -104,13 +100,13 @@ impl Downloader {
             "GalleryDownloader: Could not create gallery download directory \"{name}\". Your filesystem may not support Unicode. Attempting fallback."
         );
         let dir = self.download_dir.join(gallery.fallback_directory_name());
-        match tokio::fs::create_dir_all(&dir).await {
-            Ok(()) => Some(dir),
-            Err(error) => {
+        let created = tokio::fs::create_dir_all(&dir).await;
+        created
+            .inspect_err(|error| {
                 warn!("GalleryDownloader: Could not create {}: {error}", dir.display());
-                None
-            }
-        }
+            })
+            .ok()
+            .map(|()| dir)
     }
 
     async fn download_gallery(
@@ -153,7 +149,7 @@ impl Downloader {
             }
             while downloads.len() >= transfers.concurrency() {
                 if let Some(result) = downloads.join_next().await {
-                    progress.record(gallery, result);
+                    progress.record(&gallery.files, result);
                 }
             }
             tokio::time::sleep_until(progress.not_before).await;
@@ -181,29 +177,21 @@ impl Downloader {
             }
         }
         while let Some(result) = downloads.join_next().await {
-            progress.record(gallery, result);
+            progress.record(&gallery.files, result);
         }
     }
 
     async fn source_for(&self, gid: u32, file: &GalleryFile, attempt: u32) -> Option<String> {
         let page = file.page;
-        let source = self.rpc.downloader_fetch(gid, page, file.fileindex, &file.xres, attempt);
-        let source = match source.await {
-            Ok(Some(source)) => source,
-            Ok(None) => {
-                warn!("Failed to fetch source URL for page={page}");
-                return None;
+        match self.rpc.downloader_fetch(gid, page, file.fileindex, &file.xres, attempt).await {
+            Ok(Some(source)) if source.starts_with("http://") || source.starts_with("https://") => {
+                return Some(source);
             }
-            Err(error) => {
-                warn!("Failed to fetch source URL for page={page}: {error}");
-                return None;
-            }
-        };
-        if !source.starts_with("http://") && !source.starts_with("https://") {
-            warn!("Invalid protocol for source URL for page={page}");
-            return None;
+            Ok(Some(_)) => warn!("Invalid protocol for source URL for page={page}"),
+            Ok(None) => warn!("Failed to fetch source URL for page={page}"),
+            Err(error) => warn!("Failed to fetch source URL for page={page}: {error}"),
         }
-        Some(source)
+        None
     }
 
     fn low_on_space(&self) -> bool {
@@ -256,11 +244,11 @@ impl Progress {
         self.hold_off(PAUSE_AFTER_FAILURE);
     }
 
-    fn record(&mut self, gallery: &Gallery, result: Result<(usize, String, bool), JoinError>) {
+    fn record(&mut self, files: &[GalleryFile], result: Result<(usize, String, bool), JoinError>) {
         match result {
             Ok((index, _, true)) => self.complete[index] = true,
             Ok((index, source, false)) => {
-                let file = &gallery.files[index];
+                let file = &files[index];
                 let failure = format!("{}-{}-{}", host_of(&source), file.fileindex, file.xres);
                 if !self.failures.contains(&failure) {
                     self.failures.push(failure);
@@ -279,42 +267,36 @@ fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
-    host.rsplit_once(':').map_or(host, |(host, _)| host)
+    // IPv6 字面量 [::1] 自带冒号，只有冒号后面不含 ] 才是端口。
+    host.rsplit_once(':').filter(|(_, port)| !port.contains(']')).map_or(host, |(host, _)| host)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gallery::tests::{downloader, enable_logs, file};
 
     #[tokio::test(start_paused = true)]
     async fn progress_and_host_of_behavior() {
-        let page = GalleryFile {
-            page: 1,
-            fileindex: 500,
-            xres: "org".to_owned(),
-            sha1: None,
-            filename: "page.jpg".to_owned(),
-        };
-        let gallery = Gallery {
-            gid: 78,
-            minxres: "org".to_owned(),
-            title: "One page".to_owned(),
-            files: vec![page],
-            information: String::new(),
-        };
+        let _logs = enable_logs();
+        let files = [file("page.jpg", None)];
         let mut progress = Progress::new(1);
         let start = Instant::now();
         progress.hold_off(PAUSE_BETWEEN_FILES);
         assert_eq!(progress.not_before - start, PAUSE_BETWEEN_FILES);
 
-        progress.record(&gallery, Ok((0, "http://example.org:8080/first".to_owned(), false)));
-        progress.record(&gallery, Ok((0, "http://example.org/second".to_owned(), false)));
-        assert_eq!(progress.failures, ["example.org-500-org"]);
+        progress.record(&files, Ok((0, "http://example.org:8080/first".to_owned(), false)));
+        progress.record(&files, Ok((0, "http://example.org/second".to_owned(), false)));
+        assert_eq!(progress.failures, ["example.org-1-org"]);
         assert_eq!(progress.failed_downloads, 2);
         assert_eq!(progress.not_before - start, PAUSE_AFTER_FAILURE);
         assert!(!progress.finished());
 
-        progress.record(&gallery, Ok((0, "http://example.org/third".to_owned(), true)));
+        let broken = tokio::spawn(async { panic!("boom") }).await.unwrap_err();
+        progress.record(&files, Err(broken));
+        assert_eq!(progress.failed_downloads, 3);
+
+        progress.record(&files, Ok((0, "http://example.org/third".to_owned(), true)));
         assert!(progress.finished());
         progress.hold_off(PAUSE_BETWEEN_FILES);
         assert_eq!(progress.not_before - start, PAUSE_AFTER_FAILURE);
@@ -322,5 +304,22 @@ mod tests {
         assert_eq!(host_of("http://example.org/a/b?c"), "example.org");
         assert_eq!(host_of("https://example.org:8443/a"), "example.org");
         assert_eq!(host_of("http://user:secret@example.org:80"), "example.org");
+        assert_eq!(host_of("http://[::1]/a"), "[::1]");
+        assert_eq!(host_of("http://[::1]:80/a"), "[::1]");
+    }
+
+    #[test]
+    fn free_space_check_honours_settings_and_survives_errors() {
+        let _logs = enable_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let mut dl = downloader(([127, 0, 0, 1], 9).into(), &dir.path().join("missing"));
+        assert!(!dl.low_on_space());
+        dl.settings.write().skip_free_space_check = false;
+        // 检查不了就当空间够，只留一条警告。
+        assert!(!dl.low_on_space());
+        dl.download_dir = dir.path().to_owned();
+        assert!(!dl.low_on_space());
+        dl.settings.write().disk_remaining_bytes = u64::MAX;
+        assert!(dl.low_on_space());
     }
 }

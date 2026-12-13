@@ -1,6 +1,6 @@
 //! Single gallery file transfer, SHA-1 verification, atomic rename, and on-disk check.
 
-use std::fmt;
+use std::error::Error;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,35 +21,7 @@ const FETCH_ATTEMPTS: u32 = 3;
 const CONCURRENT_DOWNLOADS: usize = 4;
 const PARTIAL_SUFFIX: &str = ".part";
 
-enum Failure {
-    Fetch(FetchError),
-    TooLarge(u64),
-    Disk(io::Error),
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fetch(error) => write!(f, "{error}"),
-            Self::TooLarge(length) => {
-                write!(f, "the reported length {length} exceeds the maximum allowed file size")
-            }
-            Self::Disk(error) => write!(f, "could not write the file: {error}"),
-        }
-    }
-}
-
-impl From<FetchError> for Failure {
-    fn from(error: FetchError) -> Self {
-        Self::Fetch(error)
-    }
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Self {
-        Self::Disk(error)
-    }
-}
+type Failure = Box<dyn Error + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct Transfers {
@@ -97,32 +69,20 @@ impl Transfers {
         let path = dir.join(&file.filename);
         let partial = Partial(dir.join(format!("{page}{PARTIAL_SUFFIX}")));
         let started = Instant::now();
-        let digest = self.fetch(source, &partial.0, via_proxy).await;
-        let complete = match (digest, &file.sha1) {
-            (None, _) => false,
-            (Some(actual), Some(expected)) if actual != *expected => {
-                debug!("GalleryDownloader: Corrupted download for page={page}, forcing retry");
-                false
-            }
-            (Some(_), _) => match tokio::fs::rename(&partial.0, &path).await {
-                Ok(()) => true,
-                Err(error) => {
-                    warn!(
-                        "GalleryDownloader: Could not move {} into place: {error}",
-                        partial.0.display()
-                    );
-                    false
-                }
-            },
+        let Some(actual) = self.fetch(source, &partial.0, via_proxy).await else {
+            return false;
         };
-        if complete {
-            self.metrics.gallery_file_downloaded(started.elapsed());
-            info!(
-                "GalleryDownloader: Finished downloading gid={gid} page={page}: {}",
-                file.filename
-            );
+        if file.sha1.as_ref().is_some_and(|expected| *expected != actual) {
+            debug!("GalleryDownloader: Corrupted download for page={page}, forcing retry");
+            return false;
         }
-        complete
+        if let Err(error) = tokio::fs::rename(&partial.0, &path).await {
+            warn!("GalleryDownloader: Could not move {} into place: {error}", partial.0.display());
+            return false;
+        }
+        self.metrics.gallery_file_downloaded(started.elapsed());
+        info!("GalleryDownloader: Finished downloading gid={gid} page={page}: {}", file.filename);
+        true
     }
 
     async fn fetch(&self, source: &str, path: &Path, via_proxy: bool) -> Option<String> {
@@ -133,7 +93,8 @@ impl Transfers {
                     warn!(
                         "GalleryDownloader: Download failed (attempt {attempt} of {FETCH_ATTEMPTS}): {failure}"
                     );
-                    if matches!(&failure, Failure::Fetch(error) if error.status() == Some(404)) {
+                    if failure.downcast_ref::<FetchError>().is_some_and(|e| e.status() == Some(404))
+                    {
                         break;
                     }
                 }
@@ -148,15 +109,20 @@ impl Transfers {
         path: &Path,
         via_proxy: bool,
     ) -> Result<String, Failure> {
+        let disk = |error: io::Error| format!("could not write the file: {error}");
         let limit = self.settings.read().max_allowed_filesize;
         let mut incoming = self.fetcher.get(source, &[], LIMITS, via_proxy).await?;
         if incoming.length() > limit {
-            return Err(Failure::TooLarge(incoming.length()));
+            let length = incoming.length();
+            return Err(format!(
+                "the reported length {length} exceeds the maximum allowed file size"
+            )
+            .into());
         }
-        let mut output = tokio::fs::File::create(path).await?;
+        let mut output = tokio::fs::File::create(path).await.map_err(disk)?;
         let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         while let Some(chunk) = incoming.chunk().await? {
-            output.write_all(&chunk).await?;
+            output.write_all(&chunk).await.map_err(disk)?;
             #[cfg(test)]
             if let Some(notify) = &self.on_chunk {
                 notify.notify_waiters();
@@ -167,8 +133,8 @@ impl Transfers {
                 throttle.acquire(chunk.len()).await;
             }
         }
-        output.flush().await?;
-        output.sync_all().await?;
+        output.flush().await.map_err(disk)?;
+        output.sync_all().await.map_err(disk)?;
         Ok(hex::encode(digest.finish()))
     }
 }
@@ -177,13 +143,7 @@ struct Partial(PathBuf);
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        match std::fs::remove_file(&self.0) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warn!("GalleryDownloader: Could not delete {}: {error}", self.0.display());
-            }
-        }
+        remove(&self.0);
     }
 }
 
@@ -197,16 +157,16 @@ pub(super) async fn on_disk(dir: &Path, file: &GalleryFile) -> bool {
     }
     let intact = metadata.len() > 0
         && match &file.sha1 {
-            Some(expected) => sha1_of(path.clone()).await.is_ok_and(|actual| actual == *expected),
+            Some(expected) => sha1_of(path.clone()).await.as_ref() == Some(expected),
             None => true,
         };
     if !intact {
-        remove(&path).await;
+        remove(&path);
     }
     intact
 }
 
-async fn sha1_of(path: PathBuf) -> io::Result<String> {
+async fn sha1_of(path: PathBuf) -> Option<String> {
     let hashing = tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::open(path)?;
         let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
@@ -218,110 +178,95 @@ async fn sha1_of(path: PathBuf) -> io::Result<String> {
             }
             digest.update(&buffer[..read]);
         }
-        Ok(hex::encode(digest.finish()))
+        io::Result::Ok(hex::encode(digest.finish()))
     });
-    hashing.await.unwrap_or_else(|error| Err(io::Error::other(error)))
+    hashing.await.ok()?.ok()
 }
 
-async fn remove(path: &Path) {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => warn!("GalleryDownloader: Could not delete {}: {error}", path.display()),
+/// 文件本来就不在不算出错。
+fn remove(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        warn!("GalleryDownloader: Could not delete {}: {error}", path.display());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::fetch::Local;
-    use crate::rpc::mock::{http_reply, serve_http};
-    use hath_protocol::sign::sha1_hex;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::fetch::Local;
+    use crate::gallery::tests::{enable_logs, file};
+    use crate::rpc::mock::{http_reply, serve_http};
+    use hath_protocol::sign::sha1_hex;
 
-    fn file(name: &str, sha1: Option<String>) -> GalleryFile {
-        GalleryFile {
-            page: 7,
-            fileindex: 1,
-            xres: "org".to_owned(),
-            sha1,
-            filename: name.to_owned(),
-        }
+    fn make_transfers(proxy: Option<&str>, settings: &Arc<RwLock<Settings>>) -> Transfers {
+        let fetcher = Fetcher::new(proxy, Local::default()).unwrap();
+        Transfers::new(settings.clone(), Arc::new(fetcher), Arc::default())
+    }
+
+    async fn download(
+        transfers: &Transfers,
+        dir: &Path,
+        name: &str,
+        sha1: Option<String>,
+        url: &str,
+    ) -> bool {
+        transfers.download(1, dir, &file(name, sha1), url, false).await
     }
 
     #[tokio::test]
-    async fn downloads_handles_proxy_404_size_limit_and_sha1_mismatch() {
+    async fn retries_through_the_proxy_then_directly() {
         let (source, _) = serve_http(|_, _| http_reply(200, "page")).await;
         let (proxy, proxy_reqs) = serve_http(|_, _| http_reply(502, "")).await;
         let dir = tempfile::tempdir().unwrap();
-        let fetcher =
-            Arc::new(Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap());
-        let transfers = Transfers::new(Arc::default(), fetcher, Arc::default());
+        let transfers = make_transfers(Some(&format!("http://{proxy}")), &Arc::default());
         let path = dir.path().join("page");
-        assert_eq!(
-            transfers.fetch(&format!("http://{source}/page"), &path, true).await,
-            Some(sha1_hex("page"))
-        );
+        let digest = transfers.fetch(&format!("http://{source}/page"), &path, true).await;
+        assert_eq!(digest, Some(sha1_hex("page")));
         assert_eq!(proxy_reqs.lock().len(), 2);
+    }
 
-        // 250-char name succeeds; SHA-1 mismatch rejects; 404 stops after 1 attempt; TooLarge rejects.
-        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+    #[tokio::test]
+    async fn download_outcomes_and_their_log_lines() {
+        let _logs = enable_logs();
+        let (source, _) = serve_http(|_, _| http_reply(200, "page")).await;
+        let url = format!("http://{source}/p");
+        let dir = tempfile::tempdir().unwrap();
         let mut settings = Settings::default();
         settings.apply("throttle_bytes", "1000000").unwrap();
         let settings = Arc::new(RwLock::new(settings));
-        let transfers = Transfers::new(settings.clone(), fetcher, Arc::default());
-        let long = file(&format!("{}.jpg", "a".repeat(250)), Some(sha1_hex("page")));
-        assert!(
-            transfers.download(1, dir.path(), &long, &format!("http://{source}/p"), false).await
-        );
-        assert_eq!(std::fs::read_to_string(dir.path().join(&long.filename)).unwrap(), "page");
+        let transfers = make_transfers(None, &settings);
+        let sha1 = Some(sha1_hex("page"));
 
-        let bad_hash = file("bad.jpg", Some(sha1_hex("other")));
-        assert!(
-            !transfers
-                .download(1, dir.path(), &bad_hash, &format!("http://{source}/p"), false)
-                .await
-        );
+        // 文件名取到 250 个字符的上限也能落盘。
+        let long = format!("{}.jpg", "a".repeat(250));
+        assert!(download(&transfers, dir.path(), &long, sha1.clone(), &url).await);
+        assert_eq!(std::fs::read_to_string(dir.path().join(&long)).unwrap(), "page");
+
+        assert!(!download(&transfers, dir.path(), "bad.jpg", Some(sha1_hex("other")), &url).await);
         assert!(!dir.path().join("bad.jpg").exists());
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let h = hits.clone();
-        let (not_found, _) = serve_http(move |_, _| {
-            h.fetch_add(1, Ordering::Relaxed);
-            http_reply(404, "")
-        })
-        .await;
-        assert!(
-            !transfers
-                .download(
-                    1,
-                    dir.path(),
-                    &file("nf.jpg", None),
-                    &format!("http://{not_found}/p"),
-                    false
-                )
-                .await
-        );
-        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        // 目标位置被非空目录占着，改名不成。
+        std::fs::create_dir_all(dir.path().join("taken.jpg/inner")).unwrap();
+        assert!(!download(&transfers, dir.path(), "taken.jpg", None, &url).await);
+
+        // 404 只试一次。
+        let (not_found, reqs) = serve_http(|_, _| http_reply(404, "")).await;
+        let missing = format!("http://{not_found}/p");
+        assert!(!download(&transfers, dir.path(), "nf.jpg", None, &missing).await);
+        assert_eq!(reqs.lock().len(), 1);
+
+        // 目录不存在，建不出文件；三次都失败。
+        let gone = dir.path().join("gone");
+        assert!(!download(&transfers, &gone, "x.jpg", None, &url).await);
 
         settings.write().max_allowed_filesize = 2;
-        assert!(
-            !transfers
-                .download(
-                    1,
-                    dir.path(),
-                    &file("big.jpg", None),
-                    &format!("http://{source}/p"),
-                    false
-                )
-                .await
-        );
-        let err = Failure::Disk(io::Error::other("io"));
-        assert!(err.to_string().contains("could not write"));
+        assert!(!download(&transfers, dir.path(), "big.jpg", None, &url).await);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -338,14 +283,12 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let dir = tempfile::tempdir().unwrap();
-        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
         let chunk_notify = Arc::new(tokio::sync::Notify::new());
-        let mut transfers = Transfers::new(Arc::default(), fetcher, Arc::default());
+        let mut transfers = make_transfers(None, &Arc::default());
         transfers.on_chunk = Some(chunk_notify.clone());
-        let f = file("page.jpg", None);
         let downloading = {
             let dir = dir.path().to_owned();
-            tokio::spawn(async move { transfers.download(1, &dir, &f, &source, false).await })
+            tokio::spawn(async move { download(&transfers, &dir, "page.jpg", None, &source).await })
         };
         chunk_notify.notified().await;
         downloading.abort();
@@ -355,12 +298,15 @@ mod tests {
 
     #[tokio::test]
     async fn on_disk_and_concurrency_checks() {
+        let _logs = enable_logs();
         let dir = tempfile::tempdir().unwrap();
         let f_ok = file("ok.jpg", Some(sha1_hex("good")));
         assert!(!on_disk(dir.path(), &f_ok).await);
 
         std::fs::create_dir(dir.path().join("dir.jpg")).unwrap();
         assert!(!on_disk(dir.path(), &file("dir.jpg", None)).await);
+        // 删不掉的东西（这里是个目录）会留下一条警告，而不是让下载停下来。
+        remove(&dir.path().join("dir.jpg"));
 
         let empty = dir.path().join("empty.jpg");
         std::fs::write(&empty, b"").unwrap();
@@ -381,8 +327,7 @@ mod tests {
             for (k, v) in lines {
                 settings.apply(k, v).unwrap();
             }
-            let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
-            Transfers::new(Arc::new(RwLock::new(settings)), fetcher, Arc::default()).concurrency()
+            make_transfers(None, &Arc::new(RwLock::new(settings))).concurrency()
         };
         assert_eq!(concurrency(&[]), CONCURRENT_DOWNLOADS);
         assert_eq!(concurrency(&[("throttle_bytes", "250000")]), 1);
