@@ -212,6 +212,9 @@ impl Client {
             .await
             .map_err(|error| format!("Could not retrieve the certificate: {error}"))?;
         let port = settings.read().port;
+        if punched.is_none() && port == 0 {
+            return Err("The server did not tell us which port to listen on.".into());
+        }
         let listener = punched.map_or_else(|| listener::listen(options.local(), port), Ok)?;
         if options.enable_h3 && mapping.is_some() {
             warn!(
@@ -549,9 +552,10 @@ mod tests {
             ("get_cert", http_reply(500, "no"), "Could not retrieve the certificate"),
             ("get_cert", http_reply(200, "no"), "Could not start the internal HTTP server"),
             ("client_start", http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"), "FAIL_OTHER_CLIENT"),
+            ("client_login", http_reply(200, signed_ok(&[])), "which port to listen on"),
         ] {
             // 有终端时会问人要新的 ID 和密钥
-            if asked == "client_login" && std::io::stdin().is_terminal() {
+            if said == "Authentication failed" && std::io::stdin().is_terminal() {
                 continue;
             }
             let (settings, _) = server(move |act| (act == asked).then(|| refusal.clone())).await;

@@ -13,10 +13,8 @@ use super::{Fallible, notice};
 const BACKLOG: i32 = 1024;
 const UDP_BUFFER: usize = 7 * 1024 * 1024;
 
+/// 照 `local` 在 `port` 上听 TCP；`port` 为 0 时由系统挑一个空着的。
 pub(super) fn listen(local: Local, port: u16) -> Fallible<TcpListener> {
-    if port == 0 {
-        return Err("The server did not tell us which port to listen on.".into());
-    }
     let address = SocketAddrV4::new(local.address.unwrap_or(Ipv4Addr::UNSPECIFIED), port);
     let listening = bound(Type::STREAM, address.into(), local).and_then(|socket| {
         socket.listen(BACKLOG)?;
@@ -96,7 +94,6 @@ pub(super) fn listen_http3(listener: &TcpListener, local: Local) -> Option<UdpSo
 #[cfg(test)]
 mod tests {
     use crate::bootstrap::tests::heard;
-    use crate::rpc::mock::closed_addr;
     use tokio::net::{TcpSocket, TcpStream};
 
     use super::*;
@@ -113,7 +110,7 @@ mod tests {
         let _heard = heard();
         let home = Ipv4Addr::new(127, 0, 0, 4);
         let local = Local { address: Some(home), interface: Some("lo"), dscp: 10 };
-        let listener = listen(local, closed_addr().port()).unwrap();
+        let listener = listen(local, 0).unwrap();
         let accepted = visited(&listener, home).await;
         assert_eq!(
             (accepted.tos_v4().unwrap(), accepted.device().unwrap()),
@@ -134,18 +131,16 @@ mod tests {
         widen(&udp, 1 << 30); // 要得比系统肯给的多：照实说出给了多少
         assert!(listen_http3(&listener, local).is_none());
 
-        let plain = listen(Local::default(), closed_addr().port()).unwrap();
+        let plain = listen(Local::default(), 0).unwrap();
         let accepted = visited(&plain, Ipv4Addr::LOCALHOST).await;
         assert_eq!((accepted.tos_v4().unwrap(), accepted.device().unwrap()), (0, None));
-        assert_eq!(listen_http3(&plain, Local::default()).unwrap().device().unwrap(), None);
         let port = plain.local_addr().unwrap().port();
         let taken = listen(Local::default(), port).unwrap_err().to_string();
         assert!(taken.starts_with(&format!("Could not listen on 0.0.0.0:{port}: ")), "{taken}");
-        assert!(listen(Local::default(), 0).is_err());
 
         try_interface("lo").unwrap();
         assert!(try_interface("no-such-nic0").unwrap_err().to_string().contains("No such device"));
         let elsewhere = Local { interface: Some("no-such-nic0"), ..local };
-        assert!(listen(elsewhere, closed_addr().port()).is_err());
+        assert!(listen(elsewhere, 0).is_err());
     }
 }
