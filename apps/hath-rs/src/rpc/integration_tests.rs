@@ -105,25 +105,18 @@ async fn rpc_error_and_retry_paths() {
     assert_eq!(rpc.login().await, Err(RpcError::BadSignature));
     assert_eq!(settings.read().port, 0);
 
-    // Unavailable without retry
-    let (server, requests) = serve_http(|_, _| http_reply(200, "TEMPORARILY_UNAVAILABLE")).await;
-    let (rpc, _) = rpc_client(server);
-    assert_eq!(rpc.server_stat().await, Err(RpcError::Unavailable));
-    assert_eq!(requests.lock().len(), 1);
-    rpc.forgive_failed_server();
-
-    // HTTP 500 retried 3 times
-    let (server, requests) = serve_http(|_, _| http_reply(500, "")).await;
-    let (rpc, _) = rpc_client(server);
-    assert_eq!(rpc.server_stat().await, Err(RpcError::NoResponse));
-    assert_eq!(requests.lock().len(), 3);
-
-    // Oversized reply refused
-    let (server, requests) =
-        serve_http(|_, _| http_reply(200, "x".repeat(10 * 1024 * 1024 + 1))).await;
-    let (rpc, _) = rpc_client(server);
-    assert_eq!(rpc.server_stat().await, Err(RpcError::NoResponse));
-    assert_eq!(requests.lock().len(), 3);
+    // 不可用不重试；HTTP 500 与超大的回复各试 3 次
+    for (reply, expected, attempts) in [
+        (http_reply(200, "TEMPORARILY_UNAVAILABLE"), RpcError::Unavailable, 1),
+        (http_reply(500, ""), RpcError::NoResponse, 3),
+        (http_reply(200, "x".repeat(10 * 1024 * 1024 + 1)), RpcError::NoResponse, 3),
+    ] {
+        let (server, requests) = serve_http(move |_, _| reply.clone()).await;
+        let (rpc, _) = rpc_client(server);
+        assert_eq!(rpc.server_stat().await, Err(expected));
+        assert_eq!(requests.lock().len(), attempts);
+        rpc.forgive_failed_server();
+    }
 
     // Unreachable server
     let (rpc, _) = rpc_client(closed_addr());
