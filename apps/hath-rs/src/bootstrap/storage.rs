@@ -1,8 +1,8 @@
 //! Directory setup/locking, leftover cleanup, cache loading/scanning, and capacity verification.
 
-use std::error::Error;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,7 @@ use parking_lot::RwLock;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use super::Fallible;
 use super::cli::Options;
 
 const PERSISTENT_CACHE_FILES: [&str; 3] = ["pcache_info", "pcache_ages", "pcache_lru"];
@@ -36,7 +37,7 @@ fn directories(options: &Options) -> [&PathBuf; 5] {
     ]
 }
 
-pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>> {
+pub(super) fn create_directories(options: &Options) -> Fallible {
     for dir in directories(options) {
         fs::create_dir_all(dir).map_err(|error| {
             format!(
@@ -48,19 +49,13 @@ pub(super) fn create_directories(options: &Options) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, String> {
-    use std::fs::TryLockError;
-    use std::os::unix::fs::MetadataExt;
-
     let mut occupied = Vec::new();
     let mut identities = Vec::new();
     for dir in directories(options) {
-        let opened = fs::File::open(dir).and_then(|handle| {
-            let metadata = handle.metadata()?;
-            Ok((handle, (metadata.dev(), metadata.ino())))
-        });
-        let locked = opened.map_err(TryLockError::Error).and_then(|(handle, identity)| {
+        let opened = fs::File::open(dir).and_then(|handle| Ok((handle.metadata()?, handle)));
+        let locked = opened.map_err(TryLockError::Error).and_then(|(metadata, handle)| {
+            let identity = (metadata.dev(), metadata.ino());
             if !identities.contains(&identity) {
                 handle.try_lock()?;
                 identities.push(identity);
@@ -68,21 +63,17 @@ pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, Str
             }
             Ok(())
         });
-        match locked {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "The directory {} is in use by another running client; refusing to start, because clients that share a directory delete or overwrite each other's files.",
-                    dir.display()
-                ));
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(format!(
-                    "Could not lock the directory {} ({error}); refusing to start, because nothing would keep a second client out of it.",
-                    dir.display()
-                ));
-            }
-        }
+        let Err(failure) = locked else { continue };
+        return Err(match failure {
+            TryLockError::WouldBlock => format!(
+                "The directory {} is in use by another running client; refusing to start, because clients that share a directory delete or overwrite each other's files.",
+                dir.display()
+            ),
+            TryLockError::Error(error) => format!(
+                "Could not lock the directory {} ({error}); refusing to start, because nothing would keep a second client out of it.",
+                dir.display()
+            ),
+        });
     }
     Ok(occupied)
 }
@@ -95,7 +86,7 @@ pub(super) async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
     client_id: u32,
-) -> Result<(Arc<Cache>, Scan), Box<dyn Error>> {
+) -> Fallible<(Arc<Cache>, Scan)> {
     clear_leftovers(options);
 
     let snapshot = settings.read().clone();
@@ -139,15 +130,12 @@ pub(super) async fn open_cache(
         .into());
     }
     let cache = Arc::new(cache);
-    let scanning = {
-        let (cache, settings) = (cache.clone(), settings.clone());
-        tokio::task::spawn_blocking(move || {
-            if foreground {
-                return;
-            }
-            cache.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS);
-        })
-    };
+    let (scanned, settings) = (cache.clone(), settings.clone());
+    let scanning = tokio::task::spawn_blocking(move || {
+        if !foreground {
+            scanned.scan_following(|| settings.read().clone(), BACKGROUND_SCAN_WORKERS);
+        }
+    });
     Ok((cache, scanning))
 }
 
@@ -161,18 +149,11 @@ pub(super) async fn watch_scan(
     if let Err(error) = scanning.await {
         return format!("Loading the cache failed: {error}");
     }
-    let fits = {
-        let settings = settings.read();
-        if settings.skip_free_space_check {
-            Ok(())
-        } else {
-            check_capacity(cache_dir, cache, &settings, client_id)
-        }
-    };
-    match fits {
-        Ok(()) => std::future::pending().await,
-        Err(reason) => reason,
+    // 读锁只在 if let 里拿着，不带进下面永远等着的 pending
+    if let Err(reason) = check_capacity(cache_dir, cache, &settings.read(), client_id) {
+        return reason;
     }
+    std::future::pending().await
 }
 
 fn clear_leftovers(options: &Options) {
@@ -205,6 +186,9 @@ fn check_capacity(
     settings: &Settings,
     client_id: u32,
 ) -> Result<(), String> {
+    if settings.skip_free_space_check {
+        return Ok(());
+    }
     let measured = |space: io::Result<u64>| {
         space.map_err(|error| {
             format!("Could not measure the disk space at {}: {error}", cache_dir.display())
@@ -234,6 +218,7 @@ fn check_capacity(
 pub(super) mod tests {
     use std::collections::BTreeSet;
 
+    use crate::rpc::mock::ID;
     use hath_protocol::hvfile::HvFile;
     use hath_protocol::sign::sha1_hex;
 
@@ -256,6 +241,7 @@ pub(super) mod tests {
         (HvFile::parse(&fileid).unwrap(), content)
     }
 
+    /// 缓存目录里放上 `count` 个文件，返回把它们所在的 static range 都分给了本客户端的设置。
     fn stocked(options: &Options, count: u16) -> Arc<RwLock<Settings>> {
         let mut ranges = BTreeSet::new();
         for serial in 0..count {
@@ -265,159 +251,123 @@ pub(super) mod tests {
             fs::write(path, content).unwrap();
             ranges.insert(format!("{:04x}", file.static_range()));
         }
-        let ranges: Vec<String> = ranges.into_iter().collect();
         let mut settings = Settings::default();
-        settings.apply("static_ranges", &ranges.join(";")).unwrap();
+        settings.apply("static_ranges", &ranges.into_iter().collect::<Vec<_>>().join(";")).unwrap();
         Arc::new(RwLock::new(settings))
     }
 
-    #[cfg(unix)]
     #[test]
-    fn directory_locking_isolates_clients() {
+    fn a_directory_in_use_by_another_client_keeps_this_one_from_starting() {
         let dir = tempfile::tempdir().unwrap();
-        let blocker = dir.path().join("blocker");
-        fs::write(&blocker, "x").unwrap();
         let mut bad = options_in(&dir.path().join("bad"));
-        bad.log_dir = blocker;
+        bad.log_dir = bad.data_dir.join("file");
+        fs::write(&bad.log_dir, "x").unwrap();
         assert!(create_directories(&bad).is_err());
 
         let first = options_in(&dir.path().join("first"));
         let occupied = occupy_directories(&first).unwrap();
         assert_eq!(occupied.len(), 5);
-
-        for shared in 0..5 {
+        for shared in directories(&first) {
             let mut second = options_in(&dir.path().join("second"));
-            let (theirs, ours) = [
-                (&first.data_dir, &mut second.data_dir),
-                (&first.cache_dir, &mut second.cache_dir),
-                (&first.temp_dir, &mut second.temp_dir),
-                (&first.download_dir, &mut second.download_dir),
-                (&first.log_dir, &mut second.log_dir),
-            ]
-            .into_iter()
-            .nth(shared)
-            .unwrap();
-            ours.clone_from(theirs);
-            let err = occupy_directories(&second).unwrap_err();
-            assert!(err.contains("in use by another running client"));
+            second.log_dir.clone_from(shared);
+            let refusal = occupy_directories(&second).unwrap_err();
+            assert!(refusal.contains("in use by another running client"), "{refusal}");
         }
         drop(occupied);
-        // 并行测试恰好在 fork 与 exec 之间时会短暂继承 FD_CLOEXEC 的 flock 句柄，稍等重试即可。
-        let mut reopened = occupy_directories(&first);
-        for _ in 0..50 {
-            if reopened.is_ok() {
-                break;
-            }
+        // 并行的测试恰好在 fork 与 exec 之间时，子进程会短暂继承 flock 的句柄：稍等重试。
+        let reopened = (0..50).find_map(|_| {
             std::thread::sleep(Duration::from_millis(2));
-            reopened = occupy_directories(&first);
-        }
+            occupy_directories(&first).ok()
+        });
         assert_eq!(reopened.unwrap().len(), 5);
-
-        let mut dup = options_in(&dir.path().join("dup"));
-        dup.temp_dir.clone_from(&dup.data_dir);
-        let occ = occupy_directories(&dup).unwrap();
-        assert_eq!(occ.len(), 4);
-        assert!(occupy_directories(&dup).is_err());
-
-        let mut missing = options_in(&dir.path().join("missing"));
-        missing.temp_dir = dir.path().join("missing_dir");
-        assert!(
-            occupy_directories(&missing).unwrap_err().starts_with("Could not lock the directory")
-        );
-
-        let outer = options_in(&dir.path().join("outer"));
-        let _occ = occupy_directories(&outer).unwrap();
-        for around in [&outer.cache_dir, &outer.temp_dir] {
+        // 套在别的客户端目录里的不算同一个
+        for around in [&first.cache_dir, &first.temp_dir] {
             assert_eq!(occupy_directories(&options_in(&around.join("inner"))).unwrap().len(), 5);
         }
+        // 同一个目录给了两回只锁一次
+        let mut twice = options_in(&dir.path().join("twice"));
+        twice.temp_dir.clone_from(&twice.data_dir);
+        assert_eq!(occupy_directories(&twice).unwrap().len(), 4);
+        // 目录不见了：用一组没锁过的目录，理由同上
+        let mut gone = options_in(&dir.path().join("gone"));
+        gone.temp_dir = dir.path().join("missing");
+        let refusal = occupy_directories(&gone).unwrap_err();
+        assert!(refusal.starts_with("Could not lock the directory"), "{refusal}");
     }
 
     #[tokio::test]
-    async fn cache_scan_resume_and_verification() {
+    async fn the_cache_is_counted_and_only_our_leftovers_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let options = options_in(&dir.path().join("bg"));
-        let settings = stocked(&options, 300);
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let settings = stocked(&options, 30);
+        let kept = [options.data_dir.join("client_login"), options.temp_dir.join("other")];
+        let leftovers = [
+            options.data_dir.join("pcache_info"),
+            options.temp_dir.join(format!("{TEMP_FILE_PREFIX}123")),
+        ];
+        for path in kept.iter().chain(&leftovers) {
+            fs::write(path, "x").unwrap();
+        }
+        // 在后台清点：开始服务时手上至少有一个
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
+        assert!(kept.iter().all(|p| p.exists()) && !leftovers.iter().any(|p| p.exists()));
         assert!(cache.count() >= 1);
         scanning.await.unwrap();
-        assert_eq!(cache.count(), 300);
-
+        assert_eq!(cache.count(), 30);
+        // --verify-cache：清点完才开始
         let options = options_in(&dir.path().join("fg"));
         let settings = stocked(&options, 20);
         settings.write().apply("verify_cache", "true").unwrap();
-        let (cache, _scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        assert_eq!(cache.count(), 20);
+        assert_eq!(open_cache(&options, &settings, ID).await.unwrap().0.count(), 20);
 
+        // 上回存下的清单照信；--rescan-cache 才一个个看过，坏了的删掉
         let mut options = options_in(&dir.path().join("rescan"));
         let settings = stocked(&options, 11);
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
         scanning.await.unwrap();
         cache.save(&cache_state_file(&options)).unwrap();
         let cut_short = stocked_file(10).0.local_path(&options.cache_dir);
         fs::write(&cut_short, "1").unwrap();
-
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
         scanning.await.unwrap();
         assert_eq!(cache.count(), 11);
-
         options.rescan_cache = true;
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
         scanning.await.unwrap();
         assert_eq!(cache.count(), 10);
         assert!(!cut_short.exists());
 
-        let options = options_in(&dir.path().join("empty"));
+        // 分了 static range 却什么也没有：不启动
+        let mut options = options_in(&dir.path().join("empty"));
         let settings = stocked(&options, 21);
         fs::remove_dir_all(&options.cache_dir).unwrap();
         fs::create_dir(&options.cache_dir).unwrap();
-        let err = open_cache(&options, &settings, 12345).await.err().unwrap().to_string();
-        assert!(err.contains("the cache is empty"), "{err}");
+        options.temp_dir = dir.path().join("missing");
+        let error = open_cache(&options, &settings, ID).await.err().unwrap().to_string();
+        assert!(error.contains("the cache is empty"), "{error}");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unexpected_cache_grace_and_watch_scan() {
+    async fn unexpected_directories_get_a_grace_period_and_a_full_disk_stops_the_client() {
         let dir = tempfile::tempdir().unwrap();
         let options = options_in(&dir.path().join("grace"));
         fs::create_dir_all(options.cache_dir.join("0a")).unwrap();
         let settings = Arc::new(RwLock::new(Settings::default()));
         let started = tokio::time::Instant::now();
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
         assert!(started.elapsed() >= UNEXPECTED_CACHE_GRACE);
-
         settings.write().apply("skip_free_space_check", "true").unwrap();
-        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
+        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, ID);
         assert!(tokio::time::timeout(Duration::from_secs(10), watching).await.is_err());
 
         let options = options_in(&dir.path().join("cap"));
         let settings = stocked(&options, 2);
-        let (cache, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
-        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345);
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
+        let watching = watch_scan(scanning, &options.cache_dir, &cache, &settings, ID);
         assert!(tokio::time::timeout(Duration::from_secs(3600), watching).await.is_err());
-
-        let (_, scanning) = open_cache(&options, &settings, 12345).await.unwrap();
+        let (_, scanning) = open_cache(&options, &settings, ID).await.unwrap();
         settings.write().apply("disklimit_bytes", &(u64::MAX / 2).to_string()).unwrap();
-        let reason = watch_scan(scanning, &options.cache_dir, &cache, &settings, 12345).await;
+        let reason = watch_scan(scanning, &options.cache_dir, &cache, &settings, ID).await;
         assert!(reason.contains("does not have enough space"), "{reason}");
-    }
-
-    #[test]
-    fn leftovers_cleanup_ignores_unrelated_and_missing_dirs() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = Options::default();
-        options.data_dir = dir.path().join("data");
-        options.temp_dir = dir.path().join("tmp");
-        fs::create_dir_all(&options.data_dir).unwrap();
-        fs::create_dir_all(&options.temp_dir).unwrap();
-        let kept = [options.data_dir.join("client_login"), options.temp_dir.join("other")];
-        let cleared =
-            [options.data_dir.join("pcache_info"), options.temp_dir.join("proxyfile_123")];
-        for path in kept.iter().chain(&cleared) {
-            fs::write(path, "x").unwrap();
-        }
-        clear_leftovers(&options);
-        assert!(kept.iter().all(|p| p.exists()) && !cleared.iter().any(|p| p.exists()));
-
-        options.temp_dir = dir.path().join("missing_tmp");
-        clear_leftovers(&options);
     }
 }

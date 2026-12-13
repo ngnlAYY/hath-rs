@@ -1,7 +1,6 @@
 //! Client credentials from environment variables, `<data-dir>/client_login`, or terminal prompt.
 
 use std::io::{self, BufRead, IsTerminal, Write};
-#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::{env, fs};
@@ -21,19 +20,23 @@ pub(super) async fn load(data_dir: &Path) -> io::Result<Credentials> {
     load_from(env::var(ID_VAR).ok(), env::var(KEY_VAR).ok(), data_dir).await
 }
 
-async fn load_from(
-    id: Option<String>,
-    key: Option<String>,
-    data_dir: &Path,
-) -> io::Result<Credentials> {
-    if let Some(credentials) = from_env(id, key)? {
-        return Ok(credentials);
+/// 环境变量给了 ID 或密钥就只认环境变量；都没给时读文件，再不行就请人输入。
+async fn load_from(id: Option<String>, key: Option<String>, dir: &Path) -> io::Result<Credentials> {
+    if id.is_some() || key.is_some() {
+        return id
+            .zip(key)
+            .and_then(|(id, key)| Credentials::new(id.trim().parse().ok()?, key.trim()))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "{ID_VAR} and {KEY_VAR} must both be set, to the numeric client ID and the 20-character key"
+                ))
+            });
     }
-    let path = data_dir.join(CLIENT_LOGIN_FILENAME);
+    let path = dir.join(CLIENT_LOGIN_FILENAME);
     if let Some(credentials) = from_file(&path) {
         return Ok(credentials);
     }
-    enter(&path).await?.ok_or_else(|| {
+    enter(dir).await?.ok_or_else(|| {
         io::Error::other(format!(
             "no client credentials: set {ID_VAR} and {KEY_VAR}, or put <id>-<key> in {}",
             path.display()
@@ -41,45 +44,23 @@ async fn load_from(
     })
 }
 
-pub(super) async fn renew(data_dir: &Path) -> io::Result<Option<Credentials>> {
-    enter(&data_dir.join(CLIENT_LOGIN_FILENAME)).await
-}
-
-async fn enter(path: &Path) -> io::Result<Option<Credentials>> {
-    if !io::stdin().is_terminal() {
-        return Ok(None);
-    }
-    let asking = task::spawn_blocking(|| {
+/// 有终端时请人输入 ID 和密钥，存进 `<data_dir>/client_login`；没有终端就是 `None`。
+pub(super) async fn enter(data_dir: &Path) -> io::Result<Option<Credentials>> {
+    let path = data_dir.join(CLIENT_LOGIN_FILENAME);
+    let asking = task::spawn_blocking(move || {
+        if !io::stdin().is_terminal() {
+            return Ok(None);
+        }
         logging::flush();
-        prompt(&mut io::stdin().lock(), &mut io::stdout())
+        prompt(&mut io::stdin().lock(), &mut io::stdout(), &path).map(Some)
     });
-    let credentials = asking.await.map_err(io::Error::other)??;
-    if let Err(error) = save(path, &credentials) {
-        warn!("Could not write {}: {error}", path.display());
-    }
-    Ok(Some(credentials))
+    asking.await.map_err(io::Error::other)?
 }
 
 fn save(path: &Path, credentials: &Credentials) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    options.mode(0o600);
+    options.write(true).create(true).truncate(true).mode(0o600);
     options.open(path)?.write_all(credentials.client_login().as_bytes())
-}
-
-fn from_env(id: Option<String>, key: Option<String>) -> io::Result<Option<Credentials>> {
-    if id.is_none() && key.is_none() {
-        return Ok(None);
-    }
-    id.zip(key)
-        .and_then(|(id, key)| Credentials::new(id.trim().parse().ok()?, key.trim()))
-        .map(Some)
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "{ID_VAR} and {KEY_VAR} must both be set, to the numeric client ID and the 20-character key"
-            ))
-        })
 }
 
 fn from_file(path: &Path) -> Option<Credentials> {
@@ -99,9 +80,10 @@ fn from_file(path: &Path) -> Option<Credentials> {
     credentials
 }
 
-fn prompt(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Credentials> {
+/// 问到合格的 ID 和密钥为止，存进 `path`：存不下只提醒，照样用。
+fn prompt(input: &mut impl BufRead, out: &mut impl Write, path: &Path) -> io::Result<Credentials> {
     writeln!(
-        output,
+        out,
         "Before you can use this client, you will have to register it at https://e-hentai.org/hentaiathome.php\n\
          IMPORTANT: YOU NEED A SEPARATE IDENT FOR EACH CLIENT YOU WANT TO RUN.\n\
          DO NOT ENTER AN IDENT THAT WAS ASSIGNED FOR A DIFFERENT CLIENT UNLESS IT HAS BEEN RETIRED.\n\
@@ -109,20 +91,24 @@ fn prompt(input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Crede
          (You will only have to do this once.)\n"
     )?;
     let id = loop {
-        match ask(input, output, "Enter Client ID")?.parse::<u32>() {
+        match ask(input, out, "Enter Client ID")?.parse::<u32>() {
             Ok(id) if id >= MIN_CLIENT_ID => break id,
-            _ => writeln!(output, "Invalid Client ID. Please try again.")?,
+            _ => writeln!(out, "Invalid Client ID. Please try again.")?,
         }
     };
-    loop {
-        match Credentials::new(id, &ask(input, output, "Enter Client Key")?) {
-            Some(credentials) => return Ok(credentials),
+    let credentials = loop {
+        match Credentials::new(id, &ask(input, out, "Enter Client Key")?) {
+            Some(credentials) => break credentials,
             None => writeln!(
-                output,
+                out,
                 "Invalid Client Key, it must be exactly 20 alphanumerical characters. Please try again."
             )?,
         }
+    };
+    if let Err(error) = save(path, &credentials) {
+        warn!("Could not write {}: {error}", path.display());
     }
+    Ok(credentials)
 }
 
 fn ask(input: &mut impl BufRead, output: &mut impl Write, question: &str) -> io::Result<String> {
@@ -137,92 +123,63 @@ fn ask(input: &mut impl BufRead, output: &mut impl Write, question: &str) -> io:
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     const LOGIN: &str = "12345-abcdefghij0123456789";
-
-    #[test]
-    fn env_and_file_and_save_behavior() {
-        let var = |v: &str| Some(v.to_owned());
-        assert!(from_env(None, None).unwrap().is_none());
-        assert_eq!(
-            from_env(var(" 12345 "), var("abcdefghij0123456789\n"))
-                .unwrap()
-                .unwrap()
-                .client_login(),
-            LOGIN
-        );
-        for pair in [
-            (var("12345"), None),
-            (None, var("abcdefghij0123456789")),
-            (var("abc"), var("abcdefghij0123456789")),
-            (var("12345"), var("too short")),
-        ] {
-            assert!(from_env(pair.0, pair.1).is_err());
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
-        assert!(from_file(&path).is_none());
-        fs::create_dir(dir.path().join("subdir")).unwrap();
-        assert!(from_file(&dir.path().join("subdir")).is_none());
-
-        fs::write(&path, "not a login").unwrap();
-        assert!(from_file(&path).is_none());
-
-        fs::write(&path, format!("{LOGIN} and trailing")).unwrap();
-        save(&path, &Credentials::parse(LOGIN).unwrap()).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), LOGIN);
-        assert_eq!(from_file(&path).unwrap().client_login(), LOGIN);
-
-        assert!(
-            save(&dir.path().join("no_dir/login"), &Credentials::parse(LOGIN).unwrap()).is_err()
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let p2 = dir.path().join("new_login");
-            save(&p2, &Credentials::parse(LOGIN).unwrap()).unwrap();
-            assert_eq!(fs::metadata(&p2).unwrap().permissions().mode() & 0o077, 0);
-
-            fs::set_permissions(&p2, fs::Permissions::from_mode(0o640)).unwrap();
-            save(&p2, &Credentials::parse(LOGIN).unwrap()).unwrap();
-            assert_eq!(fs::metadata(&p2).unwrap().permissions().mode() & 0o777, 0o640);
-        }
-    }
-
-    #[test]
-    fn prompt_validates_and_handles_eof() {
-        let mut input: &[u8] = b"abc\n999\n 12345 \ntoo short\nabcdefghij0123456789\n";
-        let mut output = Vec::new();
-        assert_eq!(prompt(&mut input, &mut output).unwrap().client_login(), LOGIN);
-        let text = String::from_utf8(output).unwrap();
-        assert_eq!(text.matches("Enter Client ID: ").count(), 3);
-        assert_eq!(text.matches("Enter Client Key: ").count(), 2);
-
-        for eof_input in [b"".as_slice(), b"12345\n".as_slice()] {
-            let mut slice = eof_input;
-            let err = prompt(&mut slice, &mut Vec::new()).err().unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
-        }
-    }
+    const KEY: &str = "abcdefghij0123456789";
 
     #[tokio::test]
-    async fn load_from_sources_and_renew() {
+    async fn credentials_come_from_the_environment_or_else_the_file() {
+        let var = |v: &str| Some(v.to_owned());
         let dir = tempfile::tempdir().unwrap();
-        let creds =
-            load_from(Some("12345".into()), Some("abcdefghij0123456789".into()), dir.path())
-                .await
-                .unwrap();
-        assert_eq!(creds.client_login(), LOGIN);
-
+        let login = load_from(var(" 12345 "), var(&format!("{KEY}\n")), dir.path()).await;
+        assert_eq!(login.unwrap().client_login(), LOGIN);
+        for (id, key) in [
+            (var("12345"), None),
+            (None, var(KEY)),
+            (var("abc"), var(KEY)),
+            (var("12345"), var("too short")),
+        ] {
+            assert!(load_from(id, key, dir.path()).await.is_err());
+        }
         if !io::stdin().is_terminal() {
             assert!(load_from(None, None, dir.path()).await.is_err());
-            assert!(renew(dir.path()).await.unwrap().is_none());
+            assert!(enter(dir.path()).await.unwrap().is_none());
         }
 
-        fs::write(dir.path().join(CLIENT_LOGIN_FILENAME), LOGIN).unwrap();
+        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
+        assert!(from_file(dir.path()).is_none());
+        fs::write(&path, "not a login").unwrap();
+        assert!(from_file(&path).is_none());
+        let saved = |path: &Path| save(path, &Credentials::parse(LOGIN).unwrap());
+        fs::write(&path, format!("{LOGIN} and trailing")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        saved(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), LOGIN);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(load_from(None, None, dir.path()).await.unwrap().client_login(), LOGIN);
+        // 新写的文件只有自己能读：里面是密钥
+        saved(&dir.path().join("fresh")).unwrap();
+        assert_eq!(fs::metadata(dir.path().join("fresh")).unwrap().permissions().mode() & 0o077, 0);
+        assert!(saved(&dir.path().join("no_dir/login")).is_err());
+    }
+
+    #[test]
+    fn the_prompt_asks_again_until_the_answers_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CLIENT_LOGIN_FILENAME);
+        let mut input: &[u8] = b"abc\n999\n 12345 \ntoo short\nabcdefghij0123456789\n";
+        let mut output = Vec::new();
+        assert_eq!(prompt(&mut input, &mut output, &path).unwrap().client_login(), LOGIN);
+        assert_eq!(fs::read_to_string(&path).unwrap(), LOGIN);
+        let text = String::from_utf8(output).unwrap();
+        let asked = |question| text.matches(question).count();
+        assert_eq!((asked("Enter Client ID: "), asked("Enter Client Key: ")), (3, 2));
+        for mut cut_short in [b"".as_slice(), b"12345\n"] {
+            let error = prompt(&mut cut_short, &mut Vec::new(), &path).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
     }
 }

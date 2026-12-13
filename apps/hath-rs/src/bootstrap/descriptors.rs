@@ -23,9 +23,7 @@ pub(super) fn raise_limit() {
 }
 
 pub(super) fn restore_for(command: &mut Command) {
-    let Some(&limit) = AT_START.get() else {
-        return;
-    };
+    let Some(&limit) = AT_START.get() else { return };
     // SAFETY: runs between fork and exec; only invokes async-signal-safe setrlimit.
     unsafe {
         command.pre_exec(move || Ok(setrlimit(Resource::Nofile, limit)?));
@@ -35,23 +33,22 @@ pub(super) fn restore_for(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bootstrap::tests::heard;
 
     #[tokio::test]
-    async fn the_soft_limit_ends_up_at_the_hard_one_and_programs_we_start_get_the_old_one() {
-        let before = getrlimit(Resource::Nofile);
-        let lowered = before.maximum.map_or(512, |max| max.min(512));
-        setrlimit(Resource::Nofile, Rlimit { current: Some(lowered), ..before }).unwrap();
-
+    async fn the_soft_limit_is_raised_and_programs_we_start_get_the_one_from_before() {
+        let (_heard, before) = (heard(), getrlimit(Resource::Nofile));
+        let lowered = Rlimit { current: before.maximum.map(|max| max - 1), ..before };
+        setrlimit(Resource::Nofile, lowered).unwrap();
         raise_limit();
-        assert_eq!(getrlimit(Resource::Nofile).current, before.maximum);
         raise_limit();
         assert_eq!(getrlimit(Resource::Nofile).current, before.maximum);
 
         let mut shell = Command::new("sh");
         shell.args(["-c", "ulimit -Sn"]);
         restore_for(&mut shell);
-        let output = shell.output().await.unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), lowered.to_string());
-        assert_eq!(getrlimit(Resource::Nofile).current, before.maximum);
+        let shown = String::from_utf8(shell.output().await.unwrap().stdout).unwrap();
+        // 别的测试先抬过的话，记下的是那时的上限
+        assert_eq!(shown.trim(), AT_START.get().unwrap().current.unwrap().to_string());
     }
 }

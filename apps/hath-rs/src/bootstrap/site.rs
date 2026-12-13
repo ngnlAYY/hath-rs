@@ -1,7 +1,6 @@
 //! Site reachability check and settings-page port registration during --nat-punch bootstrap.
 
 use std::env;
-use std::error::Error;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +10,8 @@ use crate::rpc::RpcClient;
 use crate::site::{Account, SITE, SettingsPage, SiteError};
 use tracing::{info, warn};
 
+use super::Fallible;
+
 const MEMBER_VAR: &str = "HATH_IPB_MEMBER_ID";
 const HASH_VAR: &str = "HATH_IPB_PASS_HASH";
 const ROUNDS: u32 = 4;
@@ -18,7 +19,7 @@ const PAUSE: Duration = Duration::from_secs(15);
 
 pub(super) enum Site {
     Anonymous { fetcher: Arc<Fetcher>, site: String },
-    Signed(Registrar),
+    Signed { page: SettingsPage, rpc: Arc<RpcClient> },
 }
 
 impl Site {
@@ -30,11 +31,10 @@ impl Site {
     ) -> Result<Self, String> {
         let account = account(env::var(MEMBER_VAR).ok(), env::var(HASH_VAR).ok(), punching)?;
         Ok(match account {
-            Some(account) => Self::Signed(Registrar {
+            Some(account) => Self::Signed {
                 page: SettingsPage::new(fetcher.clone(), SITE, account, client_id),
                 rpc: rpc.clone(),
-                pause: PAUSE,
-            }),
+            },
             None => Self::anonymous(fetcher.clone()),
         })
     }
@@ -43,7 +43,7 @@ impl Site {
         Self::Anonymous { fetcher, site: SITE.to_owned() }
     }
 
-    pub(super) async fn reach(&self) -> Result<(), Box<dyn Error>> {
+    pub(super) async fn reach(&self) -> Fallible {
         match self {
             Self::Anonymous { fetcher, site } => {
                 info!("Checking that e-hentai.org can be reached...");
@@ -52,85 +52,75 @@ impl Site {
                         "Could not reach e-hentai.org: {error}. The port that the NAT picks has to be set on the H@H settings page there, so no hole is punched; check that the site can be reached from here, or name a proxy that reaches it with --proxy."
                     )
                 })?;
-                Ok(())
             }
-            Self::Signed(registrar) => registrar.reach().await,
+            Self::Signed { page, .. } => {
+                info!("Reading the H@H settings page of this client at e-hentai.org...");
+                let form = page.read().await.map_err(|error| {
+                    format!(
+                        "Could not read the H@H settings page at e-hentai.org: {error}. Without it the port that the NAT picks cannot be registered; check that the site can be reached from here, and {MEMBER_VAR} and {HASH_VAR}."
+                    )
+                })?;
+                info!("The settings page has port {} for this client.", form.port());
+            }
         }
-    }
-
-    pub(super) async fn register(&self, port: u16) -> Result<(), Box<dyn Error>> {
-        match self {
-            Self::Anonymous { .. } => Ok(()),
-            Self::Signed(registrar) => registrar.register(port).await,
-        }
-    }
-}
-
-pub(super) struct Registrar {
-    page: SettingsPage,
-    rpc: Arc<RpcClient>,
-    pause: Duration,
-}
-
-impl Registrar {
-    async fn reach(&self) -> Result<(), Box<dyn Error>> {
-        info!("Reading the H@H settings page of this client at e-hentai.org...");
-        let form = self.page.read().await.map_err(|error| {
-            format!(
-                "Could not read the H@H settings page at e-hentai.org: {error}. Without it the port that the NAT picks cannot be registered; check that the site can be reached from here, and {MEMBER_VAR} and {HASH_VAR}."
-            )
-        })?;
-        info!("The settings page has port {} for this client.", form.port());
         Ok(())
     }
 
-    async fn register(&self, port: u16) -> Result<(), Box<dyn Error>> {
+    pub(super) async fn register(&self, port: u16) -> Fallible {
+        let Self::Signed { page, rpc } = self else {
+            return Ok(());
+        };
         let mut told_server = false;
         let mut failure = String::new();
         for round in 0..ROUNDS {
             if round > 0 {
                 warn!(
                     "Could not set the port on the H@H settings page ({failure}); trying again in {} seconds.",
-                    self.pause.as_secs()
+                    PAUSE.as_secs()
                 );
-                tokio::time::sleep(self.pause).await;
+                tokio::time::sleep(PAUSE).await;
             }
-            match self.attempt(port, &mut told_server).await {
+            match attempt(page, rpc, port, &mut told_server).await {
                 Ok(()) => return Ok(()),
                 Err(reason) => failure = reason,
             }
         }
         Err(format!("Could not set the port to {port} on the H@H settings page: {failure}.").into())
     }
+}
 
-    async fn attempt(&self, port: u16, told_server: &mut bool) -> Result<(), String> {
-        let form = self.page.read().await.map_err(|error| error.to_string())?;
-        if form.port() == port {
-            info!("The H@H settings page has port {port} for this client, as the NAT does.");
-            return Ok(());
-        }
-        if form.locked() {
-            if !mem::replace(told_server, true) {
-                info!(
-                    "The port is locked on the settings page, as the server has the client as running; telling the server that it is not..."
-                );
-                if let Err(error) = self.rpc.stop().await {
-                    warn!("Could not tell the server that the client is not running: {error}");
-                }
+async fn attempt(
+    page: &SettingsPage,
+    rpc: &RpcClient,
+    port: u16,
+    told_server: &mut bool,
+) -> Result<(), String> {
+    let form = page.read().await.map_err(|error| error.to_string())?;
+    if form.port() == port {
+        info!("The H@H settings page has port {port} for this client, as the NAT does.");
+        return Ok(());
+    }
+    if form.locked() {
+        if !mem::replace(told_server, true) {
+            info!(
+                "The port is locked on the settings page, as the server has the client as running; telling the server that it is not..."
+            );
+            if let Err(error) = rpc.stop().await {
+                warn!("Could not tell the server that the client is not running: {error}");
             }
-            return Err(SiteError::Locked.to_string());
         }
-        info!("Setting the port on the H@H settings page from {} to {port}...", form.port());
-        let sent = self.page.submit(&form, port).await;
-        let now = self.page.read().await.map_err(|error| error.to_string())?.port();
-        match sent {
-            _ if now == port => {
-                info!("The H@H settings page now has port {port} for this client.");
-                Ok(())
-            }
-            Ok(()) => Err(format!("the site took the form, but the page still has port {now}")),
-            Err(error) => Err(error.to_string()),
+        return Err(SiteError::Locked.to_string());
+    }
+    info!("Setting the port on the H@H settings page from {} to {port}...", form.port());
+    let sent = page.submit(&form, port).await;
+    let now = page.read().await.map_err(|error| error.to_string())?.port();
+    match sent {
+        _ if now == port => {
+            info!("The H@H settings page now has port {port} for this client.");
+            Ok(())
         }
+        Ok(()) => Err(format!("the site took the form, but the page still has port {now}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -159,7 +149,7 @@ fn account(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::net::SocketAddr;
 
     use crate::fetch::Local;
@@ -168,6 +158,15 @@ mod tests {
 
     use super::*;
 
+    const GET: &str = "GET /hentaiathome.php?cid=12345&act=settings HTTP/1.1";
+    const POST: &str = "POST /hentaiathome.php?cid=12345&act=settings HTTP/1.1";
+
+    pub(in crate::bootstrap) fn anonymous_at(address: SocketAddr) -> Site {
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        Site::Anonymous { fetcher, site: format!("http://{address}") }
+    }
+
+    /// 假的设置页和 RPC 服务器所在的世界。
     #[derive(Default)]
     struct World {
         port: u16,
@@ -182,8 +181,7 @@ mod tests {
     fn site_answer(world: &mut World, request: &str) -> Vec<u8> {
         world.site_requests.push(request.lines().next().unwrap().to_owned());
         if world.signed_out {
-            return b"HTTP/1.1 302 Found\r\nLocation: /bounce_login.php\r\nContent-Length: 0\r\n\r\n"
-                .to_vec();
+            return http_reply(302, "");
         }
         if request.starts_with("POST ")
             && !world.ignores_forms
@@ -202,118 +200,95 @@ mod tests {
         )
     }
 
-    fn rpc_answer(world: &mut World, request: &str) -> Vec<u8> {
-        world.rpc_requests.push(request.lines().next().unwrap().to_owned());
-        if request.contains("act=client_stop") && world.unlocks_on_stop {
-            world.locked = false;
-        }
-        http_reply(200, signed_ok(&[]))
-    }
-
     async fn site_in(world: World) -> (Site, Arc<Mutex<World>>) {
         let world = Arc::new(Mutex::new(world));
-        let (w1, w2) = (world.clone(), world.clone());
-        let (site, _) = serve_http(move |req, _| site_answer(&mut w1.lock(), req)).await;
-        let (rpc_addr, _) = serve_http(move |req, _| rpc_answer(&mut w2.lock(), req)).await;
-        let (rpc, _) = rpc_client(rpc_addr);
+        let (on_site, on_rpc) = (world.clone(), world.clone());
+        let (site, _) =
+            serve_http(move |request, _| site_answer(&mut on_site.lock(), request)).await;
+        let (rpc, _) = serve_http(move |request, _| {
+            let mut world = on_rpc.lock();
+            world.rpc_requests.push(request.lines().next().unwrap().to_owned());
+            if request.contains("act=client_stop&") && world.unlocks_on_stop {
+                world.locked = false;
+            }
+            http_reply(200, signed_ok(&[]))
+        })
+        .await;
         let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
         let account = Account::new("7654321", "0123456789abcdef").unwrap();
         let page = SettingsPage::new(fetcher, &format!("http://{site}"), account, ID);
-        let registrar = Registrar { page, rpc: Arc::new(rpc), pause: Duration::from_millis(1) };
-        (Site::Signed(registrar), world)
+        (Site::Signed { page, rpc: Arc::new(rpc_client(rpc).0) }, world)
     }
 
-    fn anonymous_at(address: SocketAddr) -> Site {
-        Site::Anonymous {
-            fetcher: Arc::new(Fetcher::new(None, Local::default()).unwrap()),
-            site: format!("http://{address}"),
+    #[tokio::test(start_paused = true)]
+    async fn the_port_is_set_on_the_settings_page_and_tried_again_while_it_is_locked() {
+        let world = |port, locked, unlocks_on_stop, ignores_forms| World {
+            port,
+            locked,
+            unlocks_on_stop,
+            ignores_forms,
+            ..World::default()
+        };
+        for (world, site_requests, told_server, failure) in [
+            (world(50001, false, false, false), vec![GET], 0, ""),
+            (world(4443, false, false, false), vec![GET, POST, GET], 0, ""),
+            (world(4443, true, true, false), vec![GET, GET, POST, GET], 1, ""),
+            (world(4443, true, false, false), vec![GET; 4], 1, "the port is locked"),
+            (world(4443, false, false, true), [GET, POST, GET].repeat(4), 0, "has port 4443"),
+            (World { signed_out: true, ..World::default() }, vec![GET; 4], 0, "the cookies"),
+        ] {
+            let (site, world) = site_in(world).await;
+            let failed = site.register(50001).await.err().map(|error| error.to_string());
+            let world = world.lock();
+            assert_eq!(world.site_requests, site_requests);
+            assert_eq!(world.rpc_requests.len(), told_server);
+            assert!(world.rpc_requests.iter().all(|request| request.contains("act=client_stop&")));
+            match failed {
+                None => assert_eq!((failure, world.port), ("", 50001)),
+                Some(error) => assert!(
+                    error.starts_with("Could not set the port to 50001") && error.contains(failure),
+                    "{error}"
+                ),
+            }
         }
     }
 
-    const GET: &str = "GET /hentaiathome.php?cid=12345&act=settings HTTP/1.1";
-    const POST: &str = "POST /hentaiathome.php?cid=12345&act=settings HTTP/1.1";
-
     #[tokio::test]
-    async fn signed_site_registration_cases() {
-        let (site, world) = site_in(World { port: 50001, ..World::default() }).await;
-        site.register(50001).await.unwrap();
-        assert_eq!(world.lock().site_requests, [GET]);
-        assert!(world.lock().rpc_requests.is_empty());
-
-        let (site, world) = site_in(World { port: 4443, ..World::default() }).await;
-        site.register(50001).await.unwrap();
-        assert_eq!(world.lock().port, 50001);
-        assert_eq!(world.lock().site_requests, [GET, POST, GET]);
-
-        let (site, world) =
-            site_in(World { port: 4443, locked: true, unlocks_on_stop: true, ..World::default() })
-                .await;
-        site.register(50001).await.unwrap();
-        assert_eq!(world.lock().port, 50001);
-        assert_eq!(world.lock().site_requests, [GET, GET, POST, GET]);
-        assert!(world.lock().rpc_requests[0].contains("act=client_stop&"));
-
-        let (site, world) = site_in(World { port: 4443, locked: true, ..World::default() }).await;
-        let err = site.register(50001).await.unwrap_err().to_string();
-        assert!(
-            err.starts_with("Could not set the port to 50001")
-                && err.contains("the port is locked")
-        );
-        assert_eq!(world.lock().site_requests, [GET; 4]);
-        assert_eq!(world.lock().rpc_requests.len(), 1);
-
-        let (site, world) =
-            site_in(World { port: 4443, ignores_forms: true, ..World::default() }).await;
-        let err = site.register(50001).await.unwrap_err().to_string();
-        assert!(err.contains("the page still has port 4443"));
-        assert_eq!(world.lock().site_requests.len(), 12);
-    }
-
-    #[tokio::test]
-    async fn reachability_and_anonymous_and_env_account() {
-        let (site, _) = site_in(World { port: 4443, ..World::default() }).await;
+    async fn the_site_has_to_be_reached_before_the_hole_is_punched() {
+        let (site, _) = site_in(World::default()).await;
         site.reach().await.unwrap();
-
         let (site, world) = site_in(World { signed_out: true, ..World::default() }).await;
-        let err = site.reach().await.unwrap_err().to_string();
-        assert!(
-            err.starts_with("Could not read the H@H settings page")
-                && err.contains("does not accept the cookies")
-                && err.contains("HATH_IPB_MEMBER_ID")
-        );
+        let error = site.reach().await.unwrap_err().to_string();
+        assert!(error.starts_with("Could not read the H@H settings page"), "{error}");
+        assert!(error.contains("does not accept the cookies") && error.contains("HATH_IPB_MEMBER"));
         assert_eq!(world.lock().site_requests, [GET]);
         assert!(world.lock().rpc_requests.is_empty());
+        // 没有账号：随便一页答了就行，端口不用改
+        let (address, requests) = serve_http(|_, _| http_reply(302, "")).await;
+        anonymous_at(address).reach().await.unwrap();
+        anonymous_at(address).register(50001).await.unwrap();
+        assert_eq!(requests.lock().len(), 1);
+        assert!(requests.lock()[0].starts_with("GET /hentaiathome.php HTTP/1.1\r\n"));
+        let error = anonymous_at(closed_addr()).reach().await.unwrap_err().to_string();
+        assert!(error.starts_with("Could not reach e-hentai.org") && error.contains("--proxy"));
 
-        let w = Arc::new(Mutex::new(World { signed_out: true, ..World::default() }));
-        let w_srv = w.clone();
-        let (addr, _) = serve_http(move |req, _| site_answer(&mut w_srv.lock(), req)).await;
-        let anon = anonymous_at(addr);
-        anon.reach().await.unwrap();
-        anon.register(50001).await.unwrap();
-        assert_eq!(w.lock().site_requests, ["GET /hentaiathome.php HTTP/1.1"]);
-
-        let err = anonymous_at(closed_addr()).reach().await.unwrap_err().to_string();
-        assert!(err.starts_with("Could not reach e-hentai.org") && err.contains("--proxy"));
-
+        // 账号的 cookie 不照抄进报错
         let var = |v: &str| Some(v.to_owned());
         assert!(account(None, None, true).unwrap().is_none());
         assert!(account(None, None, false).unwrap().is_none());
         assert!(account(var(" 7654321 "), var("0123456789abcdef\n"), true).unwrap().is_some());
-        for (m, h) in [
+        for (member, hash) in [
             (var("7654321"), None),
             (None, var("0123456789abcdef")),
             (var("someone"), var("0123456789abcdef")),
             (var("7654321"), var("0123456789abcdef; other=1")),
             (var("7654321"), var("")),
         ] {
-            let err = account(m, h, true).err().unwrap();
-            assert!(
-                err.contains("must both be set")
-                    && err.ends_with("refusing to start.")
-                    && !err.contains("0123456789abcdef")
-            );
+            let error = account(member, hash, true).err().unwrap();
+            assert!(error.contains("must both be set") && error.ends_with("refusing to start."));
+            assert!(!error.contains("0123456789abcdef"));
         }
-        let err = account(var("7654321"), var("0123456789abcdef"), false).err().unwrap();
-        assert!(err.contains("they are for --nat-punch") && !err.contains("0123456789abcdef"));
+        let error = account(var("7654321"), var("0123456789abcdef"), false).err().unwrap();
+        assert!(error.contains("they are for --nat-punch") && !error.contains("0123456789abcdef"));
     }
 }

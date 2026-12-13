@@ -1,6 +1,5 @@
 //! NAT traversal bootstrap: hole punching, site registration, port forwarding, and --nat-probe.
 
-use std::error::Error;
 use std::iter;
 use std::net::SocketAddrV4;
 use std::path::Path;
@@ -17,12 +16,11 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use super::cli::Options;
-#[cfg(unix)]
 use super::descriptors;
 use super::handshake::log_in;
-use super::notice;
 use super::signals::continue_requested;
 use super::site::Site;
+use super::{Fallible, notice};
 use crate::logging;
 
 pub(super) struct Mapping {
@@ -35,7 +33,7 @@ impl Mapping {
         config: HoleConfig,
         notify: Option<&Path>,
         site: &Site,
-    ) -> Result<(TcpListener, Self), Box<dyn Error>> {
+    ) -> Fallible<(TcpListener, Self)> {
         site.reach().await?;
         info!("Punching a hole through the NAT...");
         let (listener, hole) = Hole::punch(config)
@@ -50,11 +48,7 @@ impl Mapping {
         Ok((listener, Self { hole, public }))
     }
 
-    pub(super) async fn settle(
-        &self,
-        rpc: &RpcClient,
-        settings: &RwLock<Settings>,
-    ) -> Result<(), Box<dyn Error>> {
+    pub(super) async fn settle(&self, rpc: &RpcClient, settings: &RwLock<Settings>) -> Fallible {
         let public_port = self.public.port();
         loop {
             let (host, port) = {
@@ -95,7 +89,7 @@ impl Mapping {
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), Box<dyn Error>> {
+    pub(super) fn check(&self) -> Fallible {
         let current = self.hole.public_addr();
         if current == self.public { Ok(()) } else { Err(self.changed_to(current).into()) }
     }
@@ -115,7 +109,7 @@ impl Mapping {
     }
 }
 
-pub(super) async fn probe(options: &Options) -> Result<(), Box<dyn Error>> {
+pub(super) async fn probe(options: &Options) -> Fallible {
     info!("Looking at the network. This takes a few seconds, and changes nothing on the router...");
     let fetcher = Fetcher::new(options.image_proxy().as_deref(), options.local())?;
     let site = Site::anonymous(Arc::new(fetcher));
@@ -164,15 +158,10 @@ async fn run(command: &Path, public: SocketAddrV4) {
     let command_line = format!("{} {} {}", command.display(), public.ip(), public.port());
     info!("Running {command_line}");
     let mut program = Command::new(command);
-    program
-        .arg(public.ip().to_string())
-        .arg(public.port().to_string())
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(unix)]
+    program.args([public.ip().to_string(), public.port().to_string()]);
+    program.stdin(Stdio::null()).kill_on_drop(true);
     descriptors::restore_for(&mut program);
-    let status = program.status().await;
-    match status {
+    match program.status().await {
         Ok(status) if status.success() => {}
         Ok(status) => warn!("{command_line} failed: {status}"),
         Err(error) => warn!("Could not run {}: {error}", command.display()),
@@ -181,183 +170,139 @@ async fn run(command: &Path, public: SocketAddrV4) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
 
-    use crate::fetch::Local;
+    use crate::bootstrap::signals::testing::{TURN, keep_sending};
+    use crate::bootstrap::site::tests::anonymous_at;
     use crate::rpc::mock::{closed_addr, http_reply, rpc_client, serve_http, signed_ok};
+    use rustix::process::Signal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
     const MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
 
+    /// 走 TCP 的假 STUN 服务器：报出连进来的地址，端口加上 `skew`。
     async fn stun_server(skew: Arc<AtomicU16>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let address = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, peer)) = listener.accept().await else { break };
-                let SocketAddr::V4(peer) = peer else { continue };
-                let mut req = [0; 20];
-                if stream.read_exact(&mut req).await.is_err() {
+            while let Ok((mut stream, SocketAddr::V4(peer))) = listener.accept().await {
+                let mut request = [0; 20];
+                if stream.read_exact(&mut request).await.is_err() {
                     continue;
                 }
                 let port = (peer.port() + skew.load(Ordering::Relaxed)).to_be_bytes();
-                let ip = peer.ip().octets();
-                let mut resp = vec![0x01, 0x01, 0x00, 0x0C];
-                resp.extend_from_slice(&req[4..]);
-                resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
-                resp.extend([port[0] ^ MAGIC[0], port[1] ^ MAGIC[1]]);
-                resp.extend(ip.iter().zip(MAGIC).map(|(b, m)| b ^ m));
-                let _ = stream.write_all(&resp).await;
+                let mut response = vec![0x01, 0x01, 0x00, 0x0C];
+                response.extend_from_slice(&request[4..]);
+                response.extend_from_slice(&[0x00, 0x20, 0x00, 0x08, 0x00, 0x01]);
+                response.extend([port[0] ^ MAGIC[0], port[1] ^ MAGIC[1]]);
+                response.extend(peer.ip().octets().iter().zip(MAGIC).map(|(b, m)| b ^ m));
+                let _ = stream.write_all(&response).await;
             }
         });
-        addr.to_string()
+        address
     }
 
-    #[test]
-    fn site_line_formats_reachability() {
-        let ok = site_line(Ok(()));
-        assert!(ok.starts_with("e-hentai.org can be reached") && ok.ends_with('\n'));
-        let err = site_line(Err("no route".to_owned()));
-        assert!(err.starts_with("With --nat-punch") && err.ends_with("no route\n"));
+    async fn reachable_site() -> Site {
+        anonymous_at(serve_http(|_, _| http_reply(200, "ok")).await.0)
+    }
+
+    async fn rpc_answering(body: Vec<u8>) -> (RpcClient, Arc<RwLock<Settings>>) {
+        let (address, _) = serve_http(move |_, _| http_reply(200, body.clone())).await;
+        rpc_client(address)
     }
 
     #[tokio::test]
-    async fn notify_command_handles_success_failure_and_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let addr = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4443);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let out = dir.path().join("args.txt");
-            let ok_script = dir.path().join("ok.sh");
-            std::fs::write(&ok_script, format!("#!/bin/sh\necho \"$1:$2\" > {}\n", out.display()))
-                .unwrap();
-            std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            run(&ok_script, addr).await;
-            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "198.51.100.1:4443");
-
-            let fail_script = dir.path().join("fail.sh");
-            std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            run(&fail_script, addr).await;
-        }
-
-        run(&dir.path().join("no_such_binary"), addr).await;
-    }
-
-    /// 假的 STUN 服务器和站点之后，一个已经打好的洞；`skew` 不为零时 STUN 报出的端口就变了。
-    async fn mapped(skew: &Arc<AtomicU16>, notify: Option<&Path>) -> (TcpListener, Mapping) {
-        let stun = [stun_server(skew.clone()).await, stun_server(skew.clone()).await];
+    async fn the_mapping_waits_for_the_settings_page_and_is_lost_when_the_nat_moves_it() {
+        let _turn = TURN.lock().await;
+        let skew = Arc::new(AtomicU16::new(0));
+        let stun = vec![stun_server(skew.clone()).await, stun_server(skew.clone()).await];
         let (keepalive, _) = serve_http(|_, _| http_reply(200, "")).await;
-        let site = reachable_site().await;
         let config = HoleConfig {
             local_address: Ipv4Addr::LOCALHOST,
-            stun_servers: stun.to_vec(),
+            stun_servers: stun,
             keepalive_host: keepalive.to_string(),
             keepalive_interval: Duration::from_millis(1),
             ..HoleConfig::default()
         };
-        Mapping::open(config, notify, &site).await.unwrap()
-    }
-
-    async fn reachable_site() -> Site {
-        let (address, _) = serve_http(|_, _| http_reply(200, "ok")).await;
-        Site::Anonymous {
-            fetcher: Arc::new(Fetcher::new(None, Local::default()).unwrap()),
-            site: format!("http://{address}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn mapping_open_check_settle_and_lost() {
-        let skew = Arc::new(AtomicU16::new(0));
-        let dir = tempfile::tempdir().unwrap();
-        let (_listener, mapping) = mapped(&skew, Some(&dir.path().join("missing_notify"))).await;
+        let missing = Path::new("/no/such/notify-command");
+        let (_listener, mapping) =
+            Mapping::open(config, Some(missing), &reachable_site().await).await.unwrap();
         mapping.check().unwrap();
+        let public = mapping.public.port();
 
-        let port_str = format!("port={}", mapping.public.port());
-        let (rpc_addr, _) = serve_http(move |_, _| http_reply(200, signed_ok(&[&port_str]))).await;
-        let (rpc, settings) = rpc_client(rpc_addr);
-        settings.write().port = mapping.public.port();
+        // 设置页上的端口已经对了：不用等；服务器看到的地址不同只提醒
+        let (rpc, settings) = rpc_answering(signed_ok(&[&format!("port={public}")])).await;
+        settings.write().port = public;
         settings.write().host = "198.51.100.9".to_owned();
         mapping.settle(&rpc, &settings).await.unwrap();
+        // 不对：等 SIGUSR1，再登录一回看改过来没有
+        settings.write().port = public.wrapping_add(1);
+        keep_sending(Signal::USR1, mapping.settle(&rpc, &settings)).await.unwrap();
+        let (refusing, settings) = rpc_answering(b"FAIL_CLIENT_KEY_INVALID".to_vec()).await;
+        settings.write().port = public.wrapping_add(1);
+        let error = keep_sending(Signal::USR1, mapping.settle(&refusing, &settings)).await;
+        assert!(error.unwrap_err().to_string().contains("no longer accepts"));
 
-        // Flip STUN skew so mapping moves and `lost()` triggers.
+        // NAT 换了映射：不再等下去
         skew.store(1, Ordering::Relaxed);
-        let reason = tokio::time::timeout(Duration::from_secs(5), mapping.lost()).await.unwrap();
-        assert!(reason.contains("The NAT mapping changed from"), "{reason}");
+        assert!(mapping.lost().await.contains("The NAT mapping changed from"));
         assert!(mapping.check().is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn settle_waits_for_the_signal_until_the_server_agrees_or_the_mapping_is_lost() {
-        use rustix::process::Signal;
-        use tokio::signal::unix::SignalKind;
-
-        use crate::bootstrap::signals::{spare_continue_requests, testing};
-
-        let _turn = testing::TURN.lock().await;
-        let skew = Arc::new(AtomicU16::new(0));
-        let (_listener, mapping) = mapped(&skew, None).await;
-        let public = mapping.public.port();
-        let usr1 = (SignalKind::user_defined1(), Signal::USR1);
-        spare_continue_requests();
-
-        for (reply, refused) in [
-            (signed_ok(&[&format!("port={public}")]), false),
-            (b"FAIL_CLIENT_KEY_INVALID".to_vec(), true),
-        ] {
-            let (rpc_addr, _) = serve_http(move |_, _| http_reply(200, reply.clone())).await;
-            let (rpc, settings) = rpc_client(rpc_addr);
-            settings.write().port = public.wrapping_add(1);
-            let settled = testing::keep_sending(usr1, mapping.settle(&rpc, &settings)).await;
-            assert_eq!(settled.is_err(), refused);
-            if let Err(error) = settled {
-                assert!(error.to_string().contains("no longer accepts"), "{error}");
-            }
-        }
-
-        skew.store(1, Ordering::Relaxed);
-        let (rpc, settings) = rpc_client(closed_addr());
+        let (rpc, settings) = rpc_answering(signed_ok(&[])).await;
         settings.write().port = public.wrapping_add(1);
         let error = mapping.settle(&rpc, &settings).await.unwrap_err().to_string();
         assert!(error.contains("The NAT mapping changed from"), "{error}");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn open_stops_when_the_site_or_the_stun_servers_cannot_be_reached() {
-        let unreachable = Site::Anonymous {
-            fetcher: Arc::new(Fetcher::new(None, Local::default()).unwrap()),
-            site: format!("http://{}", closed_addr()),
-        };
+    async fn no_hole_is_punched_when_the_site_or_the_nat_cannot_be_reached() {
+        let unreachable = anonymous_at(closed_addr());
         let error = Mapping::open(HoleConfig::default(), None, &unreachable).await.err().unwrap();
         assert!(error.to_string().starts_with("Could not reach e-hentai.org"), "{error}");
-
         let config = HoleConfig {
             local_address: Ipv4Addr::LOCALHOST,
-            stun_servers: vec![closed_addr().to_string(), closed_addr().to_string()],
+            keepalive_host: closed_addr().to_string(),
             ..HoleConfig::default()
         };
         let error = Mapping::open(config, None, &reachable_site().await).await.err().unwrap();
         assert!(error.to_string().starts_with("Could not punch a hole"), "{error}");
+        assert!(site_line(Ok(())).starts_with("e-hentai.org can be reached"));
+        assert!(site_line(Err("no route".to_owned())).ends_with("the hole: no route\n"));
+        // --nat-probe 只看不动：代理和 STUN 服务器都连不上，照样给出报告
+        let a = closed_addr();
+        let line = format!("--host=127.0.0.1 --proxy=socks5://{a} --nat-stun-servers={a},{a}");
+        let (options, _) = super::super::cli::parse(line.split(' ').map(str::to_owned)).unwrap();
+        probe(&options).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_notify_command_is_run_with_the_public_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, said) = (dir.path().join("notify"), dir.path().join("said"));
+        let public = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4443);
+        for code in [0, 1] {
+            let text = format!("#!/bin/sh\necho \"$1:$2\" > {}\nexit {code}\n", said.display());
+            fs::write(&script, text).unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            run(&script, public).await;
+            assert_eq!(fs::read_to_string(&said).unwrap(), "198.51.100.1:4443\n");
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn forward_opens_and_closes_when_router_absent() {
-        let mut opts = Options::default();
-        opts.host = Some(Ipv4Addr::LOCALHOST);
+    async fn forwards_keep_trying_when_there_is_no_router() {
+        let mut options = Options::default();
+        options.host = Some(Ipv4Addr::LOCALHOST);
         for (http3, count) in [(true, 2), (false, 1)] {
-            let (forwards, ok) = forward(&opts, 4443, http3).await;
-            assert!(!ok);
-            assert_eq!(forwards.len(), count);
-            for f in forwards {
-                f.close().await;
+            let (forwards, forwarded) = forward(&options, 4443, http3).await;
+            assert_eq!((forwards.len(), forwarded), (count, false));
+            for forward in forwards {
+                forward.close().await;
             }
         }
     }

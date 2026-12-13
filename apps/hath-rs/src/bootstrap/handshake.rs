@@ -1,6 +1,5 @@
 //! Server handshake stages: server_stat clock sync, client_login, and client_start registration.
 
-use std::error::Error;
 use std::time::Duration;
 
 use crate::rpc::RpcClient;
@@ -10,14 +9,11 @@ use hath_protocol::settings::Settings;
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
-use super::notice;
+use super::{Fallible, notice};
 
 const STARTUP_LOOP_BLOCK: Duration = Duration::from_secs(900);
 
-pub(super) async fn contact(
-    rpc: &RpcClient,
-    settings: &RwLock<Settings>,
-) -> Result<(), Box<dyn Error>> {
+pub(super) async fn contact(rpc: &RpcClient, settings: &RwLock<Settings>) -> Fallible {
     info!("Getting initial stats from server...");
     rpc.server_stat()
         .await
@@ -42,7 +38,7 @@ pub(super) async fn contact(
     Ok(())
 }
 
-pub(super) async fn log_in(rpc: &RpcClient) -> Result<bool, Box<dyn Error>> {
+pub(super) async fn log_in(rpc: &RpcClient) -> Fallible<bool> {
     info!("Reading Hentai@Home client settings from server...");
     let code = match rpc.login().await {
         Ok(()) => {
@@ -79,10 +75,7 @@ pub(super) async fn log_in(rpc: &RpcClient) -> Result<bool, Box<dyn Error>> {
     Ok(false)
 }
 
-pub(super) async fn register(
-    rpc: &RpcClient,
-    settings: &RwLock<Settings>,
-) -> Result<bool, Box<dyn Error>> {
+pub(super) async fn register(rpc: &RpcClient, settings: &RwLock<Settings>) -> Fallible<bool> {
     info!("Notifying the server that we have finished starting up the client...");
     let code = match rpc.start().await {
         Ok(()) => {
@@ -132,76 +125,55 @@ pub(super) async fn register(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::rpc::mock::{closed_addr, http_reply, rpc_client, serve_http, signed_ok};
+    use parking_lot::Mutex;
 
     use super::*;
 
-    async fn mock_rpc(body: Vec<u8>) -> (RpcClient, std::sync::Arc<RwLock<Settings>>) {
-        let (addr, _) = serve_http(move |_, _| http_reply(200, body.clone())).await;
-        rpc_client(addr)
-    }
-
-    #[tokio::test]
-    async fn contact_checks_builds_and_errors() {
-        let (rpc, settings) = mock_rpc(signed_ok(&[
-            &format!("min_client_build={}", CLIENT_BUILD),
-            &format!("cur_client_build={}", CLIENT_BUILD + 1),
-        ]))
-        .await;
-        contact(&rpc, &settings).await.unwrap();
-
-        let (rpc, settings) =
-            mock_rpc(signed_ok(&[&format!("min_client_build={}", CLIENT_BUILD + 1)])).await;
-        let err = contact(&rpc, &settings).await.unwrap_err().to_string();
-        assert!(err.contains("requires build"), "{err}");
-
-        let (rpc, settings) = rpc_client(closed_addr());
-        let err = contact(&rpc, &settings).await.unwrap_err().to_string();
-        assert!(err.contains("Failed to get initial stats"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn log_in_handles_accept_reject_and_errors() {
-        assert!(log_in(&mock_rpc(signed_ok(&["port=4321"])).await.0).await.unwrap());
-        assert!(!log_in(&mock_rpc(b"FAIL_CLIENT_KEY_INVALID".to_vec()).await.0).await.unwrap());
-
-        let err = log_in(&mock_rpc(b"FAIL_UNSUPPORTED_LOCATION".to_vec()).await.0)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("a country that H@H does not support"), "{err}");
-
-        let err = log_in(&rpc_client(closed_addr()).0).await.unwrap_err().to_string();
-        assert!(err.contains("Failed to log in"), "{err}");
+    fn failure<T>(result: Fallible<T>) -> String {
+        result.err().unwrap().to_string()
     }
 
     #[tokio::test(start_paused = true)]
-    async fn startup_loop_waits_before_failing() {
-        let (rpc, _) = mock_rpc(b"FAIL_STARTUP_LOOP".to_vec()).await;
+    async fn each_stage_goes_by_what_the_server_answers() {
+        let answer = Arc::new(Mutex::new(Vec::new()));
+        let said = answer.clone();
+        let (address, _) = serve_http(move |_, _| http_reply(200, said.lock().clone())).await;
+        let (rpc, settings) = rpc_client(address);
+        let say = |body: &[u8]| *answer.lock() = body.to_vec();
+        let build = |name, number| format!("{name}_client_build={number}");
+
+        say(&signed_ok(&[&build("min", CLIENT_BUILD), &build("cur", CLIENT_BUILD + 1)]));
+        contact(&rpc, &settings).await.unwrap();
+        say(&signed_ok(&[&build("min", CLIENT_BUILD + 1)]));
+        assert!(failure(contact(&rpc, &settings).await).contains("requires build"));
+
+        say(&signed_ok(&["port=4321"]));
+        assert!(log_in(&rpc).await.unwrap());
+        say(b"FAIL_CLIENT_KEY_INVALID");
+        assert!(!log_in(&rpc).await.unwrap());
+        say(b"FAIL_UNSUPPORTED_LOCATION");
+        assert!(failure(log_in(&rpc).await).contains("a country that H@H does not support"));
+        // 服务器说客户端在反复重启：等满它封的 15 分钟再退出
+        say(b"FAIL_STARTUP_LOOP");
         let started = tokio::time::Instant::now();
-        let err = log_in(&rpc).await.unwrap_err().to_string();
-        assert!(err.contains("too many recent startup attempts"), "{err}");
+        assert!(failure(log_in(&rpc).await).contains("too many recent startup attempts"));
         assert!(started.elapsed() >= STARTUP_LOOP_BLOCK);
-    }
 
-    #[tokio::test]
-    async fn register_handles_success_and_all_rejections() {
-        let (rpc, settings) = mock_rpc(signed_ok(&[])).await;
+        say(&signed_ok(&[]));
         assert!(register(&rpc, &settings).await.unwrap());
-
-        let (rpc, settings) = mock_rpc(b"FAIL_CONNECT_TEST".to_vec()).await;
-        settings.write().host = "::ffff:192.0.2.1".to_owned();
-        settings.write().port = 4443;
+        say(b"FAIL_CONNECT_TEST");
         assert!(!register(&rpc, &settings).await.unwrap());
-
         for code in ["FAIL_OTHER_CLIENT_CONNECTED", "FAIL_CID_IN_USE", "FAIL_UNKNOWN"] {
-            let (rpc, settings) = mock_rpc(code.as_bytes().to_vec()).await;
-            let err = register(&rpc, &settings).await.unwrap_err().to_string();
-            assert!(err.contains(code), "{err}");
+            say(code.as_bytes());
+            assert!(failure(register(&rpc, &settings).await).contains(code));
         }
 
         let (rpc, settings) = rpc_client(closed_addr());
-        let err = register(&rpc, &settings).await.unwrap_err().to_string();
-        assert!(err.contains("Startup notification failed"), "{err}");
+        assert!(failure(contact(&rpc, &settings).await).contains("Failed to get initial stats"));
+        assert!(failure(log_in(&rpc).await).contains("Failed to log in"));
+        assert!(failure(register(&rpc, &settings).await).contains("Startup notification failed"));
     }
 }

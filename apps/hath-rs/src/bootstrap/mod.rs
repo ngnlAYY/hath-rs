@@ -2,7 +2,6 @@
 
 pub(crate) mod cli;
 mod config;
-#[cfg(unix)]
 mod descriptors;
 mod handshake;
 pub(crate) mod help;
@@ -15,7 +14,7 @@ mod site;
 mod storage;
 mod survive;
 
-use std::convert::Infallible;
+use std::convert::{self, Infallible};
 use std::error::Error;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -45,12 +44,14 @@ use self::site::Site;
 use self::storage::Scan;
 use self::survive::surviving;
 
+/// 启动和运行途中的结果：失败时带着给人看的缘故。
+type Fallible<T = ()> = Result<T, Box<dyn Error>>;
+
 const STARTUP_BLACKLIST_WINDOW: Duration = Duration::from_secs(3 * 24 * 3600);
 const LINGER: Duration = Duration::from_secs(5);
 const FAREWELL_WAIT: Duration = Duration::from_secs(10);
 const FAILURE_PAUSE: Duration = Duration::from_secs(5);
 const DRAIN_SECONDS: u64 = 25;
-const PANICKED: &str = "An internal error (a panic) stopped the client; the log says where.";
 const FAREWELLS: [&str; 5] = [
     "I don't hate you",
     "Whyyyyyyyy...",
@@ -94,10 +95,7 @@ pub(crate) async fn run(parsed: Result<(Options, Settings), String>, logs: &Logs
     ExitCode::FAILURE
 }
 
-async fn run_client(
-    parsed: Result<(Options, Settings), String>,
-    logs: &Logs,
-) -> Result<(), Box<dyn Error>> {
+async fn run_client(parsed: Result<(Options, Settings), String>, logs: &Logs) -> Fallible {
     let (options, settings) = parsed?;
     logs.quiet(options.quiet);
     if let Some(interface) = options.interface
@@ -109,7 +107,6 @@ async fn run_client(
         return nat::probe(&options).await;
     }
     storage::create_directories(&options)?;
-    #[cfg(unix)]
     let _occupied = storage::occupy_directories(&options)?;
     logs.write_out(!settings.disable_logging);
     if let Err(error) = logs.open(&options.log_dir) {
@@ -127,7 +124,6 @@ async fn run_client(
         "This software comes with ABSOLUTELY NO WARRANTY. This is free software, and you are welcome to modify and redistribute it under the GPL v3 license."
     );
 
-    #[cfg(unix)]
     descriptors::raise_limit();
 
     let (mut client, scanning) = tokio::select! {
@@ -139,7 +135,7 @@ async fn run_client(
     };
     tokio::select! {
         registered = surviving(client.register()) => {
-            if let Err(error) = registered.unwrap_or_else(|| Err(PANICKED.into())) {
+            if let Err(error) = registered.map_err(Into::into).and_then(convert::identity) {
                 client.withdraw_forward().await;
                 return Err(error);
             }
@@ -168,18 +164,17 @@ struct Client {
     settings: Arc<RwLock<Settings>>,
     rpc: Arc<RpcClient>,
     cache: Arc<Cache>,
-    fetcher: Arc<Fetcher>,
     server: Server,
-    metrics: Arc<Metrics>,
     mapping: Option<Mapping>,
     forwards: Vec<Forward>,
     forwarded: bool,
     start_downloader: Arc<Notify>,
+    downloader: Downloader,
     registered: bool,
 }
 
 impl Client {
-    async fn start(options: Options, settings: Settings) -> Result<(Self, Scan), Box<dyn Error>> {
+    async fn start(options: Options, settings: Settings) -> Fallible<(Self, Scan)> {
         let mut credentials = login::load(&options.data_dir).await?;
         let settings = Arc::new(RwLock::new(settings));
         let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
@@ -199,7 +194,7 @@ impl Client {
         }
         .unzip();
         while !handshake::log_in(&rpc).await? {
-            let Some(entered) = login::renew(&options.data_dir).await? else {
+            let Some(entered) = login::enter(&options.data_dir).await? else {
                 return Err("Authentication failed; check your Client ID and Key.".into());
             };
             credentials = entered;
@@ -217,34 +212,36 @@ impl Client {
             .await
             .map_err(|error| format!("Could not retrieve the certificate: {error}"))?;
         let port = settings.read().port;
-        let listener = match punched {
-            Some(listener) => listener,
-            None => listener::listen(options.local(), port)?,
-        };
-        let quic = match (options.enable_h3, &mapping) {
-            (false, _) => None,
-            (true, None) => listener::listen_http3(&listener, options.local()),
-            (true, Some(_)) => {
-                warn!(
-                    "--enable-h3 does nothing with --nat-punch: the hole through the NAT lets in TCP only."
-                );
-                None
-            }
-        };
+        let listener = punched.map_or_else(|| listener::listen(options.local(), port), Ok)?;
+        if options.enable_h3 && mapping.is_some() {
+            warn!(
+                "--enable-h3 does nothing with --nat-punch: the hole through the NAT lets in TCP only."
+            );
+        }
+        let h3 = options.enable_h3 && mapping.is_none();
+        let quic = h3.then(|| listener::listen_http3(&listener, options.local())).flatten();
         let http3 = quic.is_some();
         let start_downloader = Arc::new(Notify::new());
         let metrics = Arc::new(Metrics::new());
+        let downloader = Downloader {
+            credentials: credentials.clone(),
+            settings: settings.clone(),
+            rpc: rpc.clone(),
+            fetcher: fetcher.clone(),
+            download_dir: options.download_dir.clone(),
+            metrics: metrics.clone(),
+        };
         let context = Context {
             credentials: credentials.clone(),
             settings: settings.clone(),
             cache: cache.clone(),
             rpc: rpc.clone(),
-            fetcher: fetcher.clone(),
+            fetcher,
             temp_dir: options.temp_dir.clone(),
             start_downloader: start_downloader.clone(),
             server_header: !options.disable_server_header,
             sni_strict: options.sni_strict,
-            metrics: metrics.clone(),
+            metrics,
             metrics_access: options.metrics_access(),
             limits: options.limits,
             quic,
@@ -275,37 +272,35 @@ impl Client {
         if let Some(written) = &options.config {
             info!(
                 "The --limit options in {} are followed while the client runs: change them there and they apply within seconds, without a restart.",
-                written.path()
+                written.path
             );
         }
         if let Some(mapping) = &mapping {
             mapping.check()?;
         }
         let (forwards, forwarded) = if options.nat_forward {
-            Some(nat::forward(&options, server.local_addr().port(), http3).await)
+            nat::forward(&options, server.local_addr().port(), http3).await
         } else {
-            None
-        }
-        .unzip();
+            (Vec::new(), false)
+        };
         let client = Self {
             options,
             credentials,
             settings,
             rpc,
             cache,
-            fetcher,
             server,
-            metrics,
             mapping,
-            forwards: forwards.unwrap_or_default(),
-            forwarded: forwarded == Some(true),
+            forwards,
+            forwarded,
             start_downloader,
+            downloader,
             registered: false,
         };
         Ok((client, scanning))
     }
 
-    async fn register(&mut self) -> Result<(), Box<dyn Error>> {
+    async fn register(&mut self) -> Fallible {
         self.registered = handshake::register(&self.rpc, &self.settings).await?;
         if !self.registered && self.mapping.is_some() {
             warn!(
@@ -319,14 +314,14 @@ impl Client {
         Ok(())
     }
 
-    async fn serve(mut self, scanning: Scan, logs: &Logs) -> Result<(), Box<dyn Error>> {
+    async fn serve(mut self, scanning: Scan, logs: &Logs) -> Fallible {
         if !self.registered {
             exit_requested().await;
             self.withdraw_forward().await;
             return Ok(());
         }
         let fatal = tokio::select! {
-            reason = surviving(Box::pin(self.operate(scanning, logs))) => Some(reason.unwrap_or_else(|| PANICKED.to_owned())),
+            reason = surviving(Box::pin(self.operate(scanning, logs))) => Some(reason.unwrap_or_else(str::to_owned)),
             () = exit_requested() => None,
         };
         if let Some(reason) = &fatal {
@@ -337,11 +332,8 @@ impl Client {
             () = self.shut_down() => {}
             () = exit_requested() => warn!("Interrupted again; exiting without waiting."),
         }
-        if fastrand::u8(..100) == 0 {
-            info!("{SKULL}");
-        } else {
-            info!("{}", FAREWELLS[fastrand::usize(..FAREWELLS.len())]);
-        }
+        let farewell = fastrand::choice(FAREWELLS).filter(|_| fastrand::u8(..100) > 0);
+        info!("{}", farewell.unwrap_or(SKULL));
         match fatal {
             Some(reason) => Err(format!("Exited because of a critical error: {reason}").into()),
             None => Ok(()),
@@ -383,50 +375,29 @@ impl Client {
             &self.settings,
             self.credentials.id(),
         );
+        // 一个分支的 Some 模式对不上（没在打洞、没有配置文件）时，select! 只是不再等它。
         tokio::select! {
             reason = Box::pin(upkeep.run()) => reason,
-            reason = self.mapping_lost() => reason,
+            Some(reason) = async { Some(self.mapping.as_ref()?.lost().await) } => reason,
             reason = scanned => reason,
-            reason = self.listening_lost() => reason,
-            never = Box::pin(self.download_galleries()) => match never {},
-            never = self.follow_limits() => match never {},
-        }
-    }
-
-    async fn follow_limits(&self) -> Infallible {
-        match &self.options.config {
-            Some(written) => {
-                let follower = Follower::new(written.clone(), self.options.limits);
-                follower.run(|limits| self.server.limit(limits)).await
+            () = self.server.stopped_listening() => {
+                "The task that accepts incoming connections has stopped; nobody can connect to this client any more.".to_owned()
             }
-            None => std::future::pending().await,
+            never = Box::pin(self.download_galleries()) => match never {},
+            Some(never) = self.follow_limits() => match never {},
         }
     }
 
-    async fn mapping_lost(&self) -> String {
-        match &self.mapping {
-            Some(mapping) => mapping.lost().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn listening_lost(&self) -> String {
-        self.server.stopped_listening().await;
-        "The task that accepts incoming connections has stopped; nobody can connect to this client any more.".to_owned()
+    /// 照配置文件跟着改本机的限额；没有配置文件时是 `None`。
+    async fn follow_limits(&self) -> Option<Infallible> {
+        let follower = Follower::new(self.options.config.clone()?, self.options.limits);
+        match follower.run(|limits| self.server.limit(limits)).await {}
     }
 
     async fn download_galleries(&self) -> Infallible {
-        let downloader = Downloader {
-            credentials: self.credentials.clone(),
-            settings: self.settings.clone(),
-            rpc: self.rpc.clone(),
-            fetcher: self.fetcher.clone(),
-            download_dir: self.options.download_dir.clone(),
-            metrics: self.metrics.clone(),
-        };
         loop {
             self.start_downloader.notified().await;
-            downloader.run().await;
+            self.downloader.run().await;
         }
     }
 
@@ -470,8 +441,12 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::io::IsTerminal;
+    use std::net::Ipv4Addr;
+    use std::path::Path;
+    use std::sync::OnceLock;
 
+    use rustix::process::Signal;
     use tokio::net::TcpStream;
 
     use crate::logging;
@@ -479,14 +454,11 @@ mod tests {
         ID, KEY, Requests, http_reply, issue_p12, param, serve_http, signed_ok,
     };
 
+    use super::signals::testing::{TURN, keep_sending};
     use super::*;
 
-    fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-    }
-
     /// 目录齐全、client_login 写好、只在本机上听的选项。
-    fn options_with_login(dir: &std::path::Path) -> Options {
+    fn options_with_login(dir: &Path) -> Options {
         let mut opts = storage::tests::options_in(dir);
         opts.host = Some(Ipv4Addr::LOCALHOST);
         std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
@@ -494,31 +466,31 @@ mod tests {
         opts
     }
 
-    fn settings_for(rpc: SocketAddr) -> Settings {
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &rpc.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &rpc.port().to_string()).unwrap();
-        settings.apply("skip_free_space_check", "true").unwrap();
-        settings
+    /// 把日志都接住（什么也不写出去），日志参数里的代码才会跑；只管当前线程，守卫丢掉就收回。
+    pub(super) fn heard() -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(tracing_subscriber::registry())
+    }
+
+    /// 空着的端口，挑在系统分配临时端口的范围（32768 起）以下，并行的测试绑 0 端口时拿不走它。
+    fn free_port() -> u16 {
+        let free = |port| std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        std::iter::repeat_with(|| fastrand::u16(10_000..32_768)).find(|&port| free(port)).unwrap()
     }
 
     /// 一切顺利的服务器：`other` 先看一眼 act，要换掉的整个 HTTP 回复由它给出。
     async fn server(
         other: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static,
-    ) -> (Settings, u16, Requests) {
-        let listen_port = free_port();
-        let p12 = issue_p12(KEY);
+    ) -> (Settings, Requests) {
+        // 造证书在调试构建里要一百多毫秒，同一个进程里只造一回
+        static P12: OnceLock<Vec<u8>> = OnceLock::new();
+        let p12 = P12.get_or_init(|| issue_p12(KEY)).clone();
         let (rpc, requests) = serve_http(move |head, _| {
             let act = param(head, "act");
             other(act).unwrap_or_else(|| {
                 http_reply(
                     200,
                     match act {
-                        "server_stat" => signed_ok(&[
-                            &format!("min_client_build={CLIENT_BUILD}"),
-                            &format!("cur_client_build={CLIENT_BUILD}"),
-                        ]),
-                        "client_login" => signed_ok(&[&format!("port={listen_port}")]),
+                        "client_login" => signed_ok(&[&format!("port={}", free_port())]),
                         "get_cert" => p12.clone(),
                         _ => signed_ok(&[]),
                     },
@@ -526,31 +498,25 @@ mod tests {
             })
         })
         .await;
-        (settings_for(rpc), listen_port, requests)
-    }
-
-    fn reply(body: &str) -> Option<Vec<u8>> {
-        Some(http_reply(200, body))
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", &rpc.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &rpc.port().to_string()).unwrap();
+        settings.apply("skip_free_space_check", "true").unwrap();
+        (settings, requests)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn run_handles_early_parse_and_interface_failures() {
+    async fn a_client_starts_runs_and_shuts_down_after_a_critical_error() {
+        let (_turn, _heard) = (TURN.lock().await, heard());
         let logs = logging::test_logs();
         assert_eq!(run(Err("bad option".to_owned()), &logs).await, ExitCode::FAILURE);
-
         let mut opts = Options::default();
         opts.interface = Some("no-such-nic0");
         assert_eq!(run(Ok((opts, Settings::default())), &logs).await, ExitCode::FAILURE);
-    }
 
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn client_lifecycle_starts_operates_and_shuts_down() {
-        let _turn = signals::testing::TURN.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options_with_login(dir.path());
-        opts.enable_h3 = true;
-        opts.enable_metrics = true;
+        (opts.enable_h3, opts.enable_metrics) = (true, true);
         opts.metrics_token = Some("0123456789abcdef".to_owned());
         // 启动时读到的配置文件，之后改了：转入正常运行时跟上
         let config = dir.path().join("hath-rs.toml");
@@ -558,125 +524,74 @@ mod tests {
         let written = cli::parse([format!("--config={}", config.display())]).unwrap().0;
         (opts.config, opts.limits) = (written.config, written.limits);
         std::fs::write(&config, "limit-connections = 20\nlimit-upload = 1000000\n").unwrap();
-
-        let (settings, _, requests) = server(|act| match act {
-            "still_alive" => reply("TERM_BAD_NETWORK"),
-            "client_settings" => reply("FAIL_TEST"),
+        let (settings, requests) = server(|act| match act {
+            "still_alive" => Some(http_reply(200, "TERM_BAD_NETWORK")),
+            "client_settings" => Some(http_reply(200, "FAIL_TEST")),
             _ => None,
         })
         .await;
-        let logs = logging::test_logs();
         assert_eq!(run(Ok((opts, settings)), &logs).await, ExitCode::FAILURE);
-
+        // 同官方客户端一样的顺序
         let acts: Vec<String> =
             requests.lock().iter().map(|h| param(h, "act").to_owned()).collect();
-        for expected in [
-            "server_stat",
-            "client_login",
-            "get_cert",
-            "client_start",
-            "client_settings",
-            "get_blacklist",
-            "still_alive",
-            "client_stop",
-        ] {
-            assert!(acts.iter().any(|a| a == expected), "missing {expected} in {acts:?}");
-        }
+        assert_eq!(
+            acts.join(" "),
+            "server_stat client_login get_cert client_start client_settings get_blacklist still_alive client_stop"
+        );
     }
 
     #[tokio::test]
-    async fn client_start_stops_on_bad_login_and_bad_certificates() {
+    async fn startup_stops_at_a_refused_login_a_bad_certificate_or_a_refused_start() {
+        let _turn = TURN.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let opts = options_with_login(dir.path());
-        let (settings, _, _) = server(|act| match act {
-            "server_stat" => None,
-            _ => reply("FAIL_CLIENT_KEY_INVALID"),
-        })
-        .await;
-        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            let err = Client::start(opts, settings).await.err().unwrap().to_string();
-            assert!(err.contains("Authentication failed"), "{err}");
-        }
-
-        for (reply, said) in [
-            (http_reply(500, "no"), "Could not retrieve the certificate"),
-            (http_reply(200, "not a certificate"), "Could not start the internal HTTP server"),
+        for (asked, refusal, said) in [
+            ("client_login", http_reply(200, "FAIL_CLIENT_KEY_INVALID"), "Authentication failed"),
+            ("get_cert", http_reply(500, "no"), "Could not retrieve the certificate"),
+            ("get_cert", http_reply(200, "no"), "Could not start the internal HTTP server"),
+            ("client_start", http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"), "FAIL_OTHER_CLIENT"),
         ] {
+            // 有终端时会问人要新的 ID 和密钥
+            if asked == "client_login" && std::io::stdin().is_terminal() {
+                continue;
+            }
+            let (settings, _) = server(move |act| (act == asked).then(|| refusal.clone())).await;
             let opts = options_with_login(&dir.path().join(said));
-            let (settings, _, _) =
-                server(move |act| (act == "get_cert").then(|| reply.clone())).await;
-            let err = Client::start(opts, settings).await.err().unwrap().to_string();
-            assert!(err.contains(said), "{err}");
+            let error = run_client(Ok((opts, settings)), &logging::test_logs()).await.unwrap_err();
+            assert!(error.to_string().contains(said), "{error}");
         }
-
-        let (settings, _, _) = server(|act| {
-            (act == "client_start").then(|| http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"))
-        })
-        .await;
-        let opts = options_with_login(&dir.path().join("registration"));
-        let err = run_client(Ok((opts, settings)), &logging::test_logs()).await.unwrap_err();
-        assert!(err.to_string().contains("FAIL_OTHER_CLIENT_CONNECTED"), "{err}");
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn an_interrupt_during_startup_ends_the_run_without_failure() {
-        use rustix::process::Signal;
-        use tokio::signal::unix::SignalKind;
-
-        let _turn = signals::testing::TURN.lock().await;
-        // 服务器收了连接却不回话：启动卡在头一步，只有中断能结束它
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let opts = options_with_login(dir.path());
-        let settings = settings_for(silent.local_addr().unwrap());
-        let interrupted = signals::testing::keep_sending(
-            (SignalKind::terminate(), Signal::TERM),
-            run_client(Ok((opts, settings)), &logging::test_logs()),
-        )
-        .await;
-        assert!(interrupted.is_ok());
-    }
-
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
-    async fn a_client_that_failed_the_connectivity_test_waits_for_the_interrupt() {
-        use rustix::process::Signal;
-        use tokio::signal::unix::SignalKind;
-
-        let _turn = signals::testing::TURN.lock().await;
+    async fn an_interrupt_ends_the_startup_and_the_wait_after_a_failed_connectivity_test() {
+        let _turn = TURN.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let mut opts = options_with_login(dir.path());
         opts.nat_forward = true;
-        let (settings, _, requests) =
+        let (settings, requests) =
             server(|act| (act == "client_start").then(|| http_reply(200, "FAIL_CONNECT_TEST")))
                 .await;
+        let logs = logging::test_logs();
+        let started = run_client(Ok((opts.clone(), settings.clone())), &logs);
+        assert!(keep_sending(Signal::TERM, started).await.is_ok());
+
         let (mut client, scanning) = Client::start(opts, settings).await.unwrap();
         assert_eq!(client.forwards.len(), 1);
         client.register().await.unwrap();
         assert!(!client.registered);
-
-        let logs = logging::test_logs();
-        let served = signals::testing::keep_sending(
-            (SignalKind::terminate(), Signal::TERM),
-            client.serve(scanning, &logs),
-        )
-        .await;
-        assert!(served.is_ok());
+        assert!(keep_sending(Signal::TERM, client.serve(scanning, &logs)).await.is_ok());
         assert!(requests.lock().iter().all(|head| param(head, "act") != "client_stop"));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn operate_reports_that_nobody_can_connect_any_more_and_shut_down_drains() {
-        let dir = tempfile::tempdir().unwrap();
-        let (settings, _, _) =
+    async fn operation_ends_when_nobody_can_connect_and_the_shutdown_drains() {
+        let (dir, _heard) = (tempfile::tempdir().unwrap(), heard());
+        let (settings, _) =
             server(|act| (act == "client_stop").then(|| http_reply(200, "FAIL_TEST"))).await;
         let (mut client, scanning) =
             Client::start(options_with_login(dir.path()), settings).await.unwrap();
         let port = client.server.local_addr().port();
         let _open = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-
         client.server.stop_listening();
         let reason = client.operate(scanning, &logging::test_logs()).await;
         assert!(reason.contains("nobody can connect to this client any more"), "{reason}");

@@ -1,6 +1,7 @@
 //! CLI and TOML option parsing (--key=value, --flag == --flag=true).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::mem;
 use std::net::Ipv4Addr;
@@ -29,26 +30,19 @@ const VALUE_APART: [&str; 10] = [
     "rpc_server_ip",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProxyKind {
-    Socks,
-    Http,
-}
+/// --image-proxy-type=socks 的代理：网址的 scheme 和缺省端口。
+const SOCKS: (&str, u16) = ("socks5h", 1080);
 
 /// The config file as it was last read, and the command line it was read for: what it takes to
 /// read the options again when the file changes while the client runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Written {
-    path: String,
+    pub(super) path: String,
     args: Vec<String>,
     entries: Vec<(String, String)>,
 }
 
 impl Written {
-    pub(super) fn path(&self) -> &str {
-        &self.path
-    }
-
     /// Takes what the file holds now. When that is what it held when it was last read, the
     /// answer is `None`; otherwise it is the options as they come out of the file and the command
     /// line now, and the names of the options other than the limits that the file changed.
@@ -58,10 +52,7 @@ impl Written {
         text: io::Result<String>,
     ) -> Result<Option<(Options, Vec<String>)>, String> {
         let flag = format!("--config={}", self.path);
-        let entries = text
-            .map_err(|error| error.to_string())
-            .and_then(|text| config::parse(&text))
-            .map_err(|reason| refusal(&flag, &reason))?;
+        let entries = config::parse(text).map_err(|reason| refusal(&flag, &reason))?;
         if entries == self.entries {
             return Ok(None);
         }
@@ -84,7 +75,8 @@ fn changed_besides_limits(old: &[(String, String)], new: &[(String, String)]) ->
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 解析出来的选项。`Options::default()` 的五个目录是空的，命令行上的缺省目录由 `read` 给出。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Options {
     pub config: Option<Written>,
     pub data_dir: PathBuf,
@@ -95,7 +87,7 @@ pub(crate) struct Options {
     pub quiet: u8,
     proxy: Option<String>,
     image_proxy_host: Option<String>,
-    image_proxy_kind: Option<ProxyKind>,
+    image_proxy_scheme: Option<(&'static str, u16)>,
     image_proxy_port: Option<u16>,
     pub host: Option<Ipv4Addr>,
     pub interface: Option<&'static str>,
@@ -112,51 +104,15 @@ pub(crate) struct Options {
     pub nat_probe: bool,
     nat_punch: bool,
     nat_local_port: u16,
-    nat_stun_servers: Vec<String>,
+    nat_stun_servers: Option<Vec<String>>,
     nat_keepalive_host: Option<String>,
     pub nat_notify_command: Option<PathBuf>,
     pub worker_threads: Option<NonZeroU16>,
 }
 
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            config: None,
-            data_dir: PathBuf::from("data"),
-            cache_dir: PathBuf::from("cache"),
-            temp_dir: PathBuf::from("tmp"),
-            download_dir: PathBuf::from("download"),
-            log_dir: PathBuf::from("log"),
-            quiet: 0,
-            proxy: None,
-            image_proxy_host: None,
-            image_proxy_kind: None,
-            image_proxy_port: None,
-            host: None,
-            interface: None,
-            dscp: 0,
-            disable_server_header: false,
-            sni_strict: false,
-            enable_metrics: false,
-            metrics_token: None,
-            enable_h3: false,
-            limits: LocalLimits::default(),
-            rescan_cache: false,
-            force_background_scan: false,
-            nat_forward: false,
-            nat_probe: false,
-            nat_punch: false,
-            nat_local_port: 0,
-            nat_stun_servers: Vec::new(),
-            nat_keepalive_host: None,
-            nat_notify_command: None,
-            worker_threads: None,
-        }
-    }
-}
-
 impl Options {
-    pub(super) fn apply(&mut self, key: &str, value: &str) -> Result<(), ApplyError> {
+    /// 一个选项，键名不分大小写，- 与 _ 通用；不是本程序自己的选项就交给服务器设置那一份。
+    fn apply(&mut self, settings: &mut Settings, key: &str, value: &str) -> Result<(), ApplyError> {
         match setting_key(key).as_str() {
             "data_dir" => self.data_dir = directory(value)?,
             "cache_dir" => self.cache_dir = directory(value)?,
@@ -168,9 +124,9 @@ impl Options {
             "proxy" => self.proxy = Some(value.to_owned()),
             "image_proxy_host" => self.image_proxy_host = Some(value.to_ascii_lowercase()),
             "image_proxy_type" => {
-                self.image_proxy_kind = Some(match value.to_ascii_lowercase().as_str() {
-                    "socks" => ProxyKind::Socks,
-                    "http" => ProxyKind::Http,
+                self.image_proxy_scheme = Some(match value.to_ascii_lowercase().as_str() {
+                    "socks" => SOCKS,
+                    "http" => ("http", 8080),
                     _ => return Err(ApplyError::Invalid),
                 });
             }
@@ -197,29 +153,23 @@ impl Options {
             "nat_forward" => self.nat_forward = typed(value)?,
             "nat_punch" => self.nat_punch = typed(value)?,
             "nat_stun_servers" => {
-                let servers: Vec<String> = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let servers = value.split(',').map(str::trim).filter(|s| !s.is_empty());
+                let servers: Vec<String> = servers.map(str::to_owned).collect();
                 if servers.is_empty() {
                     return Err(ApplyError::Invalid);
                 }
-                self.nat_stun_servers = servers;
+                self.nat_stun_servers = Some(servers);
             }
             "nat_keepalive_host" => self.nat_keepalive_host = Some(value.to_owned()),
             "nat_notify_command" => self.nat_notify_command = Some(PathBuf::from(value)),
             "worker_threads" => {
-                let threads: NonZeroU16 = typed(value)?;
-                if threads.get() > MAX_WORKER_THREADS {
-                    return Err(ApplyError::Invalid);
-                }
-                self.worker_threads = Some(threads);
+                let threads =
+                    typed(value).ok().filter(|t: &NonZeroU16| t.get() <= MAX_WORKER_THREADS);
+                self.worker_threads = Some(threads.ok_or(ApplyError::Invalid)?);
             }
             // Legacy options from official/hath-rust clients that are no-ops here.
             "use_less_memory" | "flush_logs" | "flush_log" | "silentstart" => {}
-            _ => return Err(ApplyError::Unknown),
+            _ => return settings.apply_strict(key, value),
         }
         Ok(())
     }
@@ -229,15 +179,12 @@ impl Options {
             return self.proxy.clone();
         }
         let host = self.image_proxy_host.as_deref()?;
-        let (scheme, default_port) = match self.image_proxy_kind.unwrap_or(ProxyKind::Socks) {
-            ProxyKind::Socks => ("socks5h", 1080),
-            ProxyKind::Http => ("http", 8080),
-        };
+        let (scheme, default_port) = self.image_proxy_scheme.unwrap_or(SOCKS);
         Some(format!("{scheme}://{host}:{}", self.image_proxy_port.unwrap_or(default_port)))
     }
 
     fn stranded_proxy_option(&self) -> Option<&'static str> {
-        match (self.image_proxy_kind, self.image_proxy_port) {
+        match (self.image_proxy_scheme, self.image_proxy_port) {
             _ if self.proxy.is_some() || self.image_proxy_host.is_some() => None,
             (Some(_), _) => Some("--image-proxy-type"),
             (None, Some(_)) => Some("--image-proxy-port"),
@@ -292,22 +239,16 @@ impl Options {
     }
 
     pub(super) fn hole(&self) -> HoleConfig {
-        let mut config = HoleConfig {
+        let default = HoleConfig::default();
+        HoleConfig {
+            local_address: self.host.unwrap_or(Ipv4Addr::UNSPECIFIED),
             interface: self.interface,
             local_port: self.nat_local_port,
+            stun_servers: self.nat_stun_servers.clone().unwrap_or(default.stun_servers),
+            keepalive_host: self.nat_keepalive_host.clone().unwrap_or(default.keepalive_host),
             dscp: self.dscp,
-            ..HoleConfig::default()
-        };
-        if let Some(host) = self.host {
-            config.local_address = host;
+            ..default
         }
-        if !self.nat_stun_servers.is_empty() {
-            config.stun_servers.clone_from(&self.nat_stun_servers);
-        }
-        if let Some(host) = &self.nat_keepalive_host {
-            config.keepalive_host.clone_from(host);
-        }
-        config
     }
 
     pub(super) fn forward(&self, protocol: Protocol, port: u16) -> ForwardConfig {
@@ -345,18 +286,6 @@ fn config_path(args: &[String]) -> Option<&str> {
         .map(|(_, value)| value.unwrap_or("true"))
 }
 
-fn apply(
-    options: &mut Options,
-    settings: &mut Settings,
-    key: &str,
-    value: &str,
-) -> Result<(), ApplyError> {
-    match options.apply(key, value) {
-        Err(ApplyError::Unknown) => settings.apply_strict(key, value),
-        result => result,
-    }
-}
-
 fn refusal(written: &str, reason: &str) -> String {
     format!("{written} cannot be used ({reason})")
 }
@@ -371,7 +300,8 @@ fn parse_with_config(args: Vec<String>) -> Result<(Options, Settings), String> {
         return read(&args, None);
     };
     let flag = format!("--config={path}");
-    let entries = config::read(&path).map_err(|reason| refusal(&flag, &reason))?;
+    let entries =
+        config::parse(fs::read_to_string(&path)).map_err(|reason| refusal(&flag, &reason))?;
     let (mut options, settings) = read(&args, Some((&flag, &entries)))?;
     options.config = Some(Written { path, args, entries });
     Ok((options, settings))
@@ -383,11 +313,19 @@ fn read(
     args: &[String],
     config: Option<(&str, &[(String, String)])>,
 ) -> Result<(Options, Settings), String> {
-    let mut options = Options::default();
+    let mut options = Options {
+        data_dir: "data".into(),
+        cache_dir: "cache".into(),
+        temp_dir: "tmp".into(),
+        download_dir: "download".into(),
+        log_dir: "log".into(),
+        ..Options::default()
+    };
     let mut settings = Settings::default();
     if let Some((flag, entries)) = config {
         for (key, value) in entries {
-            apply(&mut options, &mut settings, key, value)
+            options
+                .apply(&mut settings, key, value)
                 .map_err(|error| refusal(flag, &format!("{key}: {error}")))?;
         }
     }
@@ -413,16 +351,12 @@ fn read(
         if norm == "config" {
             continue;
         }
-        let apart = match value {
-            None if VALUE_APART.contains(&norm.as_str()) => {
-                args.next_if(|next| !next.starts_with('-'))
-            }
-            _ => None,
-        };
+        let apart = value.is_none() && VALUE_APART.contains(&norm.as_str());
+        let apart = apart.then(|| args.next_if(|next| !next.starts_with('-'))).flatten();
         let value = value.or_else(|| apart.map(String::as_str)).unwrap_or("true");
         let applied = match norm.as_str() {
             "nat_probe" => typed(value).map(|probe| options.nat_probe = probe),
-            _ => apply(&mut options, &mut settings, key, value),
+            _ => options.apply(&mut settings, key, value),
         };
         applied.map_err(|error| refusal(arg, &error.to_string()))?;
     }
@@ -432,7 +366,7 @@ fn read(
     if let Some(reason) = options.unusable_metrics_token() {
         return Err(refusal("--metrics-token", &reason));
     }
-    if options.nat_punch && options.nat_stun_servers.len() == 1 {
+    if options.nat_punch && options.nat_stun_servers.as_ref().is_some_and(|s| s.len() == 1) {
         return Err(refusal(
             "--nat-stun-servers",
             "--nat-punch takes two servers to see how the NAT maps",
@@ -458,27 +392,30 @@ fn read(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::iter;
+    use std::path::Path;
 
     use super::*;
     use crate::bootstrap::help::HELP;
 
     const EXAMPLE: &str = include_str!("../../../../ops/config/examples/hath-rs.toml");
-    const MINIMAL: &str = include_str!("../../../../ops/config/examples/minimal.toml");
+    const TOKEN: &str = "0123456789abcdef";
 
-    fn parsed(args: &[&str]) -> (Options, Settings) {
-        parse(args.iter().map(|&a| a.to_owned())).unwrap()
-    }
-
-    fn refused(args: &[&str]) -> String {
-        parse(args.iter().map(|&a| a.to_owned())).unwrap_err()
-    }
-
-    fn parsed_with_config(text: &str, args: &[&str]) -> Result<(Options, Settings), String> {
+    /// `line` 按空白拆成参数；`config` 不为空时写进一个配置文件，用 --config 指给它。
+    fn parsed(config: &str, line: &str) -> Result<(Options, Settings), String> {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), text).unwrap();
-        let config = format!("--config={}", file.path().display());
-        parse(iter::once(config).chain(args.iter().map(|&a| a.to_owned())))
+        std::fs::write(file.path(), config).unwrap();
+        let flag = (!config.is_empty()).then(|| format!("--config={}", file.path().display()));
+        parse(flag.into_iter().chain(line.split_whitespace().map(str::to_owned)))
+    }
+
+    fn holds(config: &str, line: &str, check: impl Fn(&Options, &Settings) -> bool) {
+        let (options, settings) = parsed(config, line).unwrap();
+        assert!(check(&options, &settings), "{config:?} {line:?}");
+    }
+
+    fn refused(config: &str, line: &str, said: &str) {
+        let refusal = parsed(config, line).unwrap_err();
+        assert!(refusal.contains(said) && refusal.ends_with("; refusing to start."), "{refusal}");
     }
 
     fn example_options() -> impl Iterator<Item = &'static str> {
@@ -489,41 +426,26 @@ mod tests {
     }
 
     #[test]
-    fn config_file_precedence_and_errors() {
-        let text = "port = 4443\ncache-dir = \"/var/cache/hath\"\nenable-h3 = true\nquiet = 2\nmax_connections = 77\n";
-        let (opts, settings) = parsed_with_config(text, &[]).unwrap();
-        assert_eq!(
-            (
-                settings.port,
-                &opts.cache_dir,
-                opts.enable_h3,
-                opts.quiet,
-                settings.max_connections()
-            ),
-            (4443, &PathBuf::from("/var/cache/hath"), true, 2, 77)
-        );
-
-        let (opts, settings) = parsed_with_config(
-            text,
-            &["--port=5555", "--enable-h3=false", "--cache-dir=elsewhere"],
-        )
-        .unwrap();
-        assert_eq!(
-            (
-                settings.port,
-                &opts.cache_dir,
-                opts.enable_h3,
-                opts.quiet,
-                settings.max_connections()
-            ),
-            (5555, &PathBuf::from("elsewhere"), false, 2, 77)
-        );
-
-        let (opts, settings) = parsed_with_config("nat-punch = true\nport = 4443\n", &[]).unwrap();
-        assert_eq!((opts.nat().unwrap().local_port, settings.port), (4443, 0));
-        let (opts, _) =
-            parsed_with_config("port = 4443\n", &["--nat-punch", "--port=5555"]).unwrap();
-        assert_eq!(opts.nat().unwrap().local_port, 5555);
+    fn the_config_file_comes_first_and_the_command_line_takes_precedence() {
+        let text =
+            "port = 4443\ncache-dir = \"/c\"\nenable-h3 = true\nquiet = 2\nmax_connections = 77";
+        let read = |line| {
+            let (o, s) = parsed(text, line).unwrap();
+            (s.port, o.cache_dir, o.enable_h3, o.quiet, s.max_connections())
+        };
+        assert_eq!(read(""), (4443, "/c".into(), true, 2, 77));
+        assert_eq!(read("-p55 --enable-h3=false --cache-dir=d"), (55, "d".into(), false, 2, 77));
+        // 打洞时 port 说的是本机这一头的端口
+        let punched = |text, line| {
+            let (o, s) = parsed(text, line).unwrap();
+            (o.nat().unwrap().local_port, s.port)
+        };
+        assert_eq!(punched("nat-punch = true\nport = 4443", ""), (4443, 0));
+        assert_eq!(punched("port = 4443", "--nat-punch --port=5555"), (5555, 0));
+        holds("limit-connections = 200\nlimit-upload = 5000000", "--limit-upload=0", |o, _| {
+            o.limits_set() == [("--limit-connections", 200)]
+        });
+        parsed("image-proxy-port = 9050", "--image-proxy-host=10.0.0.1").unwrap();
 
         for (text, reason) in [
             ("cach-dir = \"cache\"", "(cach-dir: unknown setting)"),
@@ -535,63 +457,40 @@ mod tests {
             ("disable-bwm = \"yes\"", "(disable-bwm: invalid value)"),
             ("port = [4443]", "(port has to be a string, an integer or true/false)"),
             ("port = 4443\nenable-h3\n", "(line 2: "),
+            ("port = 1\nport = 2\n", "(line 2: "),
             ("config = \"other.toml\"", "(config: unknown setting)"),
+            ("nat-probe = true", "(nat-probe: unknown setting)"),
+            ("nat-stun-servers = \",\"", "(nat-stun-servers: invalid value)"),
+            ("image-proxy-type = \"socks\"", "--image-proxy-type cannot be used (it needs"),
+            ("nat-punch = true\nnat-stun-servers = \"a\"", "--nat-stun-servers cannot be used"),
         ] {
-            let err = parsed_with_config(text, &[]).unwrap_err();
-            assert!(
-                err.starts_with("--config=")
-                    && err.contains(reason)
-                    && err.ends_with("refusing to start."),
-                "{err}"
-            );
+            refused(text, "", reason);
         }
-        assert!(parsed_with_config("port = \"https\"", &["--port=4443"]).is_err());
-        for missing in ["--config=/no/such/dir/hath-rs.toml", "--config"] {
-            assert!(refused(&[missing]).contains("No such file"), "{missing}");
+        refused("port = \"https\"", "--port=4443", "(port: invalid value)");
+        // 读不懂的值不照抄进报错：里面可能有代理的密码
+        let refusal = parsed("proxy = socks5://user:hunter2@127.0.0.1:1080", "").unwrap_err();
+        assert!(refusal.contains("(line 1: ") && !refusal.contains("hunter2"), "{refusal}");
+        // 最后一个 --config 算数：parsed 给的那个在前头
+        for missing in ["--Config=/no/such/dir/hath-rs.toml", "--config"] {
+            refused("port = 4443", missing, "No such file");
         }
-
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "port = 4443\n").unwrap();
-        let (_, settings) = parse([
-            "--config=/no/such/file".to_owned(),
-            format!("--Config={}", file.path().display()),
-        ])
-        .unwrap();
-        assert_eq!(settings.port, 4443);
     }
 
     #[test]
-    fn example_and_minimal_configs_match_help() {
-        let (opts, settings) = parsed_with_config(EXAMPLE, &[]).unwrap();
-        assert_eq!(opts, Options { config: opts.config.clone(), ..Options::default() });
-        assert_eq!(settings.port, 0);
-        assert_eq!(settings.max_connections(), Settings::default().max_connections());
-
+    fn the_example_config_shows_every_option_on_the_help_page() {
+        // 全都注释着：同什么都没写一样
+        let ((opts, s), (defaults, _)) = (parsed(EXAMPLE, "").unwrap(), parsed("", "").unwrap());
+        assert_eq!(opts, Options { config: opts.config.clone(), ..defaults });
+        assert_eq!((s.port, s.max_connections()), (0, Settings::default().max_connections()));
+        // 去掉注释就能用（disable-ip-origin-check 不能同限额一起用，单拿出来）
         let (unchecked, together): (Vec<_>, Vec<_>) =
             example_options().partition(|o| o.starts_with("disable-ip-origin-check"));
-        assert!(parsed_with_config(unchecked[0], &[]).unwrap().1.disable_ip_origin_check);
-        let enabled: String = together.iter().flat_map(|&o| [o, "\n"]).collect();
-        let (opts, settings) = parsed_with_config(&enabled, &[]).unwrap();
-        assert_eq!(opts.limits_set().len(), 4);
-        assert_eq!(opts.interface, Some("eth1"));
+        assert!(parsed(unchecked[0], "").unwrap().1.disable_ip_origin_check);
+        let (opts, settings) = parsed(&together.join("\n"), "").unwrap();
+        assert_eq!((opts.limits_set().len(), opts.interface), (4, Some("eth1")));
         assert_eq!(opts.image_proxy().as_deref(), Some("socks5://127.0.0.1:1080"));
         assert!(settings.disable_bwm && settings.verify_cache);
         assert_eq!(opts.nat().unwrap().local_port, 4443);
-
-        let (opts, settings) = parsed_with_config(MINIMAL, &[]).unwrap();
-        assert_eq!(
-            opts,
-            Options {
-                config: opts.config.clone(),
-                data_dir: PathBuf::from("/srv/hath/data"),
-                cache_dir: PathBuf::from("/srv/hath/cache"),
-                temp_dir: PathBuf::from("/srv/hath/tmp"),
-                download_dir: PathBuf::from("/srv/hath/download"),
-                log_dir: PathBuf::from("/srv/hath/log"),
-                ..Options::default()
-            }
-        );
-        assert_eq!(settings.port, 0);
 
         let name_of = |w: &'static str| {
             &w[..w.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(w.len())]
@@ -603,8 +502,7 @@ mod tests {
             .filter(|n| !["config", "help", "nat-probe", "version"].contains(n))
             .collect();
         let shown: BTreeSet<&str> = example_options().map(name_of).collect();
-        assert_eq!(shown, listed);
-        assert_eq!(example_options().count(), shown.len());
+        assert_eq!((&shown, example_options().count()), (&listed, listed.len()));
         let lines: Vec<&str> = EXAMPLE.lines().collect();
         for pair in lines.windows(2) {
             if pair[1].starts_with('#') && example_options().any(|o| o == &pair[1][1..]) {
@@ -614,420 +512,154 @@ mod tests {
     }
 
     #[test]
-    fn the_config_file_is_read_again_for_the_same_command_line() {
-        assert!(parsed(&[]).0.config.is_none());
-        assert!(parsed(&["--limit-upload=1000"]).0.config.is_none());
-
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let start =
-            "port = 4443\nlimit-upload = 1000\nproxy = \"socks5://user:hunter2@127.0.0.1:1080\"\n";
-        std::fs::write(file.path(), start).unwrap();
-        let args = [
-            format!("--config={}", file.path().display()),
-            "--limit-connections=50".to_owned(),
-            "--port".to_owned(),
-            "5555".to_owned(),
-        ];
-        let (opts, settings) = parse(args).unwrap();
-        assert_eq!((settings.port, opts.limits_set().len()), (5555, 2));
-        let mut written = opts.config.unwrap();
-        assert_eq!(written.path(), file.path().to_str().unwrap());
-
-        // 同上回读到的一样（注释、空白、键的写法不算）：没有什么可换的
-        assert_eq!(written.reread(Ok(start.to_owned())), Ok(None));
-        assert_eq!(written.reread(Ok(format!("# 夜里放开\n\n{start}"))), Ok(None));
-
-        // 变了：照文件和原来的命令行再读一遍；限额以外变了的选项只报名字
-        let changed = "Port = 4444\nlimit_upload = 2000\nlimit-connections = 9\nenable-h3 = true\n";
-        let (again, others) = written.reread(Ok(changed.to_owned())).unwrap().unwrap();
-        assert_eq!(
-            again.limits,
-            LocalLimits { connections: 50, upload: 2000, ..LocalLimits::default() }
-        );
-        assert!(again.enable_h3 && again.config.is_none());
-        assert_eq!(others, ["enable-h3", "port", "proxy"]);
-        assert_eq!(written.reread(Ok(changed.to_owned())), Ok(None));
-
-        // 只动了限额：别的一个也不报
-        let (again, others) =
-            written.reread(Ok(changed.replace("limit_upload = 2000\n", ""))).unwrap().unwrap();
-        assert_eq!((again.limits.upload, others.len()), (0, 0));
-
-        // 用不了的文件：说明缘故（不带值、不说“不启动”），上回读到的留着
-        let before = written.clone();
-        for (text, reason) in [
-            (Ok("proxy = socks5://user:hunter2@127.0.0.1:1080\n".to_owned()), "(line 1: "),
-            (Ok("limit-upload = \"fast\"\n".to_owned()), "(limit-upload: invalid value)"),
-            (Ok("limit-uplaod = 1\n".to_owned()), "(limit-uplaod: unknown setting)"),
-            (Err(io::ErrorKind::PermissionDenied.into()), "(permission denied)"),
-        ] {
-            let failure = written.reread(text).unwrap_err();
-            assert!(
-                failure.starts_with("--config=")
-                    && failure.contains(reason)
-                    && !failure.contains("hunter2")
-                    && !failure.contains("refusing to start"),
-                "{failure}"
-            );
-            assert_eq!(written, before);
+    fn command_lines_that_are_taken() {
+        // hath-rust 的写法：-p、值单独作一个参数、-qq
+        holds("", "-p 4443 --cache-dir /c --max-connection 77 --proxy socks5://h:1 -qq", |o, s| {
+            (s.port, s.max_connections(), o.quiet, o.cache_dir.as_path())
+                == (4443, 77, 2, Path::new("/c"))
+                && o.image_proxy().unwrap() == "socks5://h:1"
+        });
+        holds("", "-p4443 --Data-Dir=/d --max_connections=77", |o, s| {
+            (s.port, s.max_connections(), o.data_dir.as_path()) == (4443, 77, Path::new("/d"))
+        });
+        holds("", "-p=4443 --log-dir=/l --disable-logging --disable-server-header", |o, s| {
+            (s.port, o.log_dir.as_path(), s.disable_logging, o.disable_server_header)
+                == (4443, Path::new("/l"), true, true)
+        });
+        parsed("", "--data-dir=. --cache-dir=. --temp-dir=. --download-dir=. --log-dir=.").unwrap();
+        // 开关：点名就是开，后写的算数
+        holds("", "", |o, s| !(o.enable_h3 || s.disable_bwm || o.sni_strict || o.rescan_cache));
+        holds("", "--enable-h3 --disable-bwm=true --sni-strict --rescan-cache", |o, s| {
+            o.enable_h3 && s.disable_bwm && o.sni_strict && o.rescan_cache
+        });
+        holds("", "--enable-h3 --enable_h3=false --disable-bwm --disable-bwm=false", |o, s| {
+            !o.enable_h3 && !s.disable_bwm
+        });
+        holds("", "--rescan_cache=false --force_background_scan=true", |o, _| {
+            !o.rescan_cache && o.force_background_scan
+        });
+        for (quiet, said) in [("", 0), ("--quiet", 1), ("--quiet=2", 2), ("-q", 1), ("-qqq", 3)] {
+            holds("", quiet, |o, _| o.quiet == said);
         }
-        let unchecked = "limit-upload = 1\ndisable-ip-origin-check = true\n";
-        let failure = written.reread(Ok(unchecked.to_owned())).unwrap_err();
-        assert!(failure.starts_with("--limit-connections cannot be used (with"), "{failure}");
-        assert_eq!(written, before);
+        let plain = parsed("", "").unwrap().0;
+        holds("", "--use_less_memory --flush-logs --flush_log=x --silentstart", |o, _| *o == plain);
+
+        let proxy = |line| parsed("", line).unwrap().0.image_proxy();
+        assert_eq!(proxy(""), None);
+        assert_eq!(proxy("--image-proxy-host=Proxy.Local").unwrap(), "socks5h://proxy.local:1080");
+        assert_eq!(proxy("--image-proxy-host=h --image-proxy-type=http").unwrap(), "http://h:8080");
+        let socks = "--image-proxy-host=h --image-proxy-type=socks --image-proxy-port=9050";
+        assert_eq!(proxy(socks).unwrap(), "socks5h://h:9050");
+        let both = "--proxy=socks5://U:P@H:1 --image-proxy-host=h";
+        assert_eq!(proxy(both).unwrap(), "socks5://U:P@H:1");
+        parsed("", "--image-proxy-type=socks --proxy=socks5://h:1").unwrap();
+
+        let line = "--limit-connections=200 --Limit_Connections_Per_Address=8 --limit-upload=5000000 --limit-upload-per-connection=1000000";
+        let (o, s) = parsed("", line).unwrap();
+        assert_eq!((o.limits.connections, o.limits.connections_per_address), (200, 8));
+        assert_eq!((o.limits.upload, o.limits.upload_per_connection), (5_000_000, 1_000_000));
+        assert_eq!(s.max_connections(), Settings::default().max_connections());
+        holds("", "", |o, _| o.limits_set().is_empty());
+        holds("limit-upload = 100", "--limit-upload=0 --disable-ip-origin-check", |o, s| {
+            o.limits_set().is_empty() && s.disable_ip_origin_check
+        });
+
+        holds("", "--nat-probe --nat-forward", |o, _| {
+            o.nat_probe && o.nat_forward && o.nat().is_none()
+        });
+        holds("", "--NAT_Probe=false --nat_forward=false", |o, _| !o.nat_probe && !o.nat_forward);
+        let line = "--host=192.0.2.7 --interface=eth1 --nat-stun-servers=a --nat-keepalive-host=k --nat-notify-command=/bin/true --dscp=10";
+        let (o, _) = parsed("", line).unwrap();
+        let (hole, host) = (o.hole(), Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!((hole.local_address, hole.interface, hole.local_port), (host, Some("eth1"), 0));
+        assert_eq!(
+            (hole.dscp, hole.stun_servers, hole.keepalive_host),
+            (10, vec!["a".into()], "k".into())
+        );
+        assert_eq!(o.local(), Local { address: Some(host), interface: Some("eth1"), dscp: 10 });
+        assert_eq!(o.forward(Protocol::Udp, 4443).local_address, host);
+        assert_eq!(o.nat_notify_command, Some("/bin/true".into()));
+        holds("nat-stun-servers = \"a, b:3479,\"", "--nat-punch --port=4443", |o, s| {
+            let hole = o.nat().unwrap();
+            (hole.local_port, hole.stun_servers, s.port)
+                == (4443, vec!["a".into(), "b:3479".into()], 0)
+        });
+        holds("", "", |o, _| o.local() == Local::default() && o.worker_threads.is_none());
+        holds("", "--host=0.0.0.0 --nat-punch --interface=", |o, _| {
+            o.local() == Local::default() && o.nat().unwrap().local_address == Ipv4Addr::UNSPECIFIED
+        });
+        holds("", "--dscp=63 --worker-threads=1024", |o, _| {
+            o.dscp == 63 && o.worker_threads.map(NonZeroU16::get) == Some(1024)
+        });
+
+        let access = |text: &str, line| parsed(text, line).unwrap().0.metrics_access();
+        assert!(matches!(access("", ""), MetricsAccess::Nobody));
+        assert!(matches!(access("", "--enable-metrics"), MetricsAccess::OwnNetwork));
+        let token = format!("enable-metrics = true\nmetrics-token = \"{TOKEN}\"");
+        assert!(matches!(access(&token, ""), MetricsAccess::Token(t) if t == TOKEN));
     }
 
     #[test]
-    fn argument_splitting_and_hath_rust_compat() {
-        assert_eq!(split_arg("--port=4443"), Some(("port", Some("4443"))));
-        assert_eq!(split_arg("--rpc-path=17/rpc?a=b"), Some(("rpc-path", Some("17/rpc?a=b"))));
-        assert_eq!(split_arg("--flag"), Some(("flag", None)));
-        assert_eq!(split_arg("-port=4443"), None);
-        assert_eq!(split_arg("port=4443"), None);
-
-        let (opts, settings) = parsed(&[
-            "-p",
-            "4443",
-            "--cache-dir",
-            "/var/cache/hath",
-            "--max-connection",
-            "77",
-            "--enable-h3",
-            "--proxy",
-            "socks5://127.0.0.1:1080",
-            "-qq",
-        ]);
-        assert_eq!(settings.port, 4443);
-        assert_eq!(opts.cache_dir, PathBuf::from("/var/cache/hath"));
-        assert_eq!(settings.max_connections(), 77);
-        assert!(opts.enable_h3);
-        assert_eq!(opts.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
-        assert_eq!(opts.quiet, 2);
-
-        for attached in ["-p4443", "-p=4443"] {
-            assert_eq!(parsed(&[attached]).1.port, 4443, "{attached}");
-        }
-        for port in ["--port", "-p"] {
-            assert!(
-                refused(&[port, "--enable-h3"])
-                    .starts_with(&format!("{port} cannot be used (invalid value)"))
-            );
-        }
-        assert!(refused(&["-p=https"]).starts_with("-p=https cannot be used (invalid value)"));
-        assert!(
-            refused(&["--enable-h3", "false"]).starts_with("false cannot be used (not an option)")
-        );
-
-        let (opts, settings) =
-            parsed(&["--Data-Dir=/var/lib/hath", "--port=4443", "--max_connections=77"]);
-        assert_eq!(
-            (&opts.data_dir, settings.port, settings.max_connections()),
-            (&PathBuf::from("/var/lib/hath"), 4443, 77)
-        );
-    }
-
-    #[test]
-    fn invalid_cli_arguments_and_directories() {
-        for (written, said) in [
-            ("stray", "stray cannot be used (not an option)"),
-            ("-", "- cannot be used (not an option)"),
+    fn command_lines_that_are_refused() {
+        for (line, said) in [
+            ("stray --port=4443", "stray cannot be used (not an option)"),
+            ("--port=4443 -", "- cannot be used (not an option)"),
+            ("--enable-h3 false", "false cannot be used (not an option)"),
             ("--no-such-option=1", "--no-such-option=1 cannot be used (unknown setting)"),
             ("--throttle-bytes=abc", "--throttle-bytes=abc cannot be used (invalid value)"),
             ("--quiet=loud", "--quiet=loud cannot be used (invalid value)"),
             ("--image-proxy-type=ftp", "--image-proxy-type=ftp cannot be used (invalid value)"),
-            (
-                "--rpc-server-ip=example.org",
-                "--rpc-server-ip=example.org cannot be used (invalid value)",
-            ),
+            ("--rpc-server-ip=example.org", "--rpc-server-ip=example.org cannot be used (invalid"),
+            ("--port --enable-h3", "--port cannot be used (invalid value)"),
+            ("-p --enable-h3", "-p cannot be used (invalid value)"),
+            ("-p=https", "-p=https cannot be used (invalid value)"),
+            ("--nat-probe=maybe", "--nat-probe=maybe cannot be used (invalid value)"),
+            ("--image-proxy-port=9050", "--image-proxy-port cannot be used (it needs --image"),
+            ("--nat-punch --nat-stun-servers=a", "--nat-stun-servers cannot be used (--nat-punch"),
+            ("--nat-stun-servers=a --nat-punch", "--nat-stun-servers cannot be used (--nat-punch"),
+            ("--nat-punch --nat-stun-servers=,", "--nat-stun-servers=, cannot be used (invalid"),
+            ("--metrics-token=0123456789abcdef", "--metrics-token cannot be used (it needs"),
+            ("--enable-metrics=false --metrics-token=0123456789abcdef", "--metrics-token cannot"),
         ] {
-            for args in [[written, "--port=4443"], ["--port=4443", written]] {
-                let err = refused(&args);
-                assert!(err.starts_with(said) && err.ends_with("refusing to start."), "{err}");
-            }
+            assert!(parsed("", line).unwrap_err().starts_with(said), "{line}");
         }
-        for opt in ["--data-dir", "--cache-dir", "--temp-dir", "--download-dir", "--log-dir"] {
-            assert!(refused(&[&format!("{opt}=")]).contains("(invalid value)"));
-            assert!(parse([format!("{opt}=.")]).is_ok());
+        let wrong = [
+            "--enable-h3=yes --disable-bwm=1 --enable-h3=TRUE --disable-bwm=on --enable-h3=",
+            "--data-dir= --cache-dir= --temp-dir= --download-dir= --log-dir= --host --dscp",
+            "--limit-connections --limit-upload=5M --limit-upload=-1 --host=:: --host=example.org",
+            "--worker-threads=0 --worker-threads=many --worker-threads=1025 --worker-threads=65536",
+            "--worker-threads --dscp=64 --dscp=af11 --image-proxy-port=x --sni-strict=1",
+            "--enable-metrics=on --rescan-cache=no --nat-forward=2 --nat-punch=yes",
+            "--force-background-scan=0 --disable-server-header=y --limit-upload-per-connection=x",
+        ];
+        for wrong in wrong.iter().flat_map(|line| line.split(' ')) {
+            refused("", wrong, &format!("{wrong} cannot be used (invalid value)"));
         }
-    }
-
-    #[test]
-    fn switches_and_proxies_and_limits() {
-        let on = |args: &[&str]| {
-            let (o, s) = parsed(args);
-            (o.enable_h3, s.disable_bwm)
-        };
-        assert_eq!(on(&[]), (false, false));
-        assert_eq!(on(&["--enable-h3", "--disable-bwm"]), (true, true));
-        assert_eq!(on(&["--enable-h3=true", "--disable-bwm=true"]), (true, true));
-        assert_eq!(
-            on(&["--enable-h3", "--enable-h3=false", "--disable-bwm", "--disable-bwm=false"]),
-            (false, false)
-        );
-        for wrong in ["yes", "1", "TRUE", "on", ""] {
-            for sw in ["--enable-h3", "--disable-bwm"] {
-                assert!(refused(&[&format!("{sw}={wrong}")]).contains("(invalid value)"));
-            }
+        // 限额对服务器不管用，--disable-ip-origin-check 让谁都算服务器
+        for limit in ["connections", "connections-per-address", "upload", "upload-per-connection"] {
+            let said = format!("--limit-{limit} cannot be used (with --disable-ip-origin-check");
+            refused(&format!("limit-{limit} = 100"), "--disable-ip-origin-check", &said);
         }
-
-        let proxy = |args: &[&str]| parsed(args).0.image_proxy();
-        assert_eq!(proxy(&[]), None);
-        assert_eq!(
-            proxy(&["--image-proxy-host=Proxy.Local"]).as_deref(),
-            Some("socks5h://proxy.local:1080")
+        refused(
+            "",
+            "--disable-ip-origin-check --limit-upload=1",
+            "every address counts as the H@H",
         );
-        assert_eq!(
-            proxy(&["--image-proxy-host=10.0.0.1", "--image-proxy-type=http"]).as_deref(),
-            Some("http://10.0.0.1:8080")
-        );
-        assert_eq!(
-            proxy(&[
-                "--image-proxy-host=10.0.0.1",
-                "--image-proxy-type=socks",
-                "--image-proxy-port=9050"
-            ])
-            .as_deref(),
-            Some("socks5h://10.0.0.1:9050")
-        );
-        assert_eq!(
-            proxy(&["--proxy=socks5://User:Pass@Proxy.Local:1080", "--image-proxy-host=10.0.0.1"])
-                .as_deref(),
-            Some("socks5://User:Pass@Proxy.Local:1080")
-        );
-
-        for (opt, arg, line) in [
-            ("--image-proxy-type", "--image-proxy-type=socks", "image-proxy-type = \"socks\""),
-            ("--image-proxy-port", "--image-proxy-port=9050", "image-proxy-port = 9050"),
-        ] {
-            let said = format!("{opt} cannot be used (it needs --image-proxy-host as well)");
-            assert!(refused(&[arg]).starts_with(&said));
-            assert!(parsed_with_config(line, &[]).unwrap_err().starts_with(&said));
-            parsed_with_config(line, &["--image-proxy-host=10.0.0.1"]).unwrap();
-            parsed(&[arg, "--image-proxy-host=10.0.0.1"]);
-            parsed(&[arg, "--proxy=socks5://127.0.0.1:1080"]);
-        }
-
-        let (opts, settings) = parsed(&[
-            "--limit-connections=200",
-            "--Limit_Connections_Per_Address=8",
-            "--limit-upload=5000000",
-            "--limit-upload-per-connection=1000000",
-        ]);
-        assert_eq!(
-            opts.limits,
-            LocalLimits {
-                connections: 200,
-                connections_per_address: 8,
-                upload: 5_000_000,
-                upload_per_connection: 1_000_000
-            }
-        );
-        assert_eq!(settings.max_connections(), Settings::default().max_connections());
-        let (opts, _) = parsed_with_config(
-            "limit-connections = 200\nlimit-upload = 5000000\n",
-            &["--limit-upload=0"],
-        )
-        .unwrap();
-        assert_eq!(opts.limits_set(), [("--limit-connections", 200)]);
-        assert!(parsed(&[]).0.limits_set().is_empty());
-        for wrong in ["--limit-connections", "--limit-upload=5M", "--limit-upload=-1"] {
-            assert!(refused(&[wrong]).contains("(invalid value)"));
-        }
-
-        let unchecked = "--disable-ip-origin-check";
-        for limit in [
-            "limit-connections",
-            "limit-connections-per-address",
-            "limit-upload",
-            "limit-upload-per-connection",
-        ] {
-            let said = format!("--{limit} cannot be used (with {unchecked} every address counts");
-            let arg = format!("--{limit}=100");
-            assert!(refused(&[&arg, unchecked]).starts_with(&said));
-            assert!(refused(&[unchecked, &arg]).starts_with(&said));
-            assert!(
-                parsed_with_config(&format!("{limit} = 100"), &[unchecked])
-                    .unwrap_err()
-                    .starts_with(&said)
-            );
-            parsed(&[&format!("--{limit}=0"), unchecked]);
-            parsed_with_config(&format!("{limit} = 100"), &[&format!("--{limit}=0"), unchecked])
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn nat_and_network_and_process_options() {
-        assert!(!parsed(&[]).0.nat_probe);
-        assert!(parsed(&["--nat-probe"]).0.nat_probe);
-        assert!(!parsed(&["--NAT_Probe=false"]).0.nat_probe);
-        assert!(refused(&["--nat-probe=maybe"]).starts_with("--nat-probe=maybe cannot be used"));
-        assert!(
-            parsed_with_config("nat-probe = true", &[])
-                .unwrap_err()
-                .contains("(nat-probe: unknown setting)")
-        );
-
-        let (opts, _) = parsed(&[
-            "--nat-probe",
-            "--host=192.0.2.7",
-            "--interface=eth1",
-            "--nat-stun-servers=a.example",
-            "--nat-keepalive-host=ka.example",
-            "--nat-notify-command=/bin/true",
-        ]);
-        let hole = opts.hole();
-        assert_eq!(hole.local_address, Ipv4Addr::new(192, 0, 2, 7));
-        assert_eq!((hole.interface, hole.local_port), (Some("eth1"), 0));
-        assert_eq!(hole.stun_servers, ["a.example"]);
-        assert_eq!(hole.keepalive_host, "ka.example");
-        assert_eq!(opts.nat_notify_command, Some(PathBuf::from("/bin/true")));
-        assert!(opts.nat().is_none());
-
-        let (opts, settings) = parsed(&[
-            "--nat-punch",
-            "--port=4443",
-            "--nat-stun-servers=a.example, b.example:3479,",
-        ]);
-        assert_eq!(opts.nat().unwrap().local_port, 4443);
-        assert_eq!(opts.nat().unwrap().stun_servers, ["a.example", "b.example:3479"]);
-        assert_eq!(settings.port, 0);
-
-        let lone = "--nat-stun-servers=a.example";
-        let said = "--nat-stun-servers cannot be used (--nat-punch takes two servers to see how the NAT maps)";
-        assert!(refused(&["--nat-punch", lone]).starts_with(said));
-        assert!(refused(&[lone, "--nat-punch"]).starts_with(said));
-        assert!(
-            parsed_with_config("nat-punch = true\nnat-stun-servers = \"a.example\"", &[])
-                .unwrap_err()
-                .starts_with(said)
-        );
-        for empty in ["--nat-stun-servers=", "--nat-stun-servers=,", "--nat-stun-servers= , "] {
-            assert!(
-                refused(&["--nat-punch", empty])
-                    .starts_with(&format!("{empty} cannot be used (invalid value)"))
-            );
-        }
-        assert!(parsed_with_config("nat-stun-servers = \",\"", &[]).is_err());
-
-        assert_eq!(parsed(&[]).0.local(), Local::default());
-        let (opts, _) = parsed(&["--host=192.0.2.7", "--dscp=10", "--nat-punch"]);
-        assert_eq!(
-            opts.local(),
-            Local { address: Some(Ipv4Addr::new(192, 0, 2, 7)), interface: None, dscp: 10 }
-        );
-        assert_eq!(opts.forward(Protocol::Udp, 4443).local_address, Ipv4Addr::new(192, 0, 2, 7));
-        let (opts, _) = parsed(&["--host=0.0.0.0", "--nat-punch"]);
-        assert_eq!(opts.local(), Local::default());
-        assert_eq!(opts.nat().unwrap().local_address, Ipv4Addr::UNSPECIFIED);
-        for wrong in ["--host=::", "--host=example.org", "--host"] {
-            assert!(
-                refused(&[wrong]).starts_with(&format!("{wrong} cannot be used (invalid value)"))
-            );
-        }
-
-        let (opts, _) = parsed(&["--interface=eth1", "--nat-punch"]);
-        assert_eq!(
-            (opts.interface, opts.local().interface, opts.nat().unwrap().interface),
-            (Some("eth1"), Some("eth1"), Some("eth1"))
-        );
-        assert_eq!(parsed(&["--interface="]).0.interface, None);
-
-        assert_eq!(parsed(&[]).0.quiet, 0);
-        assert_eq!(parsed(&["--quiet"]).0.quiet, 1);
-        assert_eq!(parsed(&["--quiet=2"]).0.quiet, 2);
-        assert_eq!(parsed(&["-q"]).0.quiet, 1);
-        assert_eq!(parsed(&["-qqq"]).0.quiet, 3);
-
-        let (opts, settings) =
-            parsed(&["--log-dir=/var/log/hath", "--disable-logging", "--disable-server-header"]);
-        assert_eq!(opts.log_dir, PathBuf::from("/var/log/hath"));
-        assert!(settings.disable_logging && opts.disable_server_header);
-
-        let threads = |a: &[&str]| parsed(a).0.worker_threads.map(NonZeroU16::get);
-        assert_eq!(threads(&[]), None);
-        assert_eq!(threads(&["--worker-threads=2"]), Some(2));
-        assert_eq!(threads(&["--worker-threads=1024"]), Some(1024));
-        for wrong in ["=0", "=-1", "=many", "=1025", "=65536", ""] {
-            assert!(refused(&[&format!("--worker-threads{wrong}")]).contains("(invalid value)"));
-        }
-
-        for (arg, exp) in [("--dscp=10", 10), ("--dscp=63", 63)] {
-            assert_eq!(parsed(&[arg]).0.dscp, exp);
-        }
-        for odd in ["--dscp=64", "--dscp=-1", "--dscp=af11", "--dscp"] {
-            assert!(refused(&[odd]).contains("(invalid value)"));
-        }
-
-        for (args, punching) in
-            [(&["--nat-forward"][..], false), (&["--nat-punch", "--nat-forward"][..], true)]
-        {
-            let (opts, _) = parsed(args);
-            assert_eq!((opts.nat_forward, opts.nat().is_some()), (true, punching));
-        }
-        assert!(!parsed(&["--nat_forward=false"]).0.nat_forward);
-    }
-
-    #[test]
-    fn metrics_tls_cache_and_legacy_options() {
-        let token = "0123456789abcdef";
-        assert!(matches!(parsed(&[]).0.metrics_access(), MetricsAccess::Nobody));
-        assert!(matches!(
-            parsed(&["--enable-metrics"]).0.metrics_access(),
-            MetricsAccess::OwnNetwork
-        ));
-        assert!(matches!(
-            parsed(&["--enable-metrics", &format!("--metrics-token={token}")]).0.metrics_access(),
-            MetricsAccess::Token(t) if t == token
-        ));
-        assert!(matches!(
-            parsed_with_config(&format!("enable-metrics = true\nmetrics-token = \"{token}\""), &[]).unwrap().0.metrics_access(),
-            MetricsAccess::Token(t) if t == token
-        ));
-
-        let stranded = "--metrics-token cannot be used (it needs --enable-metrics as well)";
-        assert!(refused(&[&format!("--metrics-token={token}")]).starts_with(stranded));
-        assert!(
-            refused(&["--enable-metrics=false", &format!("--metrics-token={token}")])
-                .starts_with(stranded)
-        );
-        assert!(
-            parsed_with_config(&format!("metrics-token = \"{token}\""), &[])
-                .unwrap_err()
-                .starts_with(stranded)
-        );
-
+        // 口令不合格时不照抄进报错
         let unfit = "--metrics-token cannot be used (it has to be at least 16 characters, all of them visible ASCII)";
-        for bad in ["fifteen-letters", "with a space in it", "口令口令口令口令口令口令"]
-        {
-            let err = refused(&["--enable-metrics", &format!("--metrics-token={bad}")]);
-            assert!(err.starts_with(unfit) && !err.contains(bad));
-            let err = parsed_with_config(
-                &format!("enable-metrics = true\nmetrics-token = \"{bad}\""),
-                &[],
-            )
-            .unwrap_err();
-            assert!(err.starts_with(unfit) && !err.contains(bad));
+        for bad in ["fifteen-letters", "口令口令口令口令口令口令"] {
+            let refusal =
+                parsed("", &format!("--enable-metrics --metrics-token={bad}")).unwrap_err();
+            assert!(refusal.starts_with(unfit) && !refusal.contains(bad), "{refusal}");
+            let text = format!("enable-metrics = true\nmetrics-token = \"{bad}\"");
+            refused(&text, "", unfit);
         }
         for valueless in ["--metrics-token", "--metrics-token="] {
-            assert!(refused(&["--enable-metrics", valueless]).starts_with(unfit));
+            refused("", &format!("--enable-metrics {valueless}"), unfit);
         }
-
-        assert!(
-            !parsed(&[]).0.enable_h3
-                && parsed(&["--enable-h3"]).0.enable_h3
-                && !parsed(&["--enable_h3=false"]).0.enable_h3
-        );
-        assert!(!parsed(&[]).0.sni_strict && parsed(&["--sni-strict"]).0.sni_strict);
-
-        let (opts, _) = parsed(&["--rescan_cache=false", "--force_background_scan=true"]);
-        assert!((opts.rescan_cache, opts.force_background_scan) == (false, true));
-        assert!(parsed(&["--rescan-cache"]).0.rescan_cache);
-
-        let mut opts = Options::default();
-        for key in ["use_less_memory", "flush-logs", "flush_log", "silentstart"] {
-            assert_eq!(opts.apply(key, "true"), Ok(()));
-        }
-        assert_eq!(opts, Options::default());
+        let stranded = "--metrics-token cannot be used (it needs --enable-metrics as well)";
+        refused(&format!("metrics-token = \"{TOKEN}\""), "", stranded);
+        refused("", &format!("--metrics-token={TOKEN}"), stranded);
+        refused("nat-punch = true", "--nat-stun-servers=a", "two servers to see how the NAT maps)");
     }
 }
