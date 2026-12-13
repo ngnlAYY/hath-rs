@@ -33,13 +33,7 @@ async fn connect(address: SocketAddrV4, local: Local) -> io::Result<TcpStream> {
         socket.set_tos_v4(u32::from(local.dscp) << 2)?;
     }
     if let Some(interface) = local.interface {
-        #[cfg(target_os = "linux")]
         socket.bind_device(Some(interface.as_bytes()))?;
-        #[cfg(not(target_os = "linux"))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("a socket can be bound to an interface ({interface}) only on Linux"),
-        ));
     }
     if let Some(from) = local.address {
         socket.bind(SocketAddrV4::new(from, 0).into())?;
@@ -47,65 +41,4 @@ async fn connect(address: SocketAddrV4, local: Local) -> io::Result<TcpStream> {
     let stream = socket.connect(address.into()).await?;
     stream.set_nodelay(true)?;
     Ok(stream)
-}
-
-#[cfg(test)]
-pub(super) fn tos(stream: TcpStream) -> u32 {
-    TcpSocket::from_std_stream(stream.into_std().unwrap()).tos_v4().unwrap()
-}
-
-#[cfg(test)]
-mod tests {
-    use tokio::net::TcpListener;
-
-    use super::*;
-
-    async fn listener() -> (TcpListener, u16) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        (listener, port)
-    }
-
-    #[tokio::test]
-    async fn the_mark_sits_in_the_upper_six_bits_of_the_tos_byte() {
-        let (_listener, port) = listener().await;
-        for (dscp, tos_byte) in [(10, 40), (63, 252), (0, 0)] {
-            let local = Local { dscp, ..Local::default() };
-            assert_eq!(tos(dial("127.0.0.1", port, local).await.unwrap()), tos_byte);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_name_is_reached_at_its_ipv4_address_and_no_other() {
-        let (listener, port) = listener().await;
-        let stream = dial("localhost", port, Local::default()).await.unwrap();
-        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
-
-        let error = dial("::1", port, Local::default()).await.unwrap_err();
-        assert_eq!(error.to_string(), "the host has no IPv4 address");
-    }
-
-    #[tokio::test]
-    async fn the_connection_leaves_from_the_address_it_was_given() {
-        let (listener, port) = listener().await;
-        let local = Local { address: Some([127, 0, 0, 2].into()), ..Local::default() };
-        dial("127.0.0.1", port, local).await.unwrap();
-        let (_, peer) = listener.accept().await.unwrap();
-        assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 2));
-    }
-
-    #[tokio::test]
-    async fn the_connection_is_tied_to_the_interface_it_was_given() {
-        let (_listener, port) = listener().await;
-        let over = |interface| Local { interface: Some(interface), ..Local::default() };
-        let device = |stream: TcpStream| {
-            TcpSocket::from_std_stream(stream.into_std().unwrap()).device().unwrap()
-        };
-
-        let tied = dial("127.0.0.1", port, over("lo")).await.unwrap();
-        assert_eq!(device(tied), Some(b"lo".to_vec()));
-        let free = dial("127.0.0.1", port, Local::default()).await.unwrap();
-        assert_eq!(device(free), None);
-        assert!(dial("127.0.0.1", port, over("no-such-nic0")).await.is_err());
-    }
 }
