@@ -6,7 +6,9 @@ Usage: hath-rs [--option=value]...
   --config=FILE              Read options from the TOML file FILE first, written
                              there without the leading --, as in port = 4443,
                              enable-h3 = true or cache-dir = \"/srv/hath/cache\".
-                             Options on the command line take precedence
+                             Options on the command line take precedence. The
+                             --limit options in FILE can be changed while the
+                             client runs, see below
 
 Directories:
   --data-dir=DIR             Holds client_login (default: data)
@@ -177,6 +179,15 @@ both. 0, the default, is no limit. The H@H server and the local network are not
 limited. Over HTTP/3 each request counts as a connection. With
 --disable-ip-origin-check every address counts as the H@H server, so the client
 does not start when a limit is given along with it.
+
+The --limit options written in FILE can be changed while the client runs,
+without a restart: the client reads FILE again every few seconds and goes by
+the --limit options it finds there, taking one that is no longer there as 0. A
+limit given on the command line stays as it is. A new limit on connections
+turns away those that come after it and lets those being served finish; a new
+limit on speed holds for responses on their way as well. Every other option is
+read at startup only. While FILE cannot be read, or has something wrong in it,
+the limits stay as they are.
 
 An option that is not known, or a value that its option cannot take, keeps the
 client from starting, on the command line as well as in FILE. Switches take

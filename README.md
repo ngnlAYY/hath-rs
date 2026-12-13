@@ -2,7 +2,7 @@
 
 [Hentai@Home](https://e-hentai.org/hentaiathome.php) 客户端的 Rust 重写，兼容官方 Java 客户端 1.6.6（Build 181）协议、CLI 参数（`--key=value` 与 hath-rust 短参数）、缓存布局、`client_login` 及日志命名；仅支持 IPv4（Linux `x86_64` / `aarch64` / `armv7` / `riscv64`）。
 
-在官方功能之外额外支持：条件请求与范围请求、HTTP/3（实验性）、X25519MLKEM768 后量子密钥交换与证书压缩、Prometheus `/metrics`、免中转 NAT 穿透（TCP 打洞、NAT-PMP、UPnP 及设置页端口自动更新）、本地连接/带宽限额、TOML 配置、`--interface` 绑定与 DSCP 标记。
+在官方功能之外额外支持：条件请求与范围请求、HTTP/3（实验性）、X25519MLKEM768 后量子密钥交换与证书压缩、Prometheus `/metrics`、免中转 NAT 穿透（TCP 打洞、NAT-PMP、UPnP 及设置页端口自动更新）、本地连接/带宽限额（写在配置文件里的可在运行中调整，无须重启）、TOML 配置、`--interface` 绑定与 DSCP 标记。
 
 ## 文档索引
 

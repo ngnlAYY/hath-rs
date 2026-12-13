@@ -6,6 +6,7 @@ mod config;
 mod descriptors;
 mod handshake;
 pub(crate) mod help;
+mod limits;
 mod listener;
 mod login;
 mod nat;
@@ -37,6 +38,7 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use self::cli::Options;
+use self::limits::Follower;
 use self::nat::Mapping;
 use self::signals::exit_requested;
 use self::site::Site;
@@ -263,11 +265,18 @@ impl Client {
             };
             info!("Metrics endpoint enabled at '/metrics' for {readers}");
         }
-        let limits = options.limits_set();
-        if !limits.is_empty() {
-            let limits: Vec<_> =
-                limits.iter().map(|(name, limit)| format!("{name}={limit}")).collect();
-            info!("Limits of this machine's own, besides the server's: {}", limits.join(", "));
+        let limited = options.limits_set();
+        if !limited.is_empty() {
+            info!(
+                "Limits of this machine's own, besides the server's: {}",
+                limits::listed(&limited)
+            );
+        }
+        if let Some(written) = &options.config {
+            info!(
+                "The --limit options in {} are followed while the client runs: change them there and they apply within seconds, without a restart.",
+                written.path()
+            );
         }
         if let Some(mapping) = &mapping {
             mapping.check()?;
@@ -380,6 +389,17 @@ impl Client {
             reason = scanned => reason,
             reason = self.listening_lost() => reason,
             never = Box::pin(self.download_galleries()) => match never {},
+            never = self.follow_limits() => match never {},
+        }
+    }
+
+    async fn follow_limits(&self) -> Infallible {
+        match &self.options.config {
+            Some(written) => {
+                let follower = Follower::new(written.clone(), self.options.limits);
+                follower.run(|limits| self.server.limit(limits)).await
+            }
+            None => std::future::pending().await,
         }
     }
 
@@ -479,7 +499,12 @@ mod tests {
         opts.enable_h3 = true;
         opts.enable_metrics = true;
         opts.metrics_token = Some("0123456789abcdef".to_owned());
-        opts.limits.connections = 10;
+        // 启动时读到的配置文件，之后改了：转入正常运行时跟上
+        let config = dir.path().join("hath-rs.toml");
+        std::fs::write(&config, "limit-connections = 10\n").unwrap();
+        let written = cli::parse([format!("--config={}", config.display())]).unwrap().0;
+        (opts.config, opts.limits) = (written.config, written.limits);
+        std::fs::write(&config, "limit-connections = 20\nlimit-upload = 1000000\n").unwrap();
         std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
             .unwrap();
 

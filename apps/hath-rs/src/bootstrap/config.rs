@@ -8,7 +8,7 @@ pub(super) fn read(path: &str) -> Result<Vec<(String, String)>, String> {
     parse(&fs::read_to_string(path).map_err(|error| error.to_string())?)
 }
 
-fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
+pub(super) fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
     let table: Table = text.parse().map_err(|error: toml::de::Error| {
         // Report only line number and message without quoting values (which may contain proxy passwords).
         let before = error.span().and_then(|span| text.get(..span.start)).unwrap_or_default();

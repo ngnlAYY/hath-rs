@@ -1,5 +1,7 @@
 //! CLI and TOML option parsing (--key=value, --flag == --flag=true).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::mem;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
@@ -33,8 +35,58 @@ enum ProxyKind {
     Http,
 }
 
+/// The config file as it was last read, and the command line it was read for: what it takes to
+/// read the options again when the file changes while the client runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Written {
+    path: String,
+    args: Vec<String>,
+    entries: Vec<(String, String)>,
+}
+
+impl Written {
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Takes what the file holds now. When that is what it held when it was last read, the
+    /// answer is `None`; otherwise it is the options as they come out of the file and the command
+    /// line now, and the names of the options other than the limits that the file changed.
+    /// A file that cannot be used is an error, and what was last read stays.
+    pub(super) fn reread(
+        &mut self,
+        text: io::Result<String>,
+    ) -> Result<Option<(Options, Vec<String>)>, String> {
+        let flag = format!("--config={}", self.path);
+        let entries = text
+            .map_err(|error| error.to_string())
+            .and_then(|text| config::parse(&text))
+            .map_err(|reason| refusal(&flag, &reason))?;
+        if entries == self.entries {
+            return Ok(None);
+        }
+        let (options, _) = read(&self.args, Some((&flag, &entries)))?;
+        let others = changed_besides_limits(&self.entries, &entries);
+        self.entries = entries;
+        Ok(Some((options, others)))
+    }
+}
+
+fn changed_besides_limits(old: &[(String, String)], new: &[(String, String)]) -> Vec<String> {
+    let by_key = |entries: &[(String, String)]| -> BTreeMap<String, String> {
+        entries.iter().map(|(key, value)| (setting_key(key), value.clone())).collect()
+    };
+    let (old, new) = (by_key(old), by_key(new));
+    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter(|key| !key.starts_with("limit_") && old.get(*key) != new.get(*key))
+        .map(|key| key.replace('_', "-"))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Options {
+    pub config: Option<Written>,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub temp_dir: PathBuf,
@@ -69,6 +121,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            config: None,
             data_dir: PathBuf::from("data"),
             cache_dir: PathBuf::from("cache"),
             temp_dir: PathBuf::from("tmp"),
@@ -304,28 +357,43 @@ fn apply(
     }
 }
 
-fn apply_config(path: &str, options: &mut Options, settings: &mut Settings) -> Result<(), String> {
-    for (key, value) in config::read(path)? {
-        apply(options, settings, &key, &value).map_err(|error| format!("{key}: {error}"))?;
-    }
-    Ok(())
-}
-
 fn refusal(written: &str, reason: &str) -> String {
-    format!("{written} cannot be used ({reason}); refusing to start.")
+    format!("{written} cannot be used ({reason})")
 }
 
 pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, Settings), String> {
     let args: Vec<String> = args.into_iter().collect();
+    parse_with_config(args).map_err(|refusal| format!("{refusal}; refusing to start."))
+}
+
+fn parse_with_config(args: Vec<String>) -> Result<(Options, Settings), String> {
+    let Some(path) = config_path(&args).map(str::to_owned) else {
+        return read(&args, None);
+    };
+    let flag = format!("--config={path}");
+    let entries = config::read(&path).map_err(|reason| refusal(&flag, &reason))?;
+    let (mut options, settings) = read(&args, Some((&flag, &entries)))?;
+    options.config = Some(Written { path, args, entries });
+    Ok((options, settings))
+}
+
+/// Options as they come out of the config file's entries (`config`, with the flag that named
+/// the file) and then the command line, which takes precedence.
+fn read(
+    args: &[String],
+    config: Option<(&str, &[(String, String)])>,
+) -> Result<(Options, Settings), String> {
     let mut options = Options::default();
     let mut settings = Settings::default();
-    if let Some(path) = config_path(&args) {
-        apply_config(path, &mut options, &mut settings)
-            .map_err(|reason| refusal(&format!("--config={path}"), &reason))?;
+    if let Some((flag, entries)) = config {
+        for (key, value) in entries {
+            apply(&mut options, &mut settings, key, value)
+                .map_err(|error| refusal(flag, &format!("{key}: {error}")))?;
+        }
     }
     // Preserve config-file port unless overridden by CLI.
     let configured_port = mem::take(&mut settings.port);
-    let mut args = args.into_iter().peekable();
+    let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
         if let Some(quiet) = arg.strip_prefix('-').filter(|rest| rest.bytes().all(|q| q == b'q'))
             && !quiet.is_empty()
@@ -336,10 +404,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
         let split = match arg.strip_prefix("-p") {
             Some("") => Some(("port", None)),
             Some(port) => Some(("port", Some(port.strip_prefix('=').unwrap_or(port)))),
-            None => split_arg(&arg),
+            None => split_arg(arg),
         };
         let Some((key, value)) = split else {
-            return Err(refusal(&arg, "not an option"));
+            return Err(refusal(arg, "not an option"));
         };
         let norm = setting_key(key);
         if norm == "config" {
@@ -351,12 +419,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<(Options, 
             }
             _ => None,
         };
-        let value = value.or(apart.as_deref()).unwrap_or("true");
+        let value = value.or_else(|| apart.map(String::as_str)).unwrap_or("true");
         let applied = match norm.as_str() {
             "nat_probe" => typed(value).map(|probe| options.nat_probe = probe),
             _ => apply(&mut options, &mut settings, key, value),
         };
-        applied.map_err(|error| refusal(&arg, &error.to_string()))?;
+        applied.map_err(|error| refusal(arg, &error.to_string()))?;
     }
     if let Some(stranded) = options.stranded_proxy_option() {
         return Err(refusal(stranded, "it needs --image-proxy-host as well"));
@@ -495,7 +563,7 @@ mod tests {
     #[test]
     fn example_and_minimal_configs_match_help() {
         let (opts, settings) = parsed_with_config(EXAMPLE, &[]).unwrap();
-        assert_eq!(opts, Options::default());
+        assert_eq!(opts, Options { config: opts.config.clone(), ..Options::default() });
         assert_eq!(settings.port, 0);
         assert_eq!(settings.max_connections(), Settings::default().max_connections());
 
@@ -514,6 +582,7 @@ mod tests {
         assert_eq!(
             opts,
             Options {
+                config: opts.config.clone(),
                 data_dir: PathBuf::from("/srv/hath/data"),
                 cache_dir: PathBuf::from("/srv/hath/cache"),
                 temp_dir: PathBuf::from("/srv/hath/tmp"),
@@ -542,6 +611,70 @@ mod tests {
                 assert!(pair[0].starts_with("# 可选"), "{} is not explained", pair[1]);
             }
         }
+    }
+
+    #[test]
+    fn the_config_file_is_read_again_for_the_same_command_line() {
+        assert!(parsed(&[]).0.config.is_none());
+        assert!(parsed(&["--limit-upload=1000"]).0.config.is_none());
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let start =
+            "port = 4443\nlimit-upload = 1000\nproxy = \"socks5://user:hunter2@127.0.0.1:1080\"\n";
+        std::fs::write(file.path(), start).unwrap();
+        let args = [
+            format!("--config={}", file.path().display()),
+            "--limit-connections=50".to_owned(),
+            "--port".to_owned(),
+            "5555".to_owned(),
+        ];
+        let (opts, settings) = parse(args).unwrap();
+        assert_eq!((settings.port, opts.limits_set().len()), (5555, 2));
+        let mut written = opts.config.unwrap();
+        assert_eq!(written.path(), file.path().to_str().unwrap());
+
+        // 同上回读到的一样（注释、空白、键的写法不算）：没有什么可换的
+        assert_eq!(written.reread(Ok(start.to_owned())), Ok(None));
+        assert_eq!(written.reread(Ok(format!("# 夜里放开\n\n{start}"))), Ok(None));
+
+        // 变了：照文件和原来的命令行再读一遍；限额以外变了的选项只报名字
+        let changed = "Port = 4444\nlimit_upload = 2000\nlimit-connections = 9\nenable-h3 = true\n";
+        let (again, others) = written.reread(Ok(changed.to_owned())).unwrap().unwrap();
+        assert_eq!(
+            again.limits,
+            LocalLimits { connections: 50, upload: 2000, ..LocalLimits::default() }
+        );
+        assert!(again.enable_h3 && again.config.is_none());
+        assert_eq!(others, ["enable-h3", "port", "proxy"]);
+        assert_eq!(written.reread(Ok(changed.to_owned())), Ok(None));
+
+        // 只动了限额：别的一个也不报
+        let (again, others) =
+            written.reread(Ok(changed.replace("limit_upload = 2000\n", ""))).unwrap().unwrap();
+        assert_eq!((again.limits.upload, others.len()), (0, 0));
+
+        // 用不了的文件：说明缘故（不带值、不说“不启动”），上回读到的留着
+        let before = written.clone();
+        for (text, reason) in [
+            (Ok("proxy = socks5://user:hunter2@127.0.0.1:1080\n".to_owned()), "(line 1: "),
+            (Ok("limit-upload = \"fast\"\n".to_owned()), "(limit-upload: invalid value)"),
+            (Ok("limit-uplaod = 1\n".to_owned()), "(limit-uplaod: unknown setting)"),
+            (Err(io::ErrorKind::PermissionDenied.into()), "(permission denied)"),
+        ] {
+            let failure = written.reread(text).unwrap_err();
+            assert!(
+                failure.starts_with("--config=")
+                    && failure.contains(reason)
+                    && !failure.contains("hunter2")
+                    && !failure.contains("refusing to start"),
+                "{failure}"
+            );
+            assert_eq!(written, before);
+        }
+        let unchecked = "limit-upload = 1\ndisable-ip-origin-check = true\n";
+        let failure = written.reread(Ok(unchecked.to_owned())).unwrap_err();
+        assert!(failure.starts_with("--limit-connections cannot be used (with"), "{failure}");
+        assert_eq!(written, before);
     }
 
     #[test]

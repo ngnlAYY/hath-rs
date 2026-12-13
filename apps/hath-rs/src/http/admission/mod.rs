@@ -58,7 +58,7 @@ pub(crate) struct Gate {
     flood: Mutex<FloodControl>,
     early: Mutex<Sparing>,
     crowded: Mutex<Sparing>,
-    seats: Option<Arc<Seats>>,
+    seats: Arc<Seats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +87,11 @@ impl Gate {
 
     pub(crate) fn open_to_all(&self) {
         self.open_to_all.store(true, Ordering::Relaxed);
+    }
+
+    /// 换上新的本机连接数上限，见 [`Seats::limit`]。
+    pub(crate) fn limit(&self, limits: &LocalLimits) {
+        self.seats.limit(limits);
     }
 
     pub(crate) fn open_connections(&self) -> u64 {
@@ -124,9 +129,7 @@ impl Gate {
                     return Err(Refusal::Busy);
                 }
                 crowded = open.saturating_mul(5) > limit.saturating_mul(4);
-                if let Some(seats) = &self.seats {
-                    seat = Some(seats.take(peer.ip, now)?);
-                }
+                seat = Some(self.seats.take(peer.ip, now)?);
                 if !settings.disable_flood_control && !self.flood.lock().admit(peer.ip, now) {
                     return Err(Refusal::Flood);
                 }

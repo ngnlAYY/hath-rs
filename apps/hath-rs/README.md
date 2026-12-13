@@ -9,6 +9,7 @@
 选项的全表以 `hath-rs --help` 为准；配置文件的写法和每个选项的说明见 [ops/config/examples/hath-rs.toml](../../ops/config/examples/hath-rs.toml)。这里只说规矩：
 
 - 命令行沿用官方客户端的写法：`--key=value`，`--flag` 等于 `--flag=true`；选项名不分大小写，`-` 与 `_` 可以互换。`--config=FILE` 先读一份 TOML（键是去掉 `--` 的选项名），命令行上同名的压过它。hath-rust 的写法（`-p PORT`、值另起一个参数）照样认。
+- 配置文件里的四个 `limit-*`（本机的连接数与上行速度限额）运行中可以改，不用重启：客户端每 5 秒把 `--config` 的文件再读一遍，照原来的命令行重新算一遍限额，变了就换上并记一条日志。命令行上给的那几项照旧压过文件，不跟着变；从文件里拿掉的一项就是不限。连接数上限只管此后来的连接，已经在的不赶；限速连正在发的响应一起管。别的选项只在启动时读，文件里它们变了只提醒一句要重启。文件读不了或者有错（包括限额同 `disable-ip-origin-check` 凑到了一起）时告警一次，限额照旧。
 - 人写下的选项有一处不认识、值不合适，或者写了却不可能起作用（比如给了代理的类型却没给代理），客户端就不启动，并说明错在哪里。服务器下发的设置照官方客户端的宽松办法：读不懂的跳过。
 - 凭据依次从三处找：环境变量 `HATH_CLIENT_ID` 和 `HATH_CLIENT_KEY`；`<data-dir>/client_login`（内容是 `{id}-{key}`）；有终端时询问，并存进这个文件（新建时权限 0600）。服务器不认这份凭据时，到终端另问一份再试。
 - 网站的账号只在 `--nat-punch` 时用得着，给了就是让客户端自己改设置页上的端口（见 [NAT 穿透](#nat-穿透)）：环境变量 `HATH_IPB_MEMBER_ID` 和 `HATH_IPB_PASS_HASH`，值是登录 e-hentai.org 之后浏览器里 `ipb_member_id`、`ipb_pass_hash` 两个 cookie 的值。这是整个账号的凭据，所以只从环境变量读，不上命令行、不进配置文件，也不进日志。只给了一个、值不合规，或者没有 `--nat-punch`（给了也用不上），客户端不启动。
@@ -65,6 +66,7 @@
 | 清理黑名单里的文件 | 6 小时 | 每次回看 12 小时；启动完成时先回看 3 天 |
 | 原谅失败过的 RPC 服务器 | 4 小时 | 见 [crates/hath-rpc/README.md](../../crates/hath-rpc/README.md) |
 | 跟着设置开关日志文件 | 10 秒 | 服务器随时可以改 `disable_logging` |
+| 跟着配置文件改本机限额 | 5 秒 | 给了 `--config` 才做：文件里的 `limit-*` 变了就换上，见 [选项与凭据](#选项与凭据) |
 | 下载画廊 | 服务器叫一次做一次 | 见 [crates/hath-gallery/README.md](../../crates/hath-gallery/README.md) |
 
 此外，后台的缓存清点崩溃、清点完发现磁盘放不下缓存、接受连接的任务没了，也都让客户端收尾退出。主流程里的 panic 接得住：照样向服务器道别、把手上的事收尾。
@@ -105,6 +107,7 @@
 | `src/bootstrap/listener.rs` | 监听；答 HTTP/3 时同号的 UDP 端口，收发缓冲放大到 7 MiB（系统的上限比它小时放到上限，并说一声怎么放宽） |
 | `src/bootstrap/nat.rs` | NAT 穿透在启动流程里的那一段，以及 `--nat-probe` |
 | `src/bootstrap/site.rs` | 网站的账号从哪里来；打洞之前看网站够不够得着；打洞前后读、改设置页上的端口 |
+| `src/bootstrap/limits.rs` | 运行中跟着配置文件改本机限额 |
 | `src/bootstrap/descriptors.rs`、`signals.rs`、`survive.rs` | 描述符上限、信号、接住 panic |
 | `src/logging/mod.rs` | 控制台与日志文件 |
 | `src/logging/scribe.rs` | 写日志的线程：处理连接的线程只管格式化，不陪着等磁盘、等控制台那头的管道 |

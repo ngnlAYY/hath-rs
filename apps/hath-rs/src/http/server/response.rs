@@ -23,7 +23,7 @@ use super::body::{self, Accounted, Body};
 use super::relay::{self, Relayed};
 use super::{Session, Shared, blocking, conditional, proxy_test, source};
 use crate::http::admission::Peer;
-use crate::http::throttle::MAX_CHUNK;
+use crate::http::throttle::{self, MAX_CHUNK};
 
 const HTML: &str = "text/html; charset=ISO-8859-1";
 const PLAIN: &str = "text/plain; charset=ISO-8859-1";
@@ -162,7 +162,7 @@ impl Content {
             Self::File { handle, file, span, verify } => {
                 let throttles = shared.pacing.for_peer(peer);
                 let length = span.end - span.start;
-                if throttles.is_empty()
+                if throttle::unlimited(&throttles)
                     && let Ok(len) = usize::try_from(length)
                     && len <= MAX_CHUNK
                     && let Some(chunk) = source::read_cached(&handle, span.start, len)

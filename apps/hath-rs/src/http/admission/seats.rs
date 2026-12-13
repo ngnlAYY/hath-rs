@@ -1,4 +1,4 @@
-//! 本机连接数上限：总连接数和单地址连接数。
+//! 本机连接数上限：总连接数和单地址连接数。上限运行中可以改，所以没设上限时座位也照数。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -12,15 +12,14 @@ use super::{Refusal, Sparing, more};
 use crate::http::limits::LocalLimits;
 
 pub(super) struct Seats {
-    total: u64,
-    per_address: u64,
     taken: Mutex<Taken>,
     full: Mutex<Sparing>,
     greedy: Mutex<Sparing>,
 }
 
-#[derive(Default)]
 struct Taken {
+    limit: u64,
+    limit_per_address: u64,
     total: u64,
     by_address: HashMap<IpAddr, u64>,
 }
@@ -31,38 +30,44 @@ pub(super) struct Seat {
 }
 
 impl Seats {
-    pub(super) fn new(limits: &LocalLimits) -> Option<Arc<Self>> {
-        if limits.connections == 0 && limits.connections_per_address == 0 {
-            return None;
-        }
-        let or_unlimited = |limit| if limit == 0 { u64::MAX } else { limit };
-        Some(Arc::new(Self {
-            total: or_unlimited(limits.connections),
-            per_address: or_unlimited(limits.connections_per_address),
-            taken: Mutex::default(),
+    pub(super) fn new(limits: &LocalLimits) -> Arc<Self> {
+        let (limit, limit_per_address) = or_unlimited(limits);
+        Arc::new(Self {
+            taken: Mutex::new(Taken {
+                limit,
+                limit_per_address,
+                total: 0,
+                by_address: HashMap::new(),
+            }),
             full: Mutex::default(),
             greedy: Mutex::default(),
-        }))
+        })
+    }
+
+    /// 换上新的上限：只管此后来的连接；已经坐下的比新的上限多也不赶，等它们自己走。
+    pub(super) fn limit(&self, limits: &LocalLimits) {
+        let mut taken = self.taken.lock();
+        (taken.limit, taken.limit_per_address) = or_unlimited(limits);
     }
 
     pub(super) fn take(self: &Arc<Self>, ip: IpAddr, now: Instant) -> Result<Seat, Refusal> {
         let mut taken = self.taken.lock();
-        if taken.total >= self.total {
+        if taken.total >= taken.limit {
             if let Some(unsaid) = self.full.lock().due(now) {
                 warn!(
                     "Refusing a connection from {ip}: --limit-connections={} is reached.{}",
-                    self.total,
+                    taken.limit,
                     more(unsaid)
                 );
             }
             return Err(Refusal::Busy);
         }
         let held = taken.by_address.get(&ip).copied().unwrap_or(0);
-        if held >= self.per_address {
+        if held >= taken.limit_per_address {
             if let Some(unsaid) = self.greedy.lock().due(now) {
                 warn!(
                     "Refusing a connection from {ip}: --limit-connections-per-address={} is reached for it.{}",
-                    self.per_address,
+                    taken.limit_per_address,
                     more(unsaid)
                 );
             }
@@ -72,6 +77,11 @@ impl Seats {
         taken.by_address.insert(ip, held + 1);
         Ok(Seat { seats: self.clone(), ip })
     }
+}
+
+fn or_unlimited(limits: &LocalLimits) -> (u64, u64) {
+    let or_unlimited = |limit| if limit == 0 { u64::MAX } else { limit };
+    (or_unlimited(limits.connections), or_unlimited(limits.connections_per_address))
 }
 
 impl Drop for Seat {
@@ -106,7 +116,7 @@ mod tests {
     }
 
     fn taken(gate: &Gate) -> (u64, usize) {
-        let taken = gate.seats.as_ref().unwrap().taken.lock();
+        let taken = gate.seats.taken.lock();
         (taken.total, taken.by_address.len())
     }
 
@@ -176,9 +186,46 @@ mod tests {
         let _held: Vec<_> = (0..3).map(|_| g_flood.admit(eager, &capped, now).unwrap()).collect();
         assert_eq!(g_flood.admit(eager, &capped, now).err(), Some(Refusal::Busy));
         assert_eq!(taken(&g_flood), (3, 1));
+    }
 
-        assert!(Gate::new(&LocalLimits::default()).seats.is_none());
-        let speed_only = LocalLimits { upload: 1, upload_per_connection: 1, ..Default::default() };
-        assert!(Gate::new(&speed_only).seats.is_none());
+    #[test]
+    fn limits_change_while_connections_are_held() {
+        let (mut settings, now) = (Settings::default(), Instant::now());
+        settings.apply("max_connections", "100").unwrap();
+        settings.apply("disable_flood_control", "true").unwrap();
+        let (one, other) = (stranger("198.51.100.1"), stranger("198.51.100.2"));
+
+        // 没设上限时座位也数着：之后设上了，已经在的连接算在里面
+        let g = gate(LocalLimits { upload: 1, upload_per_connection: 1, ..Default::default() });
+        let mut held: Vec<_> = [one, one, one, other]
+            .into_iter()
+            .map(|p| g.admit(p, &settings, now).unwrap())
+            .collect();
+        assert_eq!(taken(&g), (4, 2));
+
+        // 调到比已经坐下的少：不赶人，也不再放人，走到新的上限以下才放
+        g.limit(&LocalLimits { connections: 3, ..Default::default() });
+        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(taken(&g), (4, 2));
+        held.truncate(2);
+        held.push(g.admit(other, &settings, now).unwrap());
+        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+
+        // 换成只限单个地址：总数放开了，已经占了两个的那个地址进不来
+        g.limit(&LocalLimits { connections_per_address: 2, ..Default::default() });
+        assert_eq!(g.admit(one, &settings, now).err(), Some(Refusal::Busy));
+        held.push(g.admit(other, &settings, now).unwrap());
+        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(taken(&g), (4, 2));
+
+        // 调高、去掉都立刻算数
+        g.limit(&LocalLimits { connections_per_address: 3, ..Default::default() });
+        held.push(g.admit(one, &settings, now).unwrap());
+        assert_eq!(g.admit(one, &settings, now).err(), Some(Refusal::Busy));
+        g.limit(&LocalLimits::default());
+        held.extend((0..10).map(|_| g.admit(one, &settings, now).unwrap()));
+        assert_eq!(taken(&g), (15, 2));
+        drop(held);
+        assert_eq!(taken(&g), (0, 0));
     }
 }

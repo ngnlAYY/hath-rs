@@ -174,6 +174,12 @@ impl Server {
         self.shared.gate.open_to_all();
     }
 
+    /// 换上新的本机限额，不必重启：连接数上限只管此后来的连接，限速连正在发的响应一起管。
+    pub(crate) fn limit(&self, limits: &LocalLimits) {
+        self.shared.gate.limit(limits);
+        self.shared.pacing.limit(limits);
+    }
+
     pub(crate) fn certificate_expiry(&self) -> i64 {
         self.shared.identity.not_after()
     }
@@ -439,6 +445,29 @@ mod tests {
         server.refresh_certificate().await;
         assert!(server.certificate_expiry() > 60_000_000_000);
         assert!(server.shared.date_header().is_some());
+
+        // 运行中换本机限额：连接数上限和限速都立刻换上，去掉之后又放开
+        let stranger = Peer { ip: [203, 0, 113, 8].into(), rpc_server: false, local: false };
+        let rates = |server: &Server| -> Vec<u64> {
+            server.shared.pacing.for_peer(stranger).iter().map(|t| t.bytes_per_second()).collect()
+        };
+        let admit =
+            |server: &Server| server.shared.gate.admit(stranger, &settings.read(), Instant::now());
+        server.allow_normal_connections();
+        assert_eq!(rates(&server), [0, 0]);
+        let seated = admit(&server).unwrap();
+        server.limit(&LocalLimits {
+            connections: 1,
+            upload: 5000,
+            upload_per_connection: 1000,
+            ..LocalLimits::default()
+        });
+        assert_eq!(rates(&server), [1000, 5000]);
+        assert_eq!(admit(&server).err(), Some(Refusal::Busy));
+        server.limit(&LocalLimits::default());
+        assert_eq!(rates(&server), [0, 0]);
+        assert!(admit(&server).is_ok());
+        drop(seated);
 
         // 拥挤告警异步发送分支
         let mut ticket = server.shared.gate.hold();
