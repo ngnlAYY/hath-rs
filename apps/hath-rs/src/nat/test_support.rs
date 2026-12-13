@@ -62,6 +62,7 @@ pub(super) fn argument<'a>(body: &'a str, name: &str) -> &'a str {
 
 pub(super) type NatPmpReq = (u16, u16, u32);
 
+#[derive(Clone)]
 pub(super) struct MockGateway {
     pub(super) address: SocketAddrV4,
     pub(super) requests: Arc<Mutex<Vec<NatPmpReq>>>,
@@ -76,58 +77,52 @@ pub(super) struct MockGateway {
 impl MockGateway {
     pub(super) async fn start(skew: u16, outer: Ipv4Addr) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = local_v4(socket.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let raw = Arc::new(Mutex::new(Vec::new()));
-        let askers = Arc::new(Mutex::new(Vec::new()));
-        let operations = Arc::new(Mutex::new(Vec::new()));
-        let result = Arc::new(AtomicU16::new(0));
-        let longest = Arc::new(AtomicU32::new(u32::MAX));
-        let notify = Arc::new(Notify::new());
-        let (rq, rw, ak, op, res, cap, n) = (
-            Arc::clone(&requests),
-            Arc::clone(&raw),
-            Arc::clone(&askers),
-            Arc::clone(&operations),
-            Arc::clone(&result),
-            Arc::clone(&longest),
-            Arc::clone(&notify),
-        );
+        let mock = Self {
+            address: local_v4(socket.local_addr().unwrap()),
+            requests: Arc::default(),
+            raw: Arc::default(),
+            askers: Arc::default(),
+            operations: Arc::default(),
+            result: Arc::default(),
+            longest: Arc::new(AtomicU32::new(u32::MAX)),
+            notify: Arc::default(),
+        };
+        let state = mock.clone();
         tokio::spawn(async move {
             let mut buf = [0; 64];
             loop {
                 let (len, from) = socket.recv_from(&mut buf).await.unwrap();
-                rw.lock().unwrap().push(buf[..len].to_vec());
-                let code = res.load(Ordering::Relaxed);
+                state.raw.lock().unwrap().push(buf[..len].to_vec());
+                let code = state.result.load(Ordering::Relaxed);
                 let reply = match buf[..len] {
                     [0, 0] => {
                         [0, 128, 0, 0, 0, 0, 0, 1].into_iter().chain(outer.octets()).collect()
                     }
                     [0, op_code, 0, 0, i0, i1, e0, e1, l0, l1, l2, l3] => {
-                        ak.lock().unwrap().push(from.ip());
-                        op.lock().unwrap().push(op_code);
+                        state.askers.lock().unwrap().push(from.ip());
+                        state.operations.lock().unwrap().push(op_code);
                         let (int, ext, life) = (
                             u16::from_be_bytes([i0, i1]),
                             u16::from_be_bytes([e0, e1]),
                             u32::from_be_bytes([l0, l1, l2, l3]),
                         );
-                        rq.lock().unwrap().push((int, ext, life));
+                        state.requests.lock().unwrap().push((int, ext, life));
                         let granted = if life == 0 { 0 } else { ext + skew };
                         let mut r = vec![0, 128 + op_code];
                         r.extend(code.to_be_bytes());
                         r.extend([0, 0, 0, 1]);
                         r.extend(int.to_be_bytes());
                         r.extend(granted.to_be_bytes());
-                        r.extend(life.min(cap.load(Ordering::Relaxed)).to_be_bytes());
+                        r.extend(life.min(state.longest.load(Ordering::Relaxed)).to_be_bytes());
                         r
                     }
                     _ => panic!("unexpected NAT-PMP packet: {:?}", &buf[..len]),
                 };
                 socket.send_to(&reply, from).await.unwrap();
-                n.notify_waiters();
+                state.notify.notify_waiters();
             }
         });
-        Self { address, requests, raw, askers, operations, result, longest, notify }
+        mock
     }
 
     pub(super) fn requests(&self) -> Vec<NatPmpReq> {
@@ -139,6 +134,7 @@ impl MockGateway {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MockRouter {
     pub(super) search: SocketAddrV4,
     pub(super) searchers: Arc<Mutex<Vec<IpAddr>>>,
@@ -154,17 +150,20 @@ impl MockRouter {
         let http_addr = http.local_addr().unwrap();
         let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let search = local_v4(ssdp.local_addr().unwrap());
-        let searchers = Arc::new(Mutex::new(Vec::new()));
-        let visitors = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fail_delete = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        let heard = Arc::clone(&searchers);
+        let mock = Self {
+            search,
+            searchers: Arc::default(),
+            visitors: Arc::default(),
+            calls: Arc::default(),
+            fail_delete: Arc::default(),
+            notify: Arc::default(),
+        };
+        let state = mock.clone();
         tokio::spawn(async move {
             let mut buf = [0; 1024];
             loop {
                 let (len, from) = ssdp.recv_from(&mut buf).await.unwrap();
-                heard.lock().unwrap().push(from.ip());
+                state.searchers.lock().unwrap().push(from.ip());
                 let req = String::from_utf8_lossy(&buf[..len]);
                 assert!(req.starts_with("M-SEARCH * HTTP/1.1\r\n"));
                 assert!(req.contains(&format!("\r\nHOST: {search}\r\n")));
@@ -176,27 +175,15 @@ impl MockRouter {
                 ssdp.send_to(ans.as_bytes(), from).await.unwrap();
             }
         });
-        let (seen, arrived, fail_del, n) = (
-            Arc::clone(&calls),
-            Arc::clone(&visitors),
-            Arc::clone(&fail_delete),
-            Arc::clone(&notify),
-        );
+        let state = mock.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, from) = http.accept().await.unwrap();
-                arrived.lock().unwrap().push(from.ip());
-                tokio::spawn(serve_upnp(
-                    stream,
-                    Arc::clone(&seen),
-                    Arc::clone(&fail_del),
-                    Arc::clone(&n),
-                    only_permanent,
-                    outer,
-                ));
+                state.visitors.lock().unwrap().push(from.ip());
+                tokio::spawn(serve_upnp(stream, state.clone(), only_permanent, outer));
             }
         });
-        Self { search, searchers, visitors, calls, fail_delete, notify }
+        mock
     }
 
     pub(super) fn calls(&self) -> Vec<(String, String)> {
@@ -212,14 +199,7 @@ impl MockRouter {
     }
 }
 
-async fn serve_upnp(
-    mut stream: TcpStream,
-    calls: Arc<Mutex<Vec<(String, String)>>>,
-    fail_delete: Arc<AtomicBool>,
-    notify: Arc<Notify>,
-    only_permanent: bool,
-    outer: &str,
-) {
+async fn serve_upnp(mut stream: TcpStream, router: MockRouter, only_permanent: bool, outer: &str) {
     let mut request = Vec::new();
     let mut buf = [0; 4096];
     let (head, body) = loop {
@@ -250,9 +230,9 @@ async fn serve_upnp(
         let refused = only_permanent
             && action == "AddPortMapping"
             && argument(&body, "NewLeaseDuration") != "0";
-        let del_fail = action == "DeletePortMapping" && fail_delete.load(Ordering::Relaxed);
+        let del_fail = action == "DeletePortMapping" && router.fail_delete.load(Ordering::Relaxed);
         let is_outer = action == "GetExternalIPAddress";
-        calls.lock().unwrap().push((action.clone(), body));
+        router.calls.lock().unwrap().push((action.clone(), body));
         if refused {
             format!(
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{ONLY_PERMANENT}",
@@ -272,9 +252,10 @@ async fn serve_upnp(
         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()
     };
     let _ = stream.write_all(reply.as_bytes()).await;
-    notify.notify_waiters();
+    router.notify.notify_waiters();
 }
 
+#[derive(Clone, Default)]
 pub(super) struct MockStun {
     pub(super) addr: String,
     pub(super) skew: Arc<AtomicU16>,
@@ -285,16 +266,17 @@ pub(super) struct MockStun {
 impl MockStun {
     pub(super) async fn start(ip: Option<Ipv4Addr>, initial_skew: u16) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let skew = Arc::new(AtomicU16::new(initial_skew));
-        let silent = Arc::new(AtomicBool::new(false));
-        let refuse = Arc::new(AtomicBool::new(false));
-        let (sk, sl, rf) = (Arc::clone(&skew), Arc::clone(&silent), Arc::clone(&refuse));
+        let mock = Self {
+            addr: listener.local_addr().unwrap().to_string(),
+            skew: Arc::new(initial_skew.into()),
+            ..Self::default()
+        };
+        let state = mock.clone();
         tokio::spawn(async move {
             let mut waiting = Vec::new();
             loop {
                 let (mut stream, peer) = listener.accept().await.unwrap();
-                if rf.load(Ordering::Relaxed) {
+                if state.refuse.load(Ordering::Relaxed) {
                     continue;
                 }
                 let SocketAddr::V4(peer) = peer else { unreachable!() };
@@ -302,11 +284,11 @@ impl MockStun {
                 if stream.read_exact(&mut req).await.is_err() {
                     continue;
                 }
-                if sl.load(Ordering::Relaxed) {
+                if state.silent.load(Ordering::Relaxed) {
                     waiting.push(stream);
                     continue;
                 }
-                let port = (peer.port() + sk.load(Ordering::Relaxed)).to_be_bytes();
+                let port = (peer.port() + state.skew.load(Ordering::Relaxed)).to_be_bytes();
                 let seen_ip = ip.unwrap_or_else(|| *peer.ip()).octets();
                 let mut resp = vec![0x01, 0x01, 0x00, 0x0C];
                 resp.extend_from_slice(&req[4..]);
@@ -316,10 +298,11 @@ impl MockStun {
                 let _ = stream.write_all(&resp).await;
             }
         });
-        Self { addr, skew, silent, refuse }
+        mock
     }
 }
 
+#[derive(Clone, Default)]
 pub(super) struct MockHttp {
     pub(super) addr: String,
     pub(super) requests: Arc<AtomicUsize>,
@@ -329,51 +312,47 @@ pub(super) struct MockHttp {
 }
 
 impl MockHttp {
+    /// 若已被置为 down，记下"见过 down"并唤醒等待者。
+    fn noticed_down(&self) -> bool {
+        let down = self.down.load(Ordering::Relaxed);
+        if down {
+            self.saw_down.store(true, Ordering::Relaxed);
+            self.notify.notify_waiters();
+        }
+        down
+    }
+
     pub(super) async fn start(per_connection: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let down = Arc::new(AtomicBool::new(false));
-        let saw_down = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-        let (cnt, dn, sd, n) =
-            (Arc::clone(&requests), Arc::clone(&down), Arc::clone(&saw_down), Arc::clone(&notify));
+        let mock = Self { addr: listener.local_addr().unwrap().to_string(), ..Self::default() };
+        let state = mock.clone();
         tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                if dn.load(Ordering::Relaxed) {
-                    sd.store(true, Ordering::Relaxed);
-                    n.notify_waiters();
+                if state.noticed_down() {
                     continue;
                 }
-                let (cnt, dn, sd, n) =
-                    (Arc::clone(&cnt), Arc::clone(&dn), Arc::clone(&sd), Arc::clone(&n));
+                let state = state.clone();
                 tokio::spawn(async move {
                     let mut buf = [0; 1024];
                     for _ in 0..per_connection {
                         match stream.read(&mut buf).await {
-                            Ok(r) if r > 0 && !dn.load(Ordering::Relaxed) => {}
+                            Ok(read) if read > 0 && !state.down.load(Ordering::Relaxed) => {}
                             _ => {
-                                if dn.load(Ordering::Relaxed) {
-                                    sd.store(true, Ordering::Relaxed);
-                                    n.notify_waiters();
-                                }
+                                state.noticed_down();
                                 return;
                             }
                         }
-                        cnt.fetch_add(1, Ordering::Relaxed);
-                        n.notify_waiters();
-                        if stream
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                            .await
-                            .is_err()
-                        {
+                        state.requests.fetch_add(1, Ordering::Relaxed);
+                        state.notify.notify_waiters();
+                        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                        if stream.write_all(reply).await.is_err() {
                             return;
                         }
                     }
                 });
             }
         });
-        Self { addr, requests, down, saw_down, notify }
+        mock
     }
 }

@@ -1,10 +1,7 @@
 //! 只读网络探测（`--nat-probe`）：汇总本机出口、网关、NAT-PMP、UPnP 与 STUN 状态并给出建议。
 
 use std::fmt;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
-
-use tokio::time::timeout;
 
 use crate::nat::forward::{self, ForwardConfig};
 use crate::nat::hole::HoleConfig;
@@ -56,10 +53,7 @@ async fn mappings(hole: &HoleConfig) -> (Vec<SocketAddrV4>, Option<String>) {
     let local = Local { port, ..asked };
     let (mut seen, mut unseen) = (Vec::new(), None);
     for server in &hole.stun_servers {
-        let answer = timeout(stun::LIMIT, stun::observe(local, server))
-            .await
-            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-        match answer {
+        match stun::observe(local, server).await {
             Ok(address) => seen.push(address),
             Err(error) => unseen = Some(format!("{server}: {error}")),
         }

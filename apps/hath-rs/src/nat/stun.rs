@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 use crate::nat::shared_port::{self, Local};
 
 const DEFAULT_PORT: u16 = 3478;
-pub(crate) const LIMIT: Duration = Duration::from_secs(5);
+const LIMIT: Duration = Duration::from_secs(5);
 
 const BINDING_REQUEST: u16 = 0x0001;
 const BINDING_SUCCESS: u16 = 0x0101;
@@ -24,8 +25,11 @@ const MAX_ATTRIBUTES: usize = 1024;
 type Transaction = [u8; 12];
 
 pub(crate) async fn observe(local: Local, server: &str) -> io::Result<SocketAddrV4> {
-    let mut stream = shared_port::connect(local, server, DEFAULT_PORT).await?;
-    query(&mut stream).await
+    let asking = async {
+        let mut stream = shared_port::connect(local, server, DEFAULT_PORT).await?;
+        query(&mut stream).await
+    };
+    timeout(LIMIT, asking).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 
 async fn query(stream: &mut TcpStream) -> io::Result<SocketAddrV4> {

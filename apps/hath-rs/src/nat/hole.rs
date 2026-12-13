@@ -230,10 +230,7 @@ impl Keeper {
             let asked = self.next_server;
             let server = &self.stun_servers[asked];
             self.next_server = (asked + 1) % self.stun_servers.len();
-            let answer = timeout(stun::LIMIT, stun::observe(self.local, server))
-                .await
-                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
-            match answer {
+            match stun::observe(self.local, server).await {
                 Ok(address) => {
                     debug!("STUN server {server} sees this client at {address}");
                     self.unanswered = 0;
