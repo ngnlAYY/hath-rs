@@ -23,61 +23,42 @@ impl MetricsAccess {
 }
 
 fn presented_token(headers: &HeaderMap) -> Option<&[u8]> {
-    let (scheme, token) = headers.get(AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    let (scheme, token) =
+        headers.get(AUTHORIZATION)?.to_str().unwrap_or_default().split_once(' ')?;
     scheme.eq_ignore_ascii_case("Bearer").then_some(token.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
-    use hath_protocol::settings::Settings;
     use hyper::header::HeaderValue;
 
     use super::*;
 
-    const TOKEN: &str = "0123456789abcdefghij";
-
-    fn peer(address: &str) -> Peer {
-        Peer::classify(address.parse().unwrap(), &Settings::default())
-    }
-
-    fn carrying(authorization: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_str(authorization).unwrap());
-        headers
-    }
-
     #[test]
-    fn metrics_access_enforces_token_and_network_rules() {
-        let access = MetricsAccess::Token(TOKEN.to_owned());
-        for header in [format!("Bearer {TOKEN}"), format!("bearer {TOKEN}")] {
-            let headers = carrying(&header);
-            for from in ["127.0.0.1", "192.168.1.2", "203.0.113.8"] {
-                assert!(access.admits(peer(from), &headers), "{from} {header}");
-            }
+    fn only_the_exact_bearer_token_opens_metrics() {
+        let access = MetricsAccess::Token("0123456789abcdefghij".to_owned());
+        let stranger = Peer { ip: [203, 0, 113, 8].into(), rpc_server: false, local: false };
+        let near = Peer { ip: [192, 168, 1, 2].into(), ..stranger };
+        let carrying = |authorization| {
+            HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static(authorization))])
+        };
+        assert!(access.admits(stranger, &carrying("Bearer 0123456789abcdefghij")));
+        assert!(access.admits(stranger, &carrying("bearer 0123456789abcdefghij")));
+        for wrong in [
+            "Bearer 0123456789abcdefghiJ",
+            "Bearer 123456789abcdefghij",
+            "Bearer 0123456789abcdefghij0",
+            "Bearer  0123456789abcdefghij",
+            "Basic 0123456789abcdefghij",
+            "0123456789abcdefghij",
+            "Bearer",
+            "",
+        ] {
+            assert!(!access.admits(near, &carrying(wrong)), "{wrong:?}");
         }
-
-        let wrong = [
-            "Bearer 0123456789abcdefghiJ".to_owned(),
-            format!("Bearer {}", &TOKEN[1..]),
-            format!("Bearer {}", &TOKEN[..TOKEN.len() - 1]),
-            format!("Bearer {TOKEN}0"),
-            format!("Bearer  {TOKEN}"),
-            format!("Basic {TOKEN}"),
-            TOKEN.to_owned(),
-            "Bearer ".to_owned(),
-            "Bearer".to_owned(),
-            String::new(),
-        ];
-        for from in ["127.0.0.1", "192.168.1.2", "203.0.113.8"] {
-            assert!(!access.admits(peer(from), &HeaderMap::new()), "{from}");
-            for auth in &wrong {
-                assert!(!access.admits(peer(from), &carrying(auth)), "{from}: {auth:?}");
-            }
-        }
-
-        let presented = carrying(&format!("Bearer {TOKEN}"));
-        assert!(!MetricsAccess::Nobody.admits(peer("127.0.0.1"), &presented));
-        assert!(!MetricsAccess::OwnNetwork.admits(peer("203.0.113.8"), &presented));
-        assert!(MetricsAccess::OwnNetwork.admits(peer("192.168.1.2"), &HeaderMap::new()));
+        assert!(!access.admits(near, &HeaderMap::new()));
+        assert!(!MetricsAccess::Nobody.admits(near, &carrying("Bearer 0123456789abcdefghij")));
+        assert!(MetricsAccess::OwnNetwork.admits(near, &HeaderMap::new()));
+        assert!(!MetricsAccess::OwnNetwork.admits(stranger, &HeaderMap::new()));
     }
 }

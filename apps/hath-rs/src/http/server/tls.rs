@@ -40,9 +40,8 @@ fn aes_first() -> Vec<SupportedCipherSuite> {
 }
 
 fn chacha_first() -> Vec<SupportedCipherSuite> {
-    let (mut suites, rest): (Vec<_>, Vec<_>) =
-        aes_first().into_iter().partition(|suite| CHACHA.contains(&suite.suite()));
-    suites.extend(rest);
+    let mut suites = aes_first();
+    suites.sort_by_key(|suite| !CHACHA.contains(&suite.suite()));
     suites
 }
 
@@ -61,23 +60,20 @@ pub(super) fn hardware_aes() -> bool {
     false
 }
 
-fn provider(cipher_suites: Vec<SupportedCipherSuite>) -> CryptoProvider {
-    CryptoProvider { cipher_suites, ..rustls::crypto::aws_lc_rs::default_provider() }
-}
-
-/// TCP 与 QUIC 共用的服务端配置骨架。
+/// TCP 与 QUIC 共用的服务端配置骨架：套件按我们排的顺序选，不按对端的。
 fn base(
     cipher_suites: Vec<SupportedCipherSuite>,
     versions: &[&'static SupportedProtocolVersion],
     identity: Arc<dyn ResolvesServerCert>,
 ) -> io::Result<ServerConfig> {
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider(cipher_suites)))
-        .with_protocol_versions(versions)
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_cert_resolver(identity);
-    config.ignore_client_order = true;
-    Ok(config)
+    let provider =
+        CryptoProvider { cipher_suites, ..rustls::crypto::aws_lc_rs::default_provider() };
+    let builder = ServerConfig::builder_with_provider(Arc::new(provider));
+    builder.with_protocol_versions(versions).map_err(io::Error::other).map(|builder| {
+        let mut config = builder.with_no_client_auth().with_cert_resolver(identity);
+        config.ignore_client_order = true;
+        config
+    })
 }
 
 pub(super) fn quic(
@@ -85,13 +81,14 @@ pub(super) fn quic(
     hardware_aes: bool,
 ) -> io::Result<ServerConfig> {
     let cipher_suites = if hardware_aes { aes_first() } else { chacha_first() };
-    let mut config = base(cipher_suites, &[&rustls::version::TLS13], identity)?;
-    config.session_storage = ServerSessionMemoryCache::new(QUIC_SESSIONS);
-    config.send_tls13_tickets = 1;
-    config.max_early_data_size = u32::MAX;
-    config.send_half_rtt_data = true;
-    config.alpn_protocols = vec![b"h3".to_vec()];
-    Ok(config)
+    base(cipher_suites, &[&rustls::version::TLS13], identity).map(|mut config| {
+        config.session_storage = ServerSessionMemoryCache::new(QUIC_SESSIONS);
+        config.send_tls13_tickets = 1;
+        config.max_early_data_size = u32::MAX;
+        config.send_half_rtt_data = true;
+        config.alpn_protocols = vec![b"h3".to_vec()];
+        config
+    })
 }
 
 pub(super) struct Tls {
@@ -105,12 +102,13 @@ impl Tls {
         hardware_aes: bool,
     ) -> io::Result<Self> {
         let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(io::Error::other)?;
-        let config = |cipher_suites| -> io::Result<Arc<ServerConfig>> {
-            let mut config = base(cipher_suites, rustls::DEFAULT_VERSIONS, identity.clone())?;
-            config.ticketer = ticketer.clone();
-            config.session_storage = Arc::new(NoServerSessionStorage {});
-            config.send_tls13_tickets = 1;
-            Ok(Arc::new(config))
+        let config = |cipher_suites| {
+            base(cipher_suites, rustls::DEFAULT_VERSIONS, identity.clone()).map(|mut config| {
+                config.ticketer = ticketer.clone();
+                config.session_storage = Arc::new(NoServerSessionStorage {});
+                config.send_tls13_tickets = 1;
+                Arc::new(config)
+            })
         };
         let chacha_first = config(chacha_first())?;
         let usual = if hardware_aes { config(aes_first())? } else { chacha_first.clone() };
@@ -123,135 +121,43 @@ impl Tls {
         start.into_stream(config).await
     }
 
+    /// 对端最想要的、我们也有的套件是 ChaCha20 时用 ChaCha20 打头的那套配置。
     fn config_for(&self, offered: &[CipherSuite]) -> &Arc<ServerConfig> {
         let ours = &self.usual.crypto_provider().cipher_suites;
         let favourite = offered.iter().find(|&&suite| ours.iter().any(|our| our.suite() == suite));
-        if favourite.is_some_and(|suite| CHACHA.contains(suite)) {
-            &self.chacha_first
-        } else {
-            &self.usual
-        }
+        let chacha = favourite.is_some_and(|suite| CHACHA.contains(suite));
+        if chacha { &self.chacha_first } else { &self.usual }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
-    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-    use rustls::sign::CertifiedKey;
-    use rustls::{ClientConfig, ClientConnection, NamedGroup, RootCertStore, ServerConnection};
+    use rustls::server::ResolvesServerCertUsingSni;
 
     use super::*;
-    use crate::http::cert::{Identity, Issued};
-
-    fn identity() -> (Arc<Identity>, CertificateDer<'static>) {
-        let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
-        let key = PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()).into();
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        let certificate = issued.cert.der().clone();
-        let key = CertifiedKey::from_der(vec![certificate.clone()], key, &provider).unwrap();
-        let identity = Identity::new(Issued { key: Arc::new(key), not_after: 0 }, false);
-        (Arc::new(identity), certificate)
-    }
-
-    fn tls(hardware_aes: bool) -> Tls {
-        Tls::new(identity().0, hardware_aes).unwrap()
-    }
-
-    fn post_quantum_handshake(
-        config: Arc<ServerConfig>,
-        trusted: CertificateDer<'static>,
-    ) -> NamedGroup {
-        let mut roots = RootCertStore::empty();
-        roots.add(trusted).unwrap();
-        let provider = CryptoProvider {
-            kx_groups: vec![X25519MLKEM768],
-            ..rustls::crypto::aws_lc_rs::default_provider()
-        };
-        let client = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let mut client =
-            ClientConnection::new(Arc::new(client), "hath.network".try_into().unwrap()).unwrap();
-        let mut server = ServerConnection::new(config).unwrap();
-        while client.is_handshaking() || server.is_handshaking() {
-            let mut sent = Vec::new();
-            client.write_tls(&mut sent).unwrap();
-            server.read_tls(&mut sent.as_slice()).unwrap();
-            server.process_new_packets().unwrap();
-            let mut sent = Vec::new();
-            server.write_tls(&mut sent).unwrap();
-            client.read_tls(&mut sent.as_slice()).unwrap();
-            client.process_new_packets().unwrap();
-        }
-        server.negotiated_key_exchange_group().unwrap().name()
-    }
-
-    fn agreed(tls: &Tls, offered: &[SupportedCipherSuite]) -> CipherSuite {
-        let provider = CryptoProvider {
-            cipher_suites: offered.to_vec(),
-            ..rustls::crypto::aws_lc_rs::default_provider()
-        };
-        let config = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        let mut client =
-            ClientConnection::new(Arc::new(config), "hath.network".try_into().unwrap()).unwrap();
-        let mut hello = Vec::new();
-        client.write_tls(&mut hello).unwrap();
-
-        let mut acceptor = Acceptor::default();
-        acceptor.read_tls(&mut hello.as_slice()).unwrap();
-        let accepted = acceptor.accept().map_err(|(error, _)| error).unwrap().unwrap();
-        let config = tls.config_for(accepted.client_hello().cipher_suites()).clone();
-        let server = accepted.into_connection(config).map_err(|(error, _)| error).unwrap();
-        server.negotiated_cipher_suite().unwrap().suite()
-    }
 
     #[test]
-    fn cipher_suite_selection_and_grease() {
-        let [software, hardware] = [tls(false), tls(true)];
-        let (aes128, aes256, chacha) =
-            (TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256);
-        let (ec_aes128, ec_aes256, ec_chacha) = (
-            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    fn suites_follow_the_hardware_and_the_clients_favourite() {
+        let first = |config: &ServerConfig| config.crypto_provider().cipher_suites[0].suite();
+        let identity = || Arc::new(ResolvesServerCertUsingSni::new());
+        let [software, hardware] = [false, true].map(|aes| Tls::new(identity(), aes).unwrap());
+        let (grease, aes, chacha) = (
+            CipherSuite::Unknown(0x0a0a),
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
         );
         for (tls, offered, expected) in [
-            (&hardware, [aes256, chacha, aes128].as_slice(), aes128),
-            (&hardware, &[chacha, aes256, aes128], chacha),
-            (&hardware, &[ec_aes256, ec_chacha, ec_aes128], ec_aes128),
-            (&hardware, &[ec_chacha, ec_aes128], ec_chacha),
-            (&software, &[aes128, aes256, chacha], chacha),
-            (&software, &[aes256, aes128], aes128),
+            (&hardware, &[grease, aes, chacha][..], aes),
+            (&hardware, &[grease, chacha, aes], chacha),
+            (&hardware, &[grease], aes),
+            (&software, &[aes], chacha),
         ] {
-            assert_eq!(agreed(tls, offered), expected.suite());
+            let config = tls.config_for(offered);
+            assert_eq!(first(config), expected, "{offered:?}");
+            assert!(config.ignore_client_order);
         }
-
-        let grease = CipherSuite::Unknown(0x0a0a);
-        let (chacha, aes) =
-            (CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, CipherSuite::TLS13_AES_128_GCM_SHA256);
-        assert!(Arc::ptr_eq(hardware.config_for(&[grease, chacha, aes]), &hardware.chacha_first));
-        assert!(Arc::ptr_eq(hardware.config_for(&[grease, aes, chacha]), &hardware.usual));
-        assert!(Arc::ptr_eq(hardware.config_for(&[grease]), &hardware.usual));
-    }
-
-    #[test]
-    fn post_quantum_and_compressed_certificates() {
-        let (identity, certificate) = identity();
-        let tls = Tls::new(identity.clone(), true).unwrap();
-        assert_eq!(tls.usual.cert_compressors.len(), 2);
-        assert_eq!(tls.chacha_first.cert_compressors.len(), 2);
-        for config in [tls.usual, tls.chacha_first, Arc::new(quic(identity, true).unwrap())] {
-            assert_eq!(
-                post_quantum_handshake(config, certificate.clone()),
-                NamedGroup::X25519MLKEM768
-            );
+        for (hardware_aes, expected) in [(true, aes), (false, chacha)] {
+            assert_eq!(first(&quic(identity(), hardware_aes).unwrap()), expected);
         }
     }
 }

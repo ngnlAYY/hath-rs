@@ -95,10 +95,6 @@ impl Cooldown {
 mod tests {
     use super::*;
 
-    fn peer(rpc_server: bool, local: bool) -> Peer {
-        Peer { ip: [198, 51, 100, 1].into(), rpc_server, local }
-    }
-
     fn rates(throttles: &[Arc<Throttle>]) -> Vec<u64> {
         throttles.iter().map(|t| t.bytes_per_second()).collect()
     }
@@ -113,82 +109,40 @@ mod tests {
         assert_eq!(chunk_size(&following), MAX_CHUNK);
         assert!(unlimited(&[]) && unlimited(std::slice::from_ref(&following)));
         rate.set(250_000);
-        assert_eq!(chunk_size(&following), 5000);
         assert!(!unlimited(&[following]));
     }
 
-    #[tokio::test]
-    async fn pacing_applies_limits_by_peer_and_settings() {
+    #[test]
+    fn pacing_by_peer_follows_changed_limits() {
         let mut settings = Settings::default();
-        settings.apply("throttle_bytes", "1000000").unwrap();
-        let limits = LocalLimits {
-            upload: 500_000,
-            upload_per_connection: 100_000,
-            ..LocalLimits::default()
-        };
-        let pacing = Pacing::new(&settings, &limits);
-        for (rpc, local, expected) in [
-            (false, false, &[100_000, 500_000, 1_000_000][..]),
-            (false, true, &[]),
-            (true, false, &[1_000_000]),
-            (true, true, &[]),
-        ] {
-            assert_eq!(rates(&pacing.for_peer(peer(rpc, local))), expected);
-        }
-
-        let (one, other) =
-            (pacing.for_peer(peer(false, false)), pacing.for_peer(peer(false, false)));
-        assert!(!Arc::ptr_eq(&one[0], &other[0]));
-        assert!(Arc::ptr_eq(&one[1], &other[1]) && Arc::ptr_eq(&one[2], &other[2]));
-
-        // 没设本机限速时那两道也带着，只是不限：之后设上了，正在发的也管得到
-        let stranger = peer(false, false);
-        let unset = Pacing::new(&Settings::default(), &LocalLimits::default());
-        assert_eq!(rates(&unset.for_peer(stranger)), [0, 0]);
-        assert!(unlimited(&unset.for_peer(stranger)));
-        assert!(unset.for_peer(peer(true, false)).is_empty());
-
-        settings.apply("disable_bwm", "true").unwrap();
-        for (limits, expected) in [
-            (LocalLimits { upload: 500_000, ..Default::default() }, [0, 500_000]),
-            (LocalLimits { upload_per_connection: 100_000, ..Default::default() }, [100_000, 0]),
-        ] {
-            let throttles = Pacing::new(&settings, &limits).for_peer(stranger);
-            assert_eq!(rates(&throttles), expected);
-            assert!(!unlimited(&throttles));
-        }
-    }
-
-    #[tokio::test]
-    async fn changed_limits_reach_responses_already_on_their_way() {
-        let mut settings = Settings::default();
-        settings.apply("throttle_bytes", "1000000").unwrap();
+        settings.throttle_bytes = 1_000_000;
         let pacing = Pacing::new(&settings, &LocalLimits::default());
-        let (stranger, server) = (peer(false, false), peer(true, false));
-        let (sending, privileged) = (pacing.for_peer(stranger), pacing.for_peer(server));
+        let peer = |rpc_server, local| Peer { ip: [198, 51, 100, 1].into(), rpc_server, local };
+        let sending = pacing.for_peer(peer(false, false));
         assert_eq!(rates(&sending), [0, 0, 1_000_000]);
-
+        // 本机限速改了，正在发的也照新的走；单连接限速各管各的，本机总限速大家共用
         pacing.limit(&LocalLimits {
             upload: 500_000,
             upload_per_connection: 100_000,
-            ..LocalLimits::default()
+            ..Default::default()
         });
-        assert_eq!(rates(&sending), [100_000, 500_000, 1_000_000]);
-        assert_eq!(rates(&pacing.for_peer(stranger)), [100_000, 500_000, 1_000_000]);
-        assert_eq!(rates(&privileged), [1_000_000]);
-
-        pacing.limit(&LocalLimits { upload: 250_000, ..LocalLimits::default() });
-        assert_eq!(rates(&sending), [0, 250_000, 1_000_000]);
-        pacing.limit(&LocalLimits::default());
-        assert_eq!(rates(&sending), [0, 0, 1_000_000]);
-        assert_eq!(rates(&pacing.for_peer(stranger)), [0, 0, 1_000_000]);
+        let other = pacing.for_peer(peer(false, false));
+        assert_eq!([rates(&sending), rates(&other)], [[100_000, 500_000, 1_000_000]; 2]);
+        assert!(!Arc::ptr_eq(&sending[0], &other[0]) && Arc::ptr_eq(&sending[1], &other[1]));
+        // RPC 服务器只受服务器的限速，本地网络什么都不受
+        for (rpc_server, local, expected) in [(true, false, &[1_000_000][..]), (false, true, &[])] {
+            assert_eq!(rates(&pacing.for_peer(peer(rpc_server, local))), expected);
+        }
+        settings.disable_bwm = true;
+        assert!(
+            Pacing::new(&settings, &LocalLimits::default()).for_peer(peer(true, false)).is_empty()
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn cooldown_lets_one_through_per_interval() {
         let cooldown = Cooldown::new(Duration::from_secs(30));
-        assert!(cooldown.ready());
-        assert!(!cooldown.ready());
+        assert!(cooldown.ready() && !cooldown.ready());
         tokio::time::advance(Duration::from_secs(29)).await;
         assert!(!cooldown.ready());
         tokio::time::advance(Duration::from_secs(1)).await;

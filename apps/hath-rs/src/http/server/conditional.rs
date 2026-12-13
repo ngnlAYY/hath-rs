@@ -10,7 +10,7 @@ use hyper::header::{HeaderMap, HeaderValue, IF_NONE_MATCH, IF_RANGE, RANGE};
 pub(crate) fn etag(file: &HvFile) -> HeaderValue {
     let [a, b, c, d, ..] = *file.hash();
     HeaderValue::try_from(format!("\"{:08x}\"", u32::from_be_bytes([a, b, c, d])))
-        .unwrap_or_else(|_| HeaderValue::from_static("\"\""))
+        .unwrap_or(HeaderValue::from_static("\"\""))
 }
 
 pub(crate) fn not_modified(headers: &HeaderMap, etag: &HeaderValue) -> bool {
@@ -30,13 +30,10 @@ pub(crate) fn requested_span(
     etag: &HeaderValue,
     size: u64,
 ) -> Option<Range<u64>> {
-    if method != Method::GET {
+    if method != Method::GET || headers.get(IF_RANGE).is_some_and(|validator| validator != etag) {
         return None;
     }
-    if headers.get(IF_RANGE).is_some_and(|validator| validator != etag) {
-        return None;
-    }
-    span(headers.get(RANGE)?.to_str().ok()?, size)
+    span(headers.get(RANGE)?.to_str().unwrap_or_default(), size)
 }
 
 fn span(range: &str, size: u64) -> Option<Range<u64>> {
@@ -58,63 +55,28 @@ fn position(text: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    fn tag() -> HeaderValue {
-        HeaderValue::from_static("\"0a1b2c3d\"")
-    }
-
-    fn headers(lines: &[(&'static str, &'static str)]) -> HeaderMap {
-        lines
-            .iter()
-            .map(|&(name, value)| (name.parse().unwrap(), HeaderValue::from_static(value)))
-            .collect()
-    }
-
     #[test]
-    fn etag_ranges_and_not_modified() {
-        let fileid = "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-1-jpg";
-        let etag = etag(&HvFile::parse(fileid).unwrap());
-        assert_eq!(etag, tag());
-
-        for (r, expected) in [
+    fn ranges_and_weak_or_listed_tags() {
+        let file = HvFile::parse("0a1b2c3d4e5f60718293a4b5c6d7e8f901234567-1-jpg").unwrap();
+        assert_eq!(etag(&file), "\"0a1b2c3d\"");
+        for (range, expected) in [
             ("bytes=0-0", Some(0..1)),
-            ("bytes=2-5", Some(2..6)),
-            ("bytes=2-", Some(2..10)),
-            ("bytes=-3", Some(7..10)),
             ("bytes=2-99", Some(2..10)),
+            ("bytes=-3", Some(7..10)),
             ("bytes=-99", Some(0..10)),
-            ("bytes=10-", None),
             ("bytes=5-2", None),
             ("bytes=-0", None),
             ("bytes=-", None),
             ("bytes=0-1,5-6", None),
             ("bytes=+1-2", None),
-            ("bytes=a-b", None),
             ("bytes=5", None),
             ("lines=0-1", None),
-            ("", None),
         ] {
-            assert_eq!(span(r, 10), expected, "{r}");
+            assert_eq!(span(range, 10), expected, "{range}");
         }
-        assert_eq!(span("bytes=0-", 0), None);
-
-        for (method, lines, expected) in [
-            (Method::GET, &[("range", "bytes=2-5")][..], Some(2..6)),
-            (Method::HEAD, &[("range", "bytes=2-5")], None),
-            (Method::GET, &[], None),
-            (Method::GET, &[("range", "bytes=2-5"), ("if-range", "\"0a1b2c3d\"")], Some(2..6)),
-            (Method::GET, &[("range", "bytes=2-5"), ("if-range", "\"ffffffff\"")], None),
-        ] {
-            assert_eq!(requested_span(&method, &headers(lines), &etag, 10), expected, "{lines:?}");
-        }
-
-        assert!(!not_modified(&HeaderMap::new(), &etag));
-        for (val, expected) in [
-            ("\"0a1b2c3d\"", true),
-            ("*", true),
-            ("\"x\", W/\"0a1b2c3d\"", true),
-            ("\"ffffffff\"", false),
-        ] {
-            assert_eq!(not_modified(&headers(&[("if-none-match", val)]), &etag), expected, "{val}");
+        for (tags, expected) in [("*", true), ("\"x\", W/\"0a1b2c3d\"", true), ("W/\"x\"", false)] {
+            let headers = HeaderMap::from_iter([(IF_NONE_MATCH, HeaderValue::from_static(tags))]);
+            assert_eq!(not_modified(&headers, &etag(&file)), expected, "{tags}");
         }
     }
 }

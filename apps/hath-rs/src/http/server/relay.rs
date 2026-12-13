@@ -78,65 +78,42 @@ impl fmt::Display for Failure {
     }
 }
 
-impl From<FetchError> for Failure {
-    fn from(error: FetchError) -> Self {
-        Self::Fetch(error)
-    }
-}
-
-impl From<io::Error> for Failure {
-    fn from(error: io::Error) -> Self {
-        Self::Disk(error)
-    }
-}
-
 pub(crate) async fn start(
     shared: &Arc<Shared>,
     file: HvFile,
     fileindex: &str,
     xres: &str,
 ) -> Result<Option<Relayed>, StatusCode> {
-    let mut stage = shared
-        .relays
-        .lock()
-        .entry(file)
-        .or_insert_with(|| launch(shared, file, fileindex, xres))
-        .clone();
+    let launch = || {
+        let (stage, watching) = watch::channel(Stage::Asking);
+        let (shared, fileindex, xres) = (shared.clone(), fileindex.to_owned(), xres.to_owned());
+        tokio::spawn(async move {
+            let _listed = Listed { relays: &shared.relays, file };
+            let cache = shared.cache.clone();
+            if matches!(blocking(move || Ok(cache.holds(&file))).await, Ok(true)) {
+                stage.send_replace(Stage::Stored);
+                return;
+            }
+            let job = Job::new(&shared, file, &fileindex, &xres).await;
+            match job.open().await {
+                Ok((incoming, index, relayed, transfer)) => {
+                    stage.send_replace(Stage::Flowing(relayed));
+                    job.download(incoming, index, transfer).await;
+                }
+                Err(status) => {
+                    stage.send_replace(Stage::Refused(status));
+                }
+            }
+        });
+        watching
+    };
+    let mut stage = shared.relays.lock().entry(file).or_insert_with(launch).clone();
     match stage.wait_for(|stage| !matches!(stage, Stage::Asking)).await.as_deref() {
         Ok(Stage::Stored) => Ok(None),
         Ok(Stage::Flowing(relayed)) => Ok(Some(relayed.clone())),
         Ok(Stage::Refused(status)) => Err(*status),
         Ok(Stage::Asking) | Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
-}
-
-fn launch(
-    shared: &Arc<Shared>,
-    file: HvFile,
-    fileindex: &str,
-    xres: &str,
-) -> watch::Receiver<Stage> {
-    let (stage, watching) = watch::channel(Stage::Asking);
-    let (shared, fileindex, xres) = (shared.clone(), fileindex.to_owned(), xres.to_owned());
-    tokio::spawn(async move {
-        let _listed = Listed { relays: &shared.relays, file };
-        let cache = shared.cache.clone();
-        if matches!(blocking(move || Ok(cache.holds(&file))).await, Ok(true)) {
-            stage.send_replace(Stage::Stored);
-            return;
-        }
-        let job = Job::new(&shared, file, &fileindex, &xres).await;
-        match job.open().await {
-            Ok((incoming, index, relayed, transfer)) => {
-                stage.send_replace(Stage::Flowing(relayed));
-                job.download(incoming, index, transfer).await;
-            }
-            Err(status) => {
-                stage.send_replace(Stage::Refused(status));
-            }
-        }
-    });
-    watching
 }
 
 struct Job {
@@ -161,31 +138,22 @@ impl Job {
                 Vec::new()
             }
         };
-        Self {
-            shared: shared.clone(),
-            file,
-            sources,
-            signature: shared.credentials.hath_request(&fileid),
-            started: Instant::now(),
-        }
+        let signature = shared.credentials.hath_request(&fileid);
+        Self { shared: shared.clone(), file, sources, signature, started: Instant::now() }
     }
 
     async fn open(&self) -> Result<(Incoming, usize, Relayed, Transfer), StatusCode> {
         let file = self.file;
-        let mut status = if self.sources.is_empty() {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        };
+        let mut status = StatusCode::INTERNAL_SERVER_ERROR;
         for index in 0..self.sources.len() {
             match self.request(index, true).await {
-                Ok(incoming) => {
-                    let (relayed, transfer) = self.begin().await.map_err(|error| {
+                Ok(incoming) => match self.begin().await {
+                    Ok((relayed, transfer)) => return Ok((incoming, index, relayed, transfer)),
+                    Err(error) => {
                         warn!("Could not create a temporary file for {file}: {error}");
-                        StatusCode::INTERNAL_SERVER_ERROR
-                    })?;
-                    return Ok((incoming, index, relayed, transfer));
-                }
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                },
                 Err(failure) => {
                     warn!("Could not fetch {file} from upstream: {failure}");
                     if matches!(failure, Failure::WrongLength(_) | Failure::TooLarge(_)) {
@@ -194,13 +162,14 @@ impl Job {
                 }
             }
         }
-        Err(status)
+        Err(if self.sources.is_empty() { StatusCode::NOT_FOUND } else { status })
     }
 
     async fn request(&self, index: usize, via_proxy: bool) -> Result<Incoming, Failure> {
         let headers = [("Hath-Request", self.signature.as_str())];
         let incoming =
-            self.shared.fetcher.get(&self.sources[index], &headers, LIMITS, via_proxy).await?;
+            self.shared.fetcher.get(&self.sources[index], &headers, LIMITS, via_proxy).await;
+        let incoming = incoming.map_err(Failure::Fetch)?;
         let length = incoming.length();
         if length > self.shared.settings.read().max_allowed_filesize {
             return Err(Failure::TooLarge(length));
@@ -213,33 +182,25 @@ impl Job {
 
     async fn begin(&self) -> io::Result<(Relayed, Transfer)> {
         let dir = self.shared.temp_dir.clone();
-        let (temp, writer, reader) = blocking(move || {
+        let (writer, reader, temp) = blocking(move || {
             let mut builder = tempfile::Builder::new();
             builder.prefix(TEMP_FILE_PREFIX);
-            #[cfg(unix)]
             builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
             let temp = builder.tempfile_in(dir)?;
-            let (writer, reader) = (temp.reopen()?, temp.reopen()?);
-            Ok((temp, writer, reader))
+            Ok((temp.reopen()?, temp.reopen()?, temp))
         })
         .await?;
         let (progress, watching) = watch::channel(0);
-        let transfer = Transfer {
-            writer: tokio::fs::File::from_std(writer),
-            temp,
-            digest: Context::new(&SHA1_FOR_LEGACY_USE_ONLY),
-            written: 0,
-            progress,
-        };
+        let writer = tokio::fs::File::from_std(writer);
+        let digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+        let transfer = Transfer { temp, writer, digest, written: 0, progress };
         Ok((Relayed { handle: Arc::new(reader), progress: watching }, transfer))
     }
 
     async fn download(&self, first: Incoming, first_index: usize, mut transfer: Transfer) {
         let file = self.file;
-        if tokio::time::timeout(DOWNLOAD_LIMIT, self.fetch(first, first_index, &mut transfer))
-            .await
-            .is_err()
-        {
+        let fetching = self.fetch(first, first_index, &mut transfer);
+        if tokio::time::timeout(DOWNLOAD_LIMIT, fetching).await.is_err() {
             warn!("The download time limit has expired while fetching {file} from upstream.");
         }
         let (written, digest, temp) = transfer.finish();
@@ -319,7 +280,7 @@ impl Transfer {
                 Some(Ok(None)) => break,
                 Some(Err(error)) => {
                     self.write(&mut batch, metrics).await?;
-                    return Err(error.into());
+                    return Err(Failure::Fetch(error));
                 }
             };
             let skipped = usize::try_from(skip).map_or(chunk.len(), |skip| skip.min(chunk.len()));
@@ -341,8 +302,8 @@ impl Transfer {
         if batch.is_empty() {
             return Ok(());
         }
-        self.writer.write_all(batch).await?;
-        self.writer.flush().await?;
+        self.writer.write_all(batch).await.map_err(Failure::Disk)?;
+        self.writer.flush().await.map_err(Failure::Disk)?;
         self.digest.update(batch);
         let length = u64::try_from(batch.len()).unwrap_or(u64::MAX);
         metrics.upstream_bytes(length);
@@ -365,36 +326,40 @@ async fn ready_now<F: Future>(fut: F) -> Option<F::Output> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn some_file() -> HvFile {
-        HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-0-jpg").unwrap()
-    }
+    use crate::http::tests::{Setup, bind_with, rpc_elsewhere, store};
 
     #[tokio::test]
-    async fn ready_now_listed_and_failure_display() {
+    async fn waiters_get_an_answer_however_the_fetch_ends() {
         assert_eq!(ready_now(std::future::ready(7)).await, Some(7));
-        assert_eq!(ready_now(std::future::pending::<u8>()).await, None);
         assert_eq!(ready_now(tokio::task::yield_now()).await, None);
 
-        let file = some_file();
-        let relays = Arc::new(Relays::default());
-        let (_stage, watching) = watch::channel(Stage::Asking);
-        relays.lock().insert(file, watching);
-        let fetching = tokio::spawn({
-            let relays = relays.clone();
-            async move {
-                let _listed = Listed { relays: &relays, file };
-                panic!("the fetch broke off");
-            }
-        });
-        assert!(fetching.await.unwrap_err().is_panic());
-        assert!(relays.lock().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let stored = store(dir.path(), "0123456789");
+        let nowhere = rpc_elsewhere().await;
+        let fixture = bind_with(dir.path(), &[stored], nowhere, Setup::default()).await;
+        let shared = &fixture.server.shared;
+        // 要回源时文件已经进了缓存：不必回源
+        assert!(matches!(start(shared, stored, "1", "org").await, Ok(None)));
 
-        for failure in [
-            Failure::WrongLength(5),
-            Failure::TooLarge(100),
-            Failure::from(io::Error::other("disk full")),
-        ] {
+        // 回源的任务没给回音就结束了：清单里的这一项随之撤掉，等着的人得到 500，不会一直等下去
+        let file = HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-0-jpg").unwrap();
+        let (stage, watching) = watch::channel(Stage::Asking);
+        shared.relays.lock().insert(file, watching);
+        let waiting = tokio::spawn({
+            let shared = shared.clone();
+            async move { start(&shared, file, "1", "org").await }
+        });
+        while stage.receiver_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        drop((stage, Listed { relays: &shared.relays, file }));
+        assert_eq!(waiting.await.unwrap().err(), Some(StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(shared.relays.lock().is_empty());
+
+        let refused = shared.fetcher.get(&format!("http://{nowhere}/"), &[], LIMITS, false).await;
+        let disk = io::Error::other("disk full");
+        let failures = [Failure::WrongLength(5), Failure::TooLarge(9), Failure::Disk(disk)];
+        for failure in failures.into_iter().chain(refused.err().map(Failure::Fetch)) {
             assert!(!failure.to_string().is_empty());
         }
     }

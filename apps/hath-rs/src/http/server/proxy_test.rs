@@ -15,25 +15,17 @@ pub(crate) async fn run(fetcher: &Arc<Fetcher>, test: &ProxyTest) -> String {
         "Running speedtest against hostname={} protocol={} port={} testsize={} testcount={}",
         test.hostname, test.protocol, test.port, test.size, test.count
     );
+    let base = format!(
+        "{}://{}:{}/t/{}/{}/{}",
+        test.protocol, test.hostname, test.port, test.size, test.time, test.key
+    );
     let downloads: Vec<_> = (0..test.count)
         .map(|_| {
-            let url = format!(
-                "{}://{}:{}/t/{}/{}/{}/{}",
-                test.protocol,
-                test.hostname,
-                test.port,
-                test.size,
-                test.time,
-                test.key,
-                fastrand::i32(0..i32::MAX)
-            );
-            let fetcher = fetcher.clone();
-            tokio::spawn(async move { download(&fetcher, &url).await })
+            let url = format!("{base}/{}", fastrand::i32(0..i32::MAX));
+            tokio::spawn(download(fetcher.clone(), url))
         })
         .collect();
-
-    let mut successes = 0u32;
-    let mut total = Duration::ZERO;
+    let (mut successes, mut total) = (0u32, Duration::ZERO);
     for download in downloads {
         if let Ok(Some((length, elapsed))) = download.await
             && length >= u64::from(test.size)
@@ -45,27 +37,27 @@ pub(crate) async fn run(fetcher: &Arc<Fetcher>, test: &ProxyTest) -> String {
     format!("OK:{successes}-{}", total.as_millis())
 }
 
-async fn download(fetcher: &Fetcher, url: &str) -> Option<(u64, Duration)> {
-    for attempt in 1..=ATTEMPTS {
-        match attempt_download(fetcher, url).await {
+/// 取一份测速数据，最多试 ATTEMPTS 次，对方说 404 就不再试：给出声明的长度和从收到第一块起的耗时。
+async fn download(fetcher: Arc<Fetcher>, url: String) -> Option<(u64, Duration)> {
+    let (mut attempt, mut retry) = (0, true);
+    while retry && attempt < ATTEMPTS {
+        attempt += 1;
+        let measured = async {
+            let mut incoming = fetcher.get(&url, &[], LIMITS, false).await?;
+            let mut first_chunk_at = None;
+            while incoming.chunk().await?.is_some() {
+                first_chunk_at.get_or_insert_with(Instant::now);
+            }
+            let elapsed = first_chunk_at.map_or(Duration::ZERO, |at| at.elapsed());
+            Ok::<_, FetchError>((incoming.length(), elapsed))
+        };
+        match measured.await {
             Ok(measured) => return Some(measured),
             Err(error) => {
                 debug!("Speedtest download failed (attempt {attempt} of {ATTEMPTS}): {error}");
-                if error.status() == Some(404) {
-                    break;
-                }
+                retry = error.status() != Some(404);
             }
         }
     }
     None
-}
-
-async fn attempt_download(fetcher: &Fetcher, url: &str) -> Result<(u64, Duration), FetchError> {
-    let mut incoming = fetcher.get(url, &[], LIMITS, false).await?;
-    let mut first_chunk_at = None;
-    while incoming.chunk().await?.is_some() {
-        first_chunk_at.get_or_insert_with(Instant::now);
-    }
-    let elapsed = first_chunk_at.map_or(Duration::ZERO, |at| at.elapsed());
-    Ok((incoming.length(), elapsed))
 }
