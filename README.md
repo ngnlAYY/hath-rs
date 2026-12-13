@@ -1,44 +1,33 @@
 # hath-rs
 
-[Hentai@Home](https://e-hentai.org/hentaiathome.php) 客户端的 Rust 重写，兼容官方 Java 客户端 1.6.6（Build 181）的协议、CLI 参数（`--key=value` 与 hath-rust 短参数）、缓存布局、`client_login` 及日志命名；仅支持 IPv4（Linux `x86_64` / `aarch64` / `armv7` / `riscv64`）。
+[Hentai@Home](https://e-hentai.org/hentaiathome.php) 客户端的 Rust 重写，兼容官方 Java 客户端 1.6.6（Build 181）的协议、CLI 参数（`--key=value` 与 hath-rust 短参数）、缓存布局、`client_login` 及日志命名；仅支持 Linux（`x86_64` / `aarch64` / `armv7` / `riscv64`）与 IPv4。
 
 在官方功能之外额外支持：条件请求与范围请求、HTTP/3（实验性）、X25519MLKEM768 后量子密钥交换与证书压缩、Prometheus `/metrics`、免中转 NAT 穿透（TCP 打洞、NAT-PMP、UPnP 及设置页端口自动更新）、本地连接/带宽限额（写在配置文件里的可在运行中调整，无须重启）、TOML 配置、`--interface` 绑定与 DSCP 标记。
-
-## 目录与文档
 
 | 路径 | 内容 |
 | --- | --- |
 | [apps/hath-rs](apps/hath-rs/README.md) | 客户端：选项与凭据、启动流程、NAT 穿透、例行事务、信号、磁盘布局、源码结构 |
-| [crates/hath-protocol](crates/hath-protocol/README.md) | 无 I/O 协议核心：文件标识、签名、设置、请求路由、RPC 解析与官方对照测试 |
-| [apps/hath-train](apps/hath-train/README.md) | 发布构建的本机回环 PGO 训练负载（不进发行镜像） |
-| [ops](ops/README.md) | Docker 与 Compose 部署、优雅停止与停机超时；[配置示例](ops/config/examples/hath-rs.toml)（全选项）与 [最简配置](ops/config/examples/minimal.toml) |
+| [crates/hath-protocol](crates/hath-protocol/src/lib.rs) | 无 I/O 协议核心：文件标识、签名、设置、请求路由、RPC 解析与官方对照测试（见 crate 文档注释） |
+| [apps/hath-train](apps/hath-train/src/main.rs) | 发布构建的本机回环 PGO 训练负载，不进发行镜像（用法、负载与输出见 crate 文档注释） |
+| [ops](ops/README.md) | Docker 与 Compose 部署、优雅停止与停机超时；[全选项配置示例](ops/config/examples/hath-rs.toml) |
 | `Dockerfile`、`.github/workflows/` | 多阶段镜像定义、CI 与发布工作流 |
 | `mise.toml`、`rust-toolchain.toml`、`.cargo/config.toml` | 工具链固定（1.100.1）、任务入口与交叉编译配置 |
 
-## 构建与运行
+## 构建与开发
 
-预编译静态二进制与 `SHA256SUMS` 见 [Releases](https://github.com/ngnlAYY/hath-rs/releases)，或使用 [mise](https://mise.jdx.dev) 从源码构建：
-
-```bash
-mise trust && mise install
-mise run build
-target/x86_64-unknown-linux-gnu/release/hath-rs --help
-```
-
-`mise run build` 经 PGO 生成静态链接二进制（需本机 `libc6-dev` 或 `glibc-static`），仅解析 `/etc/hosts` 与 `/etc/resolv.conf`（不依赖 NSS）。凭据、选项与 NAT 穿透见 [apps/hath-rs/README.md](apps/hath-rs/README.md)，Docker 部署见 [ops/README.md](ops/README.md)。
-
-## 开发
+预编译静态二进制与 `SHA256SUMS` 见 [Releases](https://github.com/ngnlAYY/hath-rs/releases)，或用 [mise](https://mise.jdx.dev) 从源码构建（`mise trust && mise install` 之后）：
 
 ```bash
 mise tasks                         # 列出全部任务
+mise run build                     # 原生静态 PGO 发布构建（中间产物在 target/pgo），产物 target/x86_64-unknown-linux-gnu/release/hath-rs
 mise run verify                    # rust-version → fmt → clippy (-D warnings) → rustdoc → test
 mise run test                      # 仅跑工作区测试
-mise run build                     # 原生静态 PGO 发布构建（中间产物在 target/pgo）
 mise run cross <目标三元组>        # 交叉编译（armv7-unknown-linux-gnueabihf / riscv64gc-unknown-linux-gnu，无 PGO）
 mise run cross-test <目标三元组>   # 交叉编译测试并经 QEMU 运行
 cargo run --locked -p hath-rs -- --help
 ```
 
+- 发布构建是静态链接的（需本机 `libc6-dev` 或 `glibc-static`），只解析 `/etc/hosts` 与 `/etc/resolv.conf`（不依赖 NSS）。
 - 提交前须通过 `mise run verify`。`Cargo.toml` 全局启用 `unwrap_used = "deny"` / `expect_used = "deny"`（仅测试豁免）、`unused_must_use = "deny"`，Clippy 与 rustdoc 警告均视为失败。
 - 注释使用中文，用户可见日志与帮助使用英文；测试只连接本机回环 mock 服务。
 
