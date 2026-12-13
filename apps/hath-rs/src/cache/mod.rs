@@ -74,6 +74,13 @@ impl State {
         }
     }
 
+    /// 并入一个目录清点出的统计。
+    fn absorb(&mut self, range: u16, tally: Tally) {
+        self.count += tally.count;
+        self.size += tally.size;
+        self.ranges.insert(range, tally);
+    }
+
     fn set_oldest(&mut self, range: u16, oldest: SystemTime) {
         if let Some(tally) = self.ranges.get_mut(&range) {
             tally.oldest = oldest;
@@ -168,11 +175,6 @@ impl Cache {
         Ok(cache)
     }
 
-    fn file_at(&self, path: &Path) -> Option<HvFile> {
-        let name = path.file_name().and_then(OsStr::to_str)?;
-        HvFile::parse(name).filter(|file| file.local_path(&self.dir) == path)
-    }
-
     fn lock_dir(&self, range: u16) -> MutexGuard<'_, ()> {
         self.dir_locks[usize::from(range) % DIR_LOCKS].lock()
     }
@@ -260,17 +262,6 @@ impl Cache {
         Ok(Some((handle, first_access)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn mark_recently_accessed(&self, file: &HvFile) -> bool {
-        if !self.mark_lru(file) {
-            return false;
-        }
-        let touched = File::open(file.local_path(&self.dir))
-            .and_then(|handle| touch_if_stale(&handle, &handle.metadata()?));
-        self.report_untouched(file, touched);
-        true
-    }
-
     fn report_untouched(&self, file: &HvFile, touched: io::Result<()>) {
         if let Err(error) = touched {
             let path = file.local_path(&self.dir);
@@ -291,6 +282,12 @@ impl Cache {
             slot.swap(0, Ordering::Relaxed);
         }
     }
+}
+
+/// range 目录里一个文件名对应的 fileid；名字不是规范的 fileid、或不属于这个目录时是 None。
+fn file_in(range: u16, name: &OsStr) -> Option<HvFile> {
+    let name = name.to_str()?;
+    HvFile::parse(name).filter(|file| file.static_range() == range && file.to_string() == name)
 }
 
 fn read_dir(dir: &Path) -> io::Result<fs::ReadDir> {
@@ -391,10 +388,36 @@ mod tests {
         cache.import(&temp, file).unwrap();
     }
 
+    /// 淘汰一轮，记下每次暂停的时长；keep_going 为 false 时第一次暂停就叫它停。
+    fn pruned(cache: &Cache, limit: u64, keep_going: bool) -> (Duration, Vec<Duration>) {
+        let mut pauses = Vec::new();
+        let next = cache.prune(limit, &mut |pause| {
+            pauses.push(pause);
+            keep_going
+        });
+        (next, pauses)
+    }
+
     fn reopened(dir: &Path, settings: &Settings, state_file: &Path) -> Cache {
         let cache = Cache::resume(dir, settings, state_file).unwrap();
         cache.scan(settings, 1);
         cache
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_move_between_filesystems() {
+        // /dev/shm 一般和临时目录不在同一个文件系统上，rename 会报 CrossesDevices；碰巧在同一个，就只走普通的 rename
+        let Ok(from) = tempfile::tempdir_in("/dev/shm") else {
+            return;
+        };
+        let to = tempfile::tempdir().unwrap();
+        let (src, dst) = (from.path().join("file"), to.path().join("file"));
+        fs::write(&src, b"payload").unwrap();
+        move_file(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"payload");
+        assert!(!src.exists());
+        assert_eq!(fs::read_dir(to.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -583,7 +606,7 @@ mod tests {
         assert!(files.iter().all(|f| c3.holds(f)));
         import_new(&c3, temp3.path(), &files[0]);
         assert_eq!(c3.count(), 8);
-        assert!(!c3.mark_recently_accessed(&files[0]));
+        assert!(!c3.mark_lru(&files[0]));
         assert!(c3.delete(&files[0]).unwrap());
         assert!(!c3.delete(&files[0]).unwrap());
 
@@ -607,7 +630,7 @@ mod tests {
         let grown = store_in(dir.path(), 0xffff, 2, DAY);
         let settings = settings_for(&[same, grown]);
         let cache = Cache::open(dir.path(), &settings).unwrap();
-        assert!(cache.mark_recently_accessed(&same));
+        assert!(cache.mark_lru(&same));
         cache.save(&state_file).unwrap();
 
         // 同数目目录信任清单，增多的重新清点，且 LRU 标记保留
@@ -621,7 +644,7 @@ mod tests {
         let cache = reopened(dir.path(), &settings, &state_file);
         assert!(same.local_path(dir.path()).exists() && !grown.local_path(dir.path()).exists());
         assert_eq!(cache.count(), 2);
-        assert!(!cache.mark_recently_accessed(&same));
+        assert!(!cache.mark_lru(&same));
         // 被收回的 range 不走清单
         assert_eq!(reopened(dir.path(), &settings_for(&[same]), &state_file).count(), 1);
         assert!(!dir.path().join("ff").join("ff").exists());
@@ -677,20 +700,19 @@ mod tests {
         assert!(first);
         assert!(age(&stale.local_path(dir.path())) < DAY);
         assert!(!cache.open_file(&stale).unwrap().unwrap().1);
-        assert!(!cache.mark_recently_accessed(&fresh));
+        assert!(!cache.mark_lru(&fresh));
 
         for _ in 0..LRU_SLOTS.div_ceil(LRU_SLOTS_PER_CYCLE) {
             cache.cycle_lru();
         }
-        assert!(cache.mark_recently_accessed(&fresh));
+        assert!(cache.open_file(&fresh).unwrap().unwrap().1);
         assert!(age(&fresh.local_path(dir.path())) > DAY / 2);
 
         fs::write(stale.local_path(dir.path()), b"01234").unwrap();
         assert!(!cache.holds(&stale) && cache.open_file(&stale).unwrap().is_none());
         fs::remove_file(stale.local_path(dir.path())).unwrap();
         assert!(!cache.holds(&stale) && cache.open_file(&stale).unwrap().is_none());
-        // 触发 report_untouched 错误路径（文件不存在时标访问）
-        assert!(cache.mark_recently_accessed(&stale));
+        cache.report_untouched(&stale, Err(io::Error::other("refused")));
 
         // 触发 open_file / delete 非 NotFound 错误路径（父级是普通文件而非目录）
         let bad = made_up(0x1234, 1);
@@ -717,7 +739,7 @@ mod tests {
         let root = dir.path();
         let a1 = store_in(root, 0x0a1b, 1, 200 * DAY);
         let cache = Cache::new(root, &settings_for(&[a1])).unwrap();
-        let never = |_| panic!("nothing should be pruned");
+        let never = &mut |_| -> bool { panic!("nothing should be pruned") };
         assert_eq!(cache.prune(0, never), Duration::from_secs(60));
         cache.scan(&settings_for(&[a1]), 1);
         let size = cache.size_with_overhead();
@@ -730,34 +752,16 @@ mod tests {
         let a3 = store_in(root, 0x0a1b, 3, 100 * DAY);
         let b1 = store_in(root, 0xffff, 1, 150 * DAY);
         let cache = Cache::open(root, &settings_for(&[a1, b1])).unwrap();
-        let mut pauses = Vec::new();
-        assert_eq!(
-            cache.prune(0, |d| {
-                pauses.push(d);
-                true
-            }),
-            Duration::from_secs(1)
-        );
+        let (again, mut pauses) = pruned(&cache, 0, true);
+        assert_eq!(again, Duration::from_secs(1));
         assert_eq!(
             [&a1, &a2, &a3, &b1].map(|f| f.local_path(root).exists()),
             [false, false, true, true]
         );
-        cache.prune(0, |d| {
-            pauses.push(d);
-            true
-        });
+        pauses.extend(pruned(&cache, 0, true).1);
         assert!(!b1.local_path(root).parent().unwrap().exists());
-        cache.prune(0, |d| {
-            pauses.push(d);
-            true
-        });
-        assert_eq!(
-            cache.prune(0, |d| {
-                pauses.push(d);
-                true
-            }),
-            Duration::from_secs(10)
-        );
+        pauses.extend(pruned(&cache, 0, true).1);
+        assert_eq!(pruned(&cache, 0, true), (Duration::from_secs(10), vec![]));
         assert!(pauses[..3].iter().all(|&p| p < GENTLE_PAUSE) && pauses[3] == GENTLE_PAUSE);
 
         // 低于上限时温和暂停，pause 返回 false 时立即停止
@@ -765,11 +769,7 @@ mod tests {
         let files: Vec<_> = (1..=3).map(|s| store_in(dir2.path(), 0x0a1b, s, 10 * DAY)).collect();
         let c2 = Cache::open(dir2.path(), &settings_for(&files)).unwrap();
         let limit = c2.size_with_overhead() / 3 * 2 - 1;
-        let mut p2 = Vec::new();
-        c2.prune(limit, |d| {
-            p2.push(d);
-            true
-        });
+        let p2 = pruned(&c2, limit, true).1;
         assert!(p2[0] < GENTLE_PAUSE && p2[1..] == [GENTLE_PAUSE; 2]);
 
         let dir3 = tempfile::tempdir().unwrap();
@@ -777,12 +777,8 @@ mod tests {
         let x2 = store_in(dir3.path(), 0x0a1b, 2, 10 * DAY);
         let c3 = Cache::open(dir3.path(), &settings_for(&[x1, x2])).unwrap();
         let limit3 = c3.size_with_overhead();
-        let mut p3 = Vec::new();
-        c3.prune(limit3, |d| {
-            p3.push(d);
-            false
-        });
-        assert_eq!((p3.as_slice(), c3.count()), (&[GENTLE_PAUSE][..], 1));
+        assert_eq!(pruned(&c3, limit3, false).1, [GENTLE_PAUSE]);
+        assert_eq!(c3.count(), 1);
 
         // 符号链接按目标文件 mtime 淘汰
         #[cfg(unix)]
@@ -794,7 +790,7 @@ mod tests {
             std::os::unix::fs::symlink(s2.local_path(elsewhere.path()), s2.local_path(d4.path()))
                 .unwrap();
             let c4 = Cache::open(d4.path(), &settings_for(&[s1])).unwrap();
-            c4.prune(0, |_| true);
+            pruned(&c4, 0, true);
             assert_eq!(c4.count(), 0);
             assert!(fs::symlink_metadata(s2.local_path(d4.path())).is_err());
         }
@@ -811,15 +807,15 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - 200 * DAY)
             .unwrap();
-        assert_eq!(c5.prune(0, |_| true), Duration::from_secs(1));
+        assert_eq!(pruned(&c5, 0, true).0, Duration::from_secs(1));
         assert_eq!(c5.count(), 0);
         fs::remove_dir_all(unremovable.local_path(d5.path())).unwrap();
-        assert_eq!(c5.prune(0, |_| true), Duration::from_secs(1));
+        assert_eq!(pruned(&c5, 0, true).0, Duration::from_secs(1));
         assert!(rdir.exists());
 
         fs::remove_dir_all(d5.path().join("0a")).unwrap();
-        assert_eq!(c5.prune(0, |_| true), Duration::from_secs(1));
+        assert_eq!(pruned(&c5, 0, true).0, Duration::from_secs(1));
         assert!(c5.state.lock().ranges.is_empty());
-        assert_eq!(c5.prune(0, |_| true), Duration::from_secs(10));
+        assert_eq!(pruned(&c5, 0, true).0, Duration::from_secs(10));
     }
 }

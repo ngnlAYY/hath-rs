@@ -1,4 +1,4 @@
-//! Periodic background maintenance: keepalive, clock/cert/disk checks, cache pruning, LRU cycling, and blacklists.
+//! 周期性的后台维护：保活、时钟/证书/磁盘检查、缓存淘汰、最近访问表轮转与黑名单。
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -31,24 +31,12 @@ const CLOCK_TOLERANCE: u64 = 86400;
 const MIN_FREE_BYTES: u64 = 104_857_600;
 const PRUNE_RETRY: Duration = Duration::from_secs(60);
 
+/// 在阻塞线程里淘汰一轮；等它的 future 被丢掉后，线程在下一次暂停时立刻收手。
 async fn prune_once(cache: Arc<Cache>, limit: u64) -> Duration {
-    prune_once_with(cache, limit, || {}, || {}).await
-}
-
-async fn prune_once_with(
-    cache: Arc<Cache>,
-    limit: u64,
-    on_pause: impl Fn() + Send + 'static,
-    on_exit: impl FnOnce() + Send + 'static,
-) -> Duration {
     let (_stop, stopped) = mpsc::channel::<()>();
     let pruning = tokio::task::spawn_blocking(move || {
-        let next = cache.prune(limit, |pause| {
-            on_pause();
-            stopped.recv_timeout(pause) == Err(RecvTimeoutError::Timeout)
-        });
-        on_exit();
-        next
+        let on_pause = &mut |pause| stopped.recv_timeout(pause) == Err(RecvTimeoutError::Timeout);
+        cache.prune(limit, on_pause)
     });
     pruning.await.unwrap_or_else(|error| {
         warn!("Pruning the cache failed: {error}");
@@ -288,7 +276,7 @@ mod tests {
     };
     use hath_protocol::sign::{Credentials, sha1_hex};
     use tokio::net::TcpListener;
-    use tokio::sync::{Notify, oneshot};
+    use tokio::sync::Notify;
 
     use super::*;
 
@@ -348,16 +336,14 @@ mod tests {
         let cache = Arc::new(Cache::open(dir.path(), &settings).unwrap());
         let limit = cache.size_with_overhead() + 1;
 
-        let paused = Arc::new(Notify::new());
-        let paused_sig = paused.clone();
-        let (tx, rx) = oneshot::channel();
+        // 删掉第一个文件后线程停在一秒的暂停里；此时丢掉 future，它该立刻收手
         tokio::select! {
-            _ = prune_once_with(cache.clone(), limit, move || paused_sig.notify_one(), || { let _ = tx.send(()); }) => {
-                panic!("all three files went without a pause");
-            }
-            () = paused.notified() => {}
+            _ = prune_once(cache.clone(), limit) => panic!("all three files went without a pause"),
+            () = async { while cache.count() == 3 { tokio::task::yield_now().await } } => {}
         }
-        rx.await.unwrap();
+        while Arc::strong_count(&cache) > 1 {
+            tokio::task::yield_now().await;
+        }
         assert_eq!(cache.count(), 2);
     }
 
@@ -393,7 +379,9 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_srv = calls.clone();
-        let bl_file = fileid.clone();
+        // 三种黑名单项：在缓存里的、不在的、路径上有个普通文件挡着删不掉的
+        let blacklist =
+            [fileid.clone(), format!("{:040x}-1-jpg", 1), format!("1234{:036x}-1-jpg", 1)];
         let (rpc_addr, _) = serve_http(move |head, _| match param(head, "act") {
             "still_alive" => match calls_srv.fetch_add(1, Ordering::Relaxed) {
                 0 => http_reply(200, signed_ok(&[])),
@@ -401,7 +389,10 @@ mod tests {
                 2..=4 => http_reply(500, ""),
                 _ => http_reply(200, "FAIL_NOT_LOGGED_IN"),
             },
-            "get_blacklist" => http_reply(200, signed_ok(&[&bl_file, "not-a-file"])),
+            "get_blacklist" => http_reply(
+                200,
+                signed_ok(&[&blacklist[0], &blacklist[1], &blacklist[2], "not-a-file"]),
+            ),
             _ => http_reply(200, signed_ok(&[])),
         })
         .await;
@@ -409,8 +400,10 @@ mod tests {
         let (rpc, settings) = rpc_client(rpc_addr);
         settings.write().apply("static_ranges", &format!("{:04x}", file.static_range())).unwrap();
         settings.write().server_time_delta = 100_000;
+        settings.write().disk_limit_bytes = 1 << 40;
         let cache = Arc::new(Cache::open(&cache_dir, &settings.read()).unwrap());
         assert_eq!(cache.count(), 1);
+        fs::write(cache_dir.join("12"), b"").unwrap();
 
         let rpc = Arc::new(rpc);
         let server = test_server(rpc.clone(), cache.clone(), settings.clone(), &temp_dir, false);
@@ -432,7 +425,7 @@ mod tests {
         assert!(reason.contains("no longer has a session"), "{reason}");
         assert!(state_file.exists());
 
-        // Exercise remaining periodic loops without 300+ cache state fsyncs.
+        // 其余的周期任务单独跑，免得 run 里跑出三百多次清单落盘。
         let _ = tokio::time::timeout(
             FORGIVE_INTERVAL + Duration::from_secs(1),
             upkeep.forgive_rpc_servers(),
@@ -453,13 +446,20 @@ mod tests {
             tokio::time::timeout(DISK_INTERVAL + Duration::from_secs(1), upkeep.watch_disk_space())
                 .await;
 
-        // Save failure branch & blacklist RPC failure branch.
+        // 清单保存失败，以及黑名单的 RPC 失败。
         save_cache_state(&cache, &dir.path().join("missing/state")).await;
         let (bad_rpc, _) = rpc_client(closed_addr());
         let bad_upkeep = Upkeep { rpc: &bad_rpc, ..upkeep };
         bad_upkeep.process_blacklist(Duration::from_secs(10)).await;
 
-        // Low disk space exit.
+        // 缓存目录查不了剩余空间：只警告，照常往下走。
+        let gone = dir.path().join("gone");
+        let blind = Upkeep { cache_dir: &gone, ..upkeep };
+        let waiting =
+            tokio::time::timeout(DISK_INTERVAL + Duration::from_secs(1), blind.watch_disk_space());
+        assert!(waiting.await.is_err());
+
+        // 磁盘空间不足而退出。
         settings.write().disk_remaining_bytes = u64::MAX;
         let reason = upkeep.watch_disk_space().await;
         assert!(reason.contains("free disk space has dropped below"), "{reason}");
@@ -470,7 +470,7 @@ mod tests {
                 .is_err()
         );
 
-        // Expired certificate exit.
+        // 证书过期而退出。
         let exp_server = test_server(rpc.clone(), cache.clone(), settings.clone(), &temp_dir, true);
         assert!(certificate_expiring(&exp_server));
         let exp_upkeep = Upkeep { server: &exp_server, ..upkeep };

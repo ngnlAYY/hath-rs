@@ -14,7 +14,7 @@ use hath_protocol::settings::Settings;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
-use super::{Cache, LRU_WINDOW, metadata_of, read_dir};
+use super::{Cache, LRU_WINDOW, Tally, file_in, metadata_of, read_dir};
 
 const SCAN_PROGRESS_INTERVAL: u64 = 10_000;
 
@@ -67,21 +67,22 @@ impl Cache {
 
     pub(super) fn scan_range(&self, range: u16, settings: &Settings) {
         let _exclusive = self.lock_dir(range);
-        if !self.state.lock().unscanned.contains(&range) {
-            return;
-        }
+        let remembered = {
+            let mut state = self.state.lock();
+            if !state.unscanned.contains(&range) {
+                return;
+            }
+            state.remembered.remove(&range)
+        };
         let dir = self.range_dir(range);
         let mut entries: Vec<_> = match read_dir(&dir) {
             Ok(entries) => entries.collect(),
             Err(error) => {
                 warn!("Cache: skipped static range {range:04x}: {error}");
-                let mut state = self.state.lock();
-                state.remembered.remove(&range);
-                state.unscanned.remove(&range);
+                self.state.lock().unscanned.remove(&range);
                 return;
             }
         };
-        let remembered = self.state.lock().remembered.remove(&range);
         let trusted = remembered.filter(|tally| {
             tally.count > 0
                 && settings.has_static_range(range)
@@ -89,9 +90,7 @@ impl Cache {
         });
         if let Some(tally) = trusted {
             let mut state = self.state.lock();
-            state.count += tally.count;
-            state.size += tally.size;
-            state.ranges.insert(range, tally);
+            state.absorb(range, tally);
             state.unscanned.remove(&range);
             return;
         }
@@ -100,9 +99,9 @@ impl Cache {
         #[cfg(unix)]
         entries.sort_by_key(|entry| entry.as_ref().map_or(0, std::os::unix::fs::DirEntryExt::ino));
         let recent = SystemTime::now() - LRU_WINDOW;
-        let mut empty = true;
+        let mut found: Option<Tally> = None;
         for entry in entries {
-            let (file, modified) = match self.examine(entry, settings) {
+            let (file, modified) = match examine(entry, range, settings) {
                 Ok(Some(found)) => found,
                 Ok(None) => continue,
                 Err(error) => {
@@ -110,54 +109,55 @@ impl Cache {
                     continue;
                 }
             };
-            empty = false;
-            {
-                let mut state = self.state.lock();
-                state.add(&file, modified);
-                if state.count.is_multiple_of(SCAN_PROGRESS_INTERVAL) {
-                    info!("Cache: loaded {} files so far...", state.count);
-                }
-            }
+            let tally = found.get_or_insert(Tally { count: 0, size: 0, oldest: modified });
+            tally.count += 1;
+            tally.size += u64::from(file.size());
+            tally.oldest = tally.oldest.min(modified);
             if modified > recent {
                 self.mark_lru(&file);
             }
         }
-        if empty && let Err(error) = fs::remove_dir(&dir) {
+        if found.is_none()
+            && let Err(error) = fs::remove_dir(&dir)
+        {
             debug!("Cache: kept {}: {error}", dir.display());
         }
-        self.state.lock().unscanned.remove(&range);
-    }
-
-    fn examine(
-        &self,
-        entry: io::Result<DirEntry>,
-        settings: &Settings,
-    ) -> io::Result<Option<(HvFile, SystemTime)>> {
-        let entry = entry?;
-        let metadata = metadata_of(&entry)?;
-        if !metadata.is_file() {
-            return Ok(None);
-        }
-        let path = entry.path();
-        match self.intact(&path, metadata.len(), settings)? {
-            Some(file) => Ok(Some((file, metadata.modified()?))),
-            None => {
-                debug!("Cache: removing {}", path.display());
-                fs::remove_file(&path)?;
-                Ok(None)
+        let mut state = self.state.lock();
+        if let Some(tally) = found {
+            let before = state.count;
+            state.absorb(range, tally);
+            // 每个目录合并一次，所以在合并后越过整万时报进度
+            let reported = state.count / SCAN_PROGRESS_INTERVAL;
+            if reported > before / SCAN_PROGRESS_INTERVAL {
+                info!("Cache: loaded {} files so far...", reported * SCAN_PROGRESS_INTERVAL);
             }
         }
+        state.unscanned.remove(&range);
     }
+}
 
-    fn intact(&self, path: &Path, len: u64, settings: &Settings) -> io::Result<Option<HvFile>> {
-        let Some(file) = self.file_at(path) else {
-            return Ok(None);
-        };
-        let intact = u64::from(file.size()) == len
-            && settings.is_static_range(&file)
-            && (!settings.verify_cache || sha1_file(path)?.as_ref() == file.hash());
-        Ok(intact.then_some(file))
+/// 检查目录里的一项：合格的文件返回它和修改时间；不是文件的不动；是文件却不合格的删掉。
+fn examine(
+    entry: io::Result<DirEntry>,
+    range: u16,
+    settings: &Settings,
+) -> io::Result<Option<(HvFile, SystemTime)>> {
+    let entry = entry?;
+    let metadata = metadata_of(&entry)?;
+    if !metadata.is_file() {
+        return Ok(None);
     }
+    if let Some(file) = file_in(range, &entry.file_name())
+        && u64::from(file.size()) == metadata.len()
+        && settings.is_static_range(&file)
+        && (!settings.verify_cache || sha1_file(&entry.path())?.as_ref() == file.hash())
+    {
+        return Ok(Some((file, metadata.modified()?)));
+    }
+    let path = entry.path();
+    debug!("Cache: removing {}", path.display());
+    fs::remove_file(&path)?;
+    Ok(None)
 }
 
 fn sha1_file(path: &Path) -> io::Result<Digest> {

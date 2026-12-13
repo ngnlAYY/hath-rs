@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use tracing::{debug, warn};
 
-use super::{Cache, metadata_of, read_dir};
+use super::{Cache, file_in, metadata_of, read_dir};
 
 pub(super) const PRUNE_HEADROOM: u64 = 100 * 1024 * 1024;
 pub(super) const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -13,7 +13,7 @@ pub(super) const GENTLE_PAUSE: Duration = Duration::from_secs(1);
 
 impl Cache {
     /// 缓存逼近或超过 limit 时淘汰最旧的文件；pause 返回 false 表示立刻停止。
-    pub(crate) fn prune(&self, limit: u64, mut pause: impl FnMut(Duration) -> bool) -> Duration {
+    pub(crate) fn prune(&self, limit: u64, pause: &mut dyn FnMut(Duration) -> bool) -> Duration {
         if !self.state.lock().unscanned.is_empty() {
             return Duration::from_secs(60);
         }
@@ -53,8 +53,8 @@ impl Cache {
         let mut working = Instant::now();
         for entry in entries {
             let found = entry.ok().and_then(|entry| {
-                let modified = metadata_of(&entry).and_then(|m| m.modified()).ok()?;
-                Some((self.file_at(&entry.path())?, modified))
+                let file = file_in(range, &entry.file_name())?;
+                Some((file, metadata_of(&entry).and_then(|m| m.modified()).ok()?))
             });
             let Some((file, mut modified)) = found else {
                 continue;
