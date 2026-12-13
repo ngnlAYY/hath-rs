@@ -470,15 +470,67 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::net::TcpStream;
 
     use crate::logging;
-    use crate::rpc::mock::{ID, KEY, http_reply, issue_p12, param, serve_http, signed_ok};
+    use crate::rpc::mock::{
+        ID, KEY, Requests, http_reply, issue_p12, param, serve_http, signed_ok,
+    };
 
     use super::*;
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// 目录齐全、client_login 写好、只在本机上听的选项。
+    fn options_with_login(dir: &std::path::Path) -> Options {
+        let mut opts = storage::tests::options_in(dir);
+        opts.host = Some(Ipv4Addr::LOCALHOST);
+        std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
+            .unwrap();
+        opts
+    }
+
+    fn settings_for(rpc: SocketAddr) -> Settings {
+        let mut settings = Settings::default();
+        settings.apply("rpc_server_ip", &rpc.ip().to_string()).unwrap();
+        settings.apply("rpc_server_port", &rpc.port().to_string()).unwrap();
+        settings.apply("skip_free_space_check", "true").unwrap();
+        settings
+    }
+
+    /// 一切顺利的服务器：`other` 先看一眼 act，要换掉的整个 HTTP 回复由它给出。
+    async fn server(
+        other: impl Fn(&str) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (Settings, u16, Requests) {
+        let listen_port = free_port();
+        let p12 = issue_p12(KEY);
+        let (rpc, requests) = serve_http(move |head, _| {
+            let act = param(head, "act");
+            other(act).unwrap_or_else(|| {
+                http_reply(
+                    200,
+                    match act {
+                        "server_stat" => signed_ok(&[
+                            &format!("min_client_build={CLIENT_BUILD}"),
+                            &format!("cur_client_build={CLIENT_BUILD}"),
+                        ]),
+                        "client_login" => signed_ok(&[&format!("port={listen_port}")]),
+                        "get_cert" => p12.clone(),
+                        _ => signed_ok(&[]),
+                    },
+                )
+            })
+        })
+        .await;
+        (settings_for(rpc), listen_port, requests)
+    }
+
+    fn reply(body: &str) -> Option<Vec<u8>> {
+        Some(http_reply(200, body))
     }
 
     #[tokio::test(start_paused = true)]
@@ -491,11 +543,12 @@ mod tests {
         assert_eq!(run(Ok((opts, Settings::default())), &logs).await, ExitCode::FAILURE);
     }
 
+    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn client_lifecycle_starts_operates_and_shuts_down() {
+        let _turn = signals::testing::TURN.lock().await;
         let dir = tempfile::tempdir().unwrap();
-        let mut opts = storage::tests::options_in(dir.path());
-        opts.host = Some(Ipv4Addr::LOCALHOST);
+        let mut opts = options_with_login(dir.path());
         opts.enable_h3 = true;
         opts.enable_metrics = true;
         opts.metrics_token = Some("0123456789abcdef".to_owned());
@@ -505,31 +558,13 @@ mod tests {
         let written = cli::parse([format!("--config={}", config.display())]).unwrap().0;
         (opts.config, opts.limits) = (written.config, written.limits);
         std::fs::write(&config, "limit-connections = 20\nlimit-upload = 1000000\n").unwrap();
-        std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
-            .unwrap();
 
-        let listen_port = free_port();
-        let p12 = issue_p12(KEY);
-        let (rpc_addr, requests) = serve_http(move |head, _| match param(head, "act") {
-            "server_stat" => http_reply(
-                200,
-                signed_ok(&[
-                    &format!("min_client_build={CLIENT_BUILD}"),
-                    &format!("cur_client_build={CLIENT_BUILD}"),
-                ]),
-            ),
-            "client_login" => http_reply(200, signed_ok(&[&format!("port={listen_port}")])),
-            "get_cert" => http_reply(200, p12.clone()),
-            "still_alive" => http_reply(200, "TERM_BAD_NETWORK"),
-            _ => http_reply(200, signed_ok(&[])),
+        let (settings, _, requests) = server(|act| match act {
+            "still_alive" => reply("TERM_BAD_NETWORK"),
+            "client_settings" => reply("FAIL_TEST"),
+            _ => None,
         })
         .await;
-
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
-        settings.apply("skip_free_space_check", "true").unwrap();
-
         let logs = logging::test_logs();
         assert_eq!(run(Ok((opts, settings)), &logs).await, ExitCode::FAILURE);
 
@@ -550,44 +585,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_start_rejects_bad_login_and_registration_errors() {
+    async fn client_start_stops_on_bad_login_and_bad_certificates() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = storage::tests::options_in(dir.path());
-        std::fs::write(opts.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
-            .unwrap();
-
-        let (rpc_addr, _) = serve_http(|head, _| match param(head, "act") {
-            "server_stat" => http_reply(200, signed_ok(&[])),
-            _ => http_reply(200, "FAIL_CLIENT_KEY_INVALID"),
+        let opts = options_with_login(dir.path());
+        let (settings, _, _) = server(|act| match act {
+            "server_stat" => None,
+            _ => reply("FAIL_CLIENT_KEY_INVALID"),
         })
         .await;
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            let err = Client::start(opts.clone(), settings).await.err().unwrap().to_string();
+            let err = Client::start(opts, settings).await.err().unwrap().to_string();
             assert!(err.contains("Authentication failed"), "{err}");
         }
 
-        let listen_port = free_port();
-        let p12 = issue_p12(KEY);
-        let (rpc_addr, _) = serve_http(move |head, _| match param(head, "act") {
-            "get_cert" => http_reply(200, p12.clone()),
-            "client_login" => http_reply(200, signed_ok(&[&format!("port={listen_port}")])),
-            "client_start" => http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"),
-            _ => http_reply(200, signed_ok(&[])),
+        for (reply, said) in [
+            (http_reply(500, "no"), "Could not retrieve the certificate"),
+            (http_reply(200, "not a certificate"), "Could not start the internal HTTP server"),
+        ] {
+            let opts = options_with_login(&dir.path().join(said));
+            let (settings, _, _) =
+                server(move |act| (act == "get_cert").then(|| reply.clone())).await;
+            let err = Client::start(opts, settings).await.err().unwrap().to_string();
+            assert!(err.contains(said), "{err}");
+        }
+
+        let (settings, _, _) = server(|act| {
+            (act == "client_start").then(|| http_reply(200, "FAIL_OTHER_CLIENT_CONNECTED"))
         })
         .await;
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &rpc_addr.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &rpc_addr.port().to_string()).unwrap();
+        let opts = options_with_login(&dir.path().join("registration"));
+        let err = run_client(Ok((opts, settings)), &logging::test_logs()).await.unwrap_err();
+        assert!(err.to_string().contains("FAIL_OTHER_CLIENT_CONNECTED"), "{err}");
+    }
 
-        let mut opts2 = storage::tests::options_in(&dir.path().join("c2"));
-        opts2.host = Some(Ipv4Addr::LOCALHOST);
-        std::fs::write(opts2.data_dir.join(login::CLIENT_LOGIN_FILENAME), format!("{ID}-{KEY}"))
-            .unwrap();
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_interrupt_during_startup_ends_the_run_without_failure() {
+        use rustix::process::Signal;
+        use tokio::signal::unix::SignalKind;
+
+        let _turn = signals::testing::TURN.lock().await;
+        // 服务器收了连接却不回话：启动卡在头一步，只有中断能结束它
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options_with_login(dir.path());
+        let settings = settings_for(silent.local_addr().unwrap());
+        let interrupted = signals::testing::keep_sending(
+            (SignalKind::terminate(), Signal::TERM),
+            run_client(Ok((opts, settings)), &logging::test_logs()),
+        )
+        .await;
+        assert!(interrupted.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_failed_the_connectivity_test_waits_for_the_interrupt() {
+        use rustix::process::Signal;
+        use tokio::signal::unix::SignalKind;
+
+        let _turn = signals::testing::TURN.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options_with_login(dir.path());
+        opts.nat_forward = true;
+        let (settings, _, requests) =
+            server(|act| (act == "client_start").then(|| http_reply(200, "FAIL_CONNECT_TEST")))
+                .await;
+        let (mut client, scanning) = Client::start(opts, settings).await.unwrap();
+        assert_eq!(client.forwards.len(), 1);
+        client.register().await.unwrap();
+        assert!(!client.registered);
+
         let logs = logging::test_logs();
-        let err = run_client(Ok((opts2, settings)), &logs).await.unwrap_err().to_string();
-        assert!(err.contains("FAIL_OTHER_CLIENT_CONNECTED"), "{err}");
+        let served = signals::testing::keep_sending(
+            (SignalKind::terminate(), Signal::TERM),
+            client.serve(scanning, &logs),
+        )
+        .await;
+        assert!(served.is_ok());
+        assert!(requests.lock().iter().all(|head| param(head, "act") != "client_stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operate_reports_that_nobody_can_connect_any_more_and_shut_down_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let (settings, _, _) =
+            server(|act| (act == "client_stop").then(|| http_reply(200, "FAIL_TEST"))).await;
+        let (mut client, scanning) =
+            Client::start(options_with_login(dir.path()), settings).await.unwrap();
+        let port = client.server.local_addr().port();
+        let _open = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        client.server.stop_listening();
+        let reason = client.operate(scanning, &logging::test_logs()).await;
+        assert!(reason.contains("nobody can connect to this client any more"), "{reason}");
+        client.shut_down().await;
     }
 }

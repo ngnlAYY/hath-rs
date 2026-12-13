@@ -74,6 +74,36 @@ fn ignored_in(status: &str, bit: u32) -> bool {
         .is_some_and(|mask| mask >> bit & 1 == 1)
 }
 
+/// 测试共用：信号发给整个进程，碰信号的测试要轮流来；信号只有已经在等的才收得到，所以要反复发。
+#[cfg(all(test, unix))]
+pub(super) mod testing {
+    use rustix::process::{Signal, getpid, kill_process};
+
+    use super::{SignalKind, signal};
+
+    pub(in crate::bootstrap) static TURN: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    /// 反复给本进程发 `signal`，直到 `work` 做完。
+    pub(in crate::bootstrap) async fn keep_sending<T>(
+        (kind, signal): (SignalKind, Signal),
+        work: impl Future<Output = T>,
+    ) -> T {
+        // 先装上处理函数：信号来得比 work 里的接收者早时，默认动作会杀掉测试进程。
+        drop(self::signal(kind));
+        let nagging = async {
+            loop {
+                kill_process(getpid(), signal).unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            output = work => output,
+            () = nagging => unreachable!(),
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::pin::pin;
@@ -98,6 +128,7 @@ mod tests {
 
     #[tokio::test]
     async fn signals_exit_and_continue_work() {
+        let _turn = testing::TURN.lock().await;
         let mut asked = pin!(asked_to_exit(true));
         assert!(timeout(Duration::ZERO, &mut asked).await.is_err());
         kill_process(getpid(), Signal::HUP).unwrap();

@@ -44,8 +44,9 @@ impl Follower {
 
     /// 文件现在读出来是 text。限额该换时给出新的；同一个毛病只说一回。
     fn look(&mut self, text: io::Result<String>) -> Option<LocalLimits> {
-        let path = self.written.path().to_owned();
-        let (options, others) = match self.written.reread(text) {
+        let reread = self.written.reread(text);
+        let path = self.written.path();
+        let (options, others) = match reread {
             Ok(Some(reread)) => reread,
             Ok(None) => {
                 if self.failure.take().is_some() {

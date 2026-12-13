@@ -959,21 +959,13 @@ mod tests {
             assert!(refused(&[odd]).contains("(invalid value)"));
         }
 
-        assert_eq!(
-            (
-                parsed(&["--nat-forward"]).0.nat_forward,
-                parsed(&["--nat-forward"]).0.nat().is_some()
-            ),
-            (true, false)
-        );
+        for (args, punching) in
+            [(&["--nat-forward"][..], false), (&["--nat-punch", "--nat-forward"][..], true)]
+        {
+            let (opts, _) = parsed(args);
+            assert_eq!((opts.nat_forward, opts.nat().is_some()), (true, punching));
+        }
         assert!(!parsed(&["--nat_forward=false"]).0.nat_forward);
-        assert_eq!(
-            (
-                parsed(&["--nat-punch", "--nat-forward"]).0.nat_forward,
-                parsed(&["--nat-punch", "--nat-forward"]).0.nat().is_some()
-            ),
-            (true, true)
-        );
     }
 
     #[test]

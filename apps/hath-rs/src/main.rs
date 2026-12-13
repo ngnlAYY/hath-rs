@@ -29,18 +29,18 @@ use tokio::runtime::{Builder, Runtime};
 use tracing::error;
 
 fn early_exit(args: &[String]) -> Option<ExitCode> {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let given = |long: &str, short: &str| args.iter().any(|arg| arg == long || arg == short);
+    if given("--help", "-h") {
         print!("{}", bootstrap::help::HELP);
-        return Some(ExitCode::SUCCESS);
-    }
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+    } else if given("--version", "-V") {
         println!(
             "hath-rs {} (Hentai@Home {CLIENT_VERSION} Build {CLIENT_BUILD})",
             env!("CARGO_PKG_VERSION")
         );
-        return Some(ExitCode::SUCCESS);
+    } else {
+        return None;
     }
-    None
+    Some(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
