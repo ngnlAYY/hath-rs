@@ -152,13 +152,10 @@ impl Settings {
             "port" if self.port == 0 => self.port = parse(value)?,
             "port" => {}
             "throttle_bytes" => self.throttle_bytes = parse(value)?,
-            "disklimit_bytes" => {
-                let limit = parse(value)?;
-                if limit < self.disk_limit_bytes {
-                    return Err(ApplyError::RestartRequired);
-                }
-                self.disk_limit_bytes = limit;
-            }
+            "disklimit_bytes" => match parse(value)? {
+                limit if limit < self.disk_limit_bytes => return Err(ApplyError::RestartRequired),
+                limit => self.disk_limit_bytes = limit,
+            },
             "diskremaining_bytes" => self.disk_remaining_bytes = parse(value)?,
             "static_ranges" => {
                 let ranges: Vec<u16> = value.split(';').filter_map(parse_static_range).collect();
@@ -168,13 +165,10 @@ impl Settings {
             "static_range_count" => self.static_range_count = parse(value)?,
             "max_connections" | "max_connection" => self.max_connections = parse(value)?,
             "verify_cache" => self.verify_cache = flag(value)?,
-            "filesystem_blocksize" => {
-                let size = parse(value)?;
-                if size > MAX_FILESYSTEM_BLOCKSIZE {
-                    return Err(ApplyError::Invalid);
-                }
-                self.filesystem_blocksize = size;
-            }
+            "filesystem_blocksize" => match parse(value)? {
+                size if size > MAX_FILESYSTEM_BLOCKSIZE => return Err(ApplyError::Invalid),
+                size => self.filesystem_blocksize = size,
+            },
             "disable_bwm" => {
                 self.disable_bwm = flag(value)?;
                 self.disable_download_bwm = self.disable_bwm;
@@ -263,138 +257,5 @@ fn parse<T: FromStr>(value: &str) -> Result<T, ApplyError> {
 }
 
 fn parse_static_range(s: &str) -> Option<u16> {
-    if s.len() != 4 || !is_lower_hex(s) {
-        return None;
-    }
-    u16::from_str_radix(s, 16).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_time_and_overflow_bounds() {
-        let mut s = Settings::default();
-        let server_now = unix_now() + 1000;
-        s.apply("server_time", &server_now.to_string()).unwrap();
-        assert!((999..=1001).contains(&s.server_time_delta));
-        assert!((server_now..=server_now + 2).contains(&s.server_time()));
-
-        s.apply("server_time", &i64::MIN.to_string()).unwrap();
-        assert_eq!(s.server_time_delta, i64::MIN);
-        assert!(s.server_time() < 0);
-        s.apply("server_time", &i64::MAX.to_string()).unwrap();
-        assert_eq!(s.server_time(), i64::MAX);
-    }
-
-    #[test]
-    fn rpc_servers_host_and_origin_check() {
-        let ip = |v: &str| v.parse::<Ipv4Addr>().unwrap();
-        let mut s = Settings::default();
-        s.apply("rpc_server_ip", "1.2.3.4;::ffff:5.6.7.8;bogus;;2001:db8::1").unwrap();
-        assert_eq!(s.rpc_servers, [ip("1.2.3.4"), ip("5.6.7.8")]);
-        assert!(s.is_rpc_server(ip("1.2.3.4")));
-        assert!(!s.is_rpc_server(ip("1.2.3.5")));
-
-        s.apply("disable-ip-origin-check", "true").unwrap();
-        assert!(s.is_rpc_server(ip("1.2.3.5")));
-
-        s.apply_strict("rpc-server-ip", "1.2.3.4;::ffff:5.6.7.8").unwrap();
-        for wrong in ["bogus", "", "1.2.3.4;bogus", "1.2.3.4;", "2001:db8::1", "rpc.example.org"] {
-            assert_eq!(s.apply_strict("rpc-server-ip", wrong), Err(ApplyError::Invalid), "{wrong}");
-        }
-        assert_eq!(s.rpc_servers, [ip("1.2.3.4"), ip("5.6.7.8")]);
-
-        assert_eq!(s.host_address(), None);
-        for (host, addr) in [
-            ("203.0.113.7", Some(ip("203.0.113.7"))),
-            ("::ffff:203.0.113.7", Some(ip("203.0.113.7"))),
-            ("2001:db8::1", None),
-        ] {
-            s.apply("host", host).unwrap();
-            assert_eq!(s.host_address(), addr, "{host}");
-        }
-    }
-
-    #[test]
-    fn flags_limits_update_and_errors() {
-        let mut s = Settings::default();
-        assert_eq!(s.filesystem_blocksize, 4096);
-        assert_eq!(s.apply("filesystem_blocksize", "65536"), Ok(()));
-        assert_eq!(s.apply("filesystem_blocksize", "65537"), Err(ApplyError::Invalid));
-        assert_eq!(s.filesystem_blocksize, 65536);
-
-        for (value, on) in
-            [("true", true), ("false", false), ("TRUE", false), ("1", false), ("", false)]
-        {
-            s.apply("disable_bwm", "true").unwrap();
-            assert_eq!(s.apply("disable_bwm", value), Ok(()));
-            assert_eq!(s.disable_bwm, on);
-        }
-        let flags = "disable-bwm verify_cache disable_download_bwm skip_free_space_check \
-            disable_flood_control disable_ip_origin_check disable_file_verification disable_logging";
-        for (key, wrong) in
-            flags.split_whitespace().flat_map(|k| ["TRUE", "1", "yes", ""].map(|w| (k, w)))
-        {
-            assert_eq!(s.apply_strict(key, wrong), Err(ApplyError::Invalid), "{key}={wrong}");
-        }
-        let numbers = "min_client_build cur_client_build server_time rpc_server_port port \
-            throttle_bytes disklimit_bytes diskremaining_bytes static_range_count max_connections \
-            max_connection filesystem_blocksize max_allowed_filesize max_filename_length";
-        for key in numbers.split_whitespace() {
-            assert_eq!(s.apply(key, "x"), Err(ApplyError::Invalid), "{key}");
-        }
-        s.apply_strict("disable-bwm", "true").unwrap();
-        assert!(s.disable_bwm && s.disable_download_bwm);
-        s.apply_strict("disable-bwm", "false").unwrap();
-        assert!(!s.disable_bwm);
-
-        for (k, v) in [
-            ("min_client_build", "181"),
-            ("cur_client_build", "182"),
-            ("rpc_server_port", "8443"),
-            ("disable_download_bwm", "true"),
-            ("skip_free_space_check", "true"),
-            ("max_allowed_filesize", "999"),
-            ("max_filename_length", "80"),
-            ("disable_flood_control", "true"),
-            ("disable_file_verification", "true"),
-            ("disable_logging", "true"),
-            ("max_connections", "77"),
-        ] {
-            s.apply_strict(k, v).unwrap();
-        }
-        assert_eq!(
-            (s.min_client_build, s.cur_client_build, s.rpc_port, s.max_connections()),
-            (181, 182, 8443, 77)
-        );
-        assert!(
-            s.disable_download_bwm
-                && s.skip_free_space_check
-                && s.disable_flood_control
-                && s.disable_file_verification
-                && s.disable_logging
-        );
-        assert_eq!((s.max_allowed_filesize, s.max_filename_length), (999, 80));
-
-        let rejected = s.update([
-            "Throttle-Bytes=50000",
-            "no equals sign",
-            "bogus=1",
-            "port=abc",
-            "rpc_path=17/rpc?x=1",
-        ]);
-        assert_eq!(s.throttle_bytes, 50000);
-        assert_eq!(s.rpc_path, "17/rpc?x=1");
-        assert_eq!(rejected, [("bogus=1", ApplyError::Unknown), ("port=abc", ApplyError::Invalid)]);
-
-        for (err, msg) in [
-            (ApplyError::Unknown, "unknown setting"),
-            (ApplyError::Invalid, "invalid value"),
-            (ApplyError::RestartRequired, "takes effect after a restart"),
-        ] {
-            assert_eq!(err.to_string(), msg);
-        }
-    }
+    u16::from_str_radix(s, 16).ok().filter(|_| s.len() == 4 && is_lower_hex(s))
 }

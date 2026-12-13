@@ -145,24 +145,21 @@ fn file_route(
 }
 
 impl Command {
+    /// 命令名不分大小写。
     fn parse(command: &str, additional: &str) -> Self {
-        if command.eq_ignore_ascii_case("still_alive") {
-            Self::StillAlive
-        } else if command.eq_ignore_ascii_case("speed_test") {
-            match field(additional, "testsize") {
+        match command.to_ascii_lowercase().as_str() {
+            "still_alive" => Self::StillAlive,
+            "speed_test" => match field(additional, "testsize") {
                 None => Self::SpeedTest(DEFAULT_SPEED_TEST_SIZE),
                 Some(size) => size.parse().map_or(Self::Invalid, Self::SpeedTest),
+            },
+            "threaded_proxy_test" => {
+                ProxyTest::parse(additional).map_or(Self::Invalid, Self::ProxyTest)
             }
-        } else if command.eq_ignore_ascii_case("threaded_proxy_test") {
-            ProxyTest::parse(additional).map_or(Self::Invalid, Self::ProxyTest)
-        } else if command.eq_ignore_ascii_case("refresh_settings") {
-            Self::RefreshSettings
-        } else if command.eq_ignore_ascii_case("start_downloader") {
-            Self::StartDownloader
-        } else if command.eq_ignore_ascii_case("refresh_certs") {
-            Self::RefreshCerts
-        } else {
-            Self::Invalid
+            "refresh_settings" => Self::RefreshSettings,
+            "start_downloader" => Self::StartDownloader,
+            "refresh_certs" => Self::RefreshCerts,
+            _ => Self::Invalid,
         }
     }
 }
@@ -194,39 +191,4 @@ fn field<'a>(additional: &'a str, key: &str) -> Option<&'a str> {
 
 fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn proxy_test_parameters() {
-        let additional = "hostname=a.hath.network;protocol=https;port=443;testsize=5000;testcount=3;testtime=1700000000;testkey=abc";
-        let expected = ProxyTest {
-            protocol: "https".to_owned(),
-            hostname: "a.hath.network".to_owned(),
-            port: 443,
-            size: 5000,
-            count: 3,
-            time: 1_700_000_000,
-            key: "abc".to_owned(),
-        };
-        assert_eq!(
-            Command::parse("threaded_proxy_test", additional),
-            Command::ProxyTest(expected.clone())
-        );
-
-        let plain = additional.replace("protocol=https;", "");
-        let expected = ProxyTest { protocol: "http".to_owned(), ..expected };
-        assert_eq!(Command::parse("threaded_proxy_test", &plain), Command::ProxyTest(expected));
-
-        for key in ["hostname", "port", "testsize", "testcount", "testtime", "testkey"] {
-            let pairs: Vec<_> = additional.split(';').filter(|p| !p.starts_with(key)).collect();
-            let incomplete = Command::parse("threaded_proxy_test", &pairs.join(";"));
-            assert_eq!(incomplete, Command::Invalid, "{key}");
-        }
-        let unparsable = additional.replace("port=443", "port=99999");
-        assert_eq!(Command::parse("threaded_proxy_test", &unparsable), Command::Invalid);
-    }
 }

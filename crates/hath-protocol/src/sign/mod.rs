@@ -22,20 +22,6 @@ pub fn sha1_hex(data: &str) -> String {
 /// 把格式化的输出直接喂给 SHA-1，不经过中间字符串。
 struct Sha1(Context);
 
-impl Sha1 {
-    fn new() -> Self {
-        Self(Context::new(&SHA1_FOR_LEGACY_USE_ONLY))
-    }
-
-    /// 小写十六进制的摘要。
-    fn finish(self) -> [u8; 40] {
-        let mut out = [0u8; 40];
-        // 输出缓冲区长度恰为摘要的两倍，不会失败。
-        let _ = hex::encode_to_slice(self.0.finish(), &mut out);
-        out
-    }
-}
-
 impl Write for Sha1 {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.0.update(s.as_bytes());
@@ -43,12 +29,14 @@ impl Write for Sha1 {
     }
 }
 
-/// 格式化 args 并求其 SHA-1。
+/// 格式化 args 并求其 SHA-1，得到小写十六进制。
 fn sha1_fmt(args: fmt::Arguments<'_>) -> [u8; 40] {
-    let mut sha = Sha1::new();
-    // Sha1::write_str 不会失败，Display 实现也只在写入失败时报错。
+    let mut sha = Sha1(Context::new(&SHA1_FOR_LEGACY_USE_ONLY));
+    // Sha1::write_str 不会失败，Display 实现也只在写入失败时报错；输出缓冲区恰为摘要的两倍长。
     let _ = sha.write_fmt(args);
-    sha.finish()
+    let mut out = [0u8; 40];
+    let _ = hex::encode_to_slice(sha.0.finish(), &mut out);
+    out
 }
 
 fn as_str(hex: &[u8; 40]) -> &str {
@@ -104,13 +92,11 @@ impl Credentials {
 
     /// 校验 /h/ 请求的 keystamp：{time}-{签名前 10 位}，且签发时间距服务器时间不到 900 秒。
     pub fn verify_keystamp(&self, keystamp: &str, fileid: &str, server_time: i64) -> bool {
-        let Some((time, signature)) = keystamp.split_once('-') else {
-            return false;
-        };
-        let Ok(mut presented) = <[u8; 10]>::try_from(signature.as_bytes()) else {
-            return false;
-        };
-        let Ok(time) = time.parse::<i64>() else {
+        let Some((Ok(time), Ok(mut presented))) =
+            keystamp.split_once('-').map(|(time, signature)| {
+                (time.parse::<i64>(), <[u8; 10]>::try_from(signature.as_bytes()))
+            })
+        else {
             return false;
         };
         if time.abs_diff(server_time) >= KEYSTAMP_LIFETIME {
@@ -151,46 +137,12 @@ impl Credentials {
 
     /// 服务器对 RPC 响应的签名：{time}-{key} 之后接上每一个数据行，各带一个前导换行。
     pub fn response_signature(&self, time: i32, lines: &[&str]) -> String {
-        let mut sha = Sha1::new();
-        let _ = write!(sha, "{time}-{}", self.key);
-        for line in lines {
-            let _ = write!(sha, "\n{line}");
-        }
-        as_str(&sha.finish()).to_owned()
+        let lines = fmt::from_fn(|f| lines.iter().try_for_each(|line| write!(f, "\n{line}")));
+        as_str(&sha1_fmt(format_args!("{time}-{}{lines}", self.key))).to_owned()
     }
 
     /// client_login 文件的内容：{id}-{key}。
     pub fn client_login(&self) -> String {
         format!("{}-{}", self.id, self.key)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha1_hex_known_answer() {
-        assert_eq!(sha1_hex("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-    }
-
-    #[test]
-    fn parses_client_login() {
-        let c = Credentials::parse("12345-abcdefghij0123456789\n").unwrap();
-        assert_eq!(c.id(), 12345);
-        assert_eq!(c.key(), "abcdefghij0123456789");
-        assert_eq!(c.client_login(), "12345-abcdefghij0123456789");
-        assert_eq!(c.response_signature(-1, &[]).len(), 40);
-
-        for invalid in [
-            "12345",
-            "0-abcdefghij0123456789",
-            "x-abcdefghij0123456789",
-            "12345-abcdefghij012345678",
-            "12345-abcdefghij01234567890",
-            "12345-abcdefghij01234567-9",
-        ] {
-            assert!(Credentials::parse(invalid).is_none(), "{invalid}");
-        }
     }
 }

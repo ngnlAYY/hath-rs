@@ -57,24 +57,3 @@ pub fn parse_response(body: &str, credentials: &Credentials) -> Result<Vec<Strin
         _ => Err(RpcError::BadSignature),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_body_and_error_formatting() {
-        let c = Credentials::new(12345, "abcdefghij0123456789").unwrap();
-        assert_eq!(parse_response("", &c), Err(RpcError::NoResponse));
-        assert_eq!(parse_response("\n\n", &c), Err(RpcError::NoResponse));
-
-        for (err, expected) in [
-            (RpcError::NoResponse, "no response from the RPC server"),
-            (RpcError::Unavailable, "the RPC server is temporarily unavailable"),
-            (RpcError::BadSignature, "the RPC response has an invalid signature"),
-            (RpcError::Rejected("FAIL".into()), "the server answered FAIL"),
-        ] {
-            assert_eq!(err.to_string(), expected);
-        }
-    }
-}

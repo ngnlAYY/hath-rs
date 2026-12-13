@@ -25,47 +25,31 @@ pub enum FileType {
     Jxl,
 }
 
+/// 每种类型在 fileid 里的名字和发送时的 Content-Type，按 FileType 变体的顺序排。
+const TYPES: [(FileType, &str, &str); 8] = [
+    (FileType::Jpg, "jpg", "image/jpeg"),
+    (FileType::Png, "png", "image/png"),
+    (FileType::Gif, "gif", "image/gif"),
+    (FileType::Mp4, "mp4", "video/mp4"),
+    (FileType::Wbm, "wbm", "video/webm"),
+    (FileType::Wbp, "wbp", "image/webp"),
+    (FileType::Avf, "avf", "image/avif"),
+    (FileType::Jxl, "jxl", "image/jxl"),
+];
+
 impl FileType {
     fn parse(s: &str) -> Option<Self> {
-        Some(match s {
-            "jpg" => Self::Jpg,
-            "png" => Self::Png,
-            "gif" => Self::Gif,
-            "mp4" => Self::Mp4,
-            "wbm" => Self::Wbm,
-            "wbp" => Self::Wbp,
-            "avf" => Self::Avf,
-            "jxl" => Self::Jxl,
-            _ => return None,
-        })
+        TYPES.iter().find(|&&(_, name, _)| name == s).map(|&(kind, _, _)| kind)
     }
 
     /// fileid 里使用的三字母类型名。
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Jpg => "jpg",
-            Self::Png => "png",
-            Self::Gif => "gif",
-            Self::Mp4 => "mp4",
-            Self::Wbm => "wbm",
-            Self::Wbp => "wbp",
-            Self::Avf => "avf",
-            Self::Jxl => "jxl",
-        }
+        TYPES[self as usize].1
     }
 
     /// 发送该类型文件时的 Content-Type。
     pub fn mime(self) -> &'static str {
-        match self {
-            Self::Jpg => "image/jpeg",
-            Self::Png => "image/png",
-            Self::Gif => "image/gif",
-            Self::Mp4 => "video/mp4",
-            Self::Wbm => "video/webm",
-            Self::Wbp => "image/webp",
-            Self::Avf => "image/avif",
-            Self::Jxl => "image/jxl",
-        }
+        TYPES[self as usize].2
     }
 }
 
@@ -83,14 +67,13 @@ impl HvFile {
     /// 解析 fileid；格式不合规时返回 None。
     pub fn parse(fileid: &str) -> Option<Self> {
         let mut parts = fileid.split('-');
-        let (hash, size, third) = (parts.next()?, parts.next()?, parts.next()?);
+        // split 至少给出一段，第一段不会缺。
+        let (hash, size, third) = (parts.next().unwrap_or_default(), parts.next()?, parts.next()?);
         let (xres, yres, kind) = match parts.next() {
             None => (0, 0, third),
             Some(yres) => {
-                let kind = parts.next()?;
-                if parts.next().is_some() {
-                    return None;
-                }
+                // 第五段是类型，之后不能再有。
+                let kind = parts.next().filter(|_| parts.next().is_none())?;
                 (decimal(third, 5)?, decimal(yres, 5)?, kind)
             }
         };
