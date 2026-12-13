@@ -29,7 +29,9 @@ pub(super) fn tags(html: &str) -> Vec<Tag> {
         rest = after;
         if !tag.closing && RAW_TEXT.contains(&tag.name.as_str()) {
             let closing = format!("</{}", tag.name);
-            rest = rest.to_ascii_lowercase().find(&closing).map_or("", |at| &rest[at..]);
+            let found = (rest.as_bytes().windows(closing.len()))
+                .position(|window| window.eq_ignore_ascii_case(closing.as_bytes()));
+            rest = found.map_or("", |at| &rest[at..]);
         }
         tags.push(tag);
     }
@@ -145,9 +147,9 @@ mod tests {
         );
         assert_eq!(
             read(
-                r#"<input value="a &amp; b &lt;&gt; &quot;c&quot; &#039;d&#x27; &#30418; &nbsp;">"#
+                r#"<input value="a &amp; b &lt;&gt; &quot;c&quot; &#039;d&#x27; &apos;e&apos; &#30418; &nbsp;">"#
             ),
-            ["input value=a & b <> \"c\" 'd' 盒 \u{a0}"]
+            ["input value=a & b <> \"c\" 'd' 'e' 盒 \u{a0}"]
         );
         assert_eq!(
             read(r#"<input value="&copy; &bogus; AT&T &#xZZ; &#1114112; a&b">"#),

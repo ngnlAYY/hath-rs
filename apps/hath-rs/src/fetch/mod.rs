@@ -17,6 +17,7 @@ use hath_protocol::CLIENT_VERSION;
 use hyper::body::Body;
 use hyper::client::conn::http1;
 use hyper::header::{ACCEPT, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, USER_AGENT};
+use hyper::http::uri::PathAndQuery;
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::crypto::CryptoProvider;
@@ -52,8 +53,12 @@ impl FetchError {
         Self { reason: reason.into(), status: None, unreached: false }
     }
 
+    fn of(error: impl fmt::Display) -> Self {
+        Self::new(error.to_string())
+    }
+
     fn while_connecting(error: io::Error) -> Self {
-        Self { unreached: true, ..Self::from(error) }
+        Self { unreached: true, ..Self::of(error) }
     }
 
     fn refused(status: StatusCode) -> Self {
@@ -77,18 +82,6 @@ impl fmt::Display for FetchError {
 
 impl Error for FetchError {}
 
-macro_rules! from_err {
-    ($($ty:ty),+ $(,)?) => {
-        $(impl From<$ty> for FetchError {
-            fn from(error: $ty) -> Self {
-                Self::new(error.to_string())
-            }
-        })+
-    };
-}
-
-from_err!(io::Error, hyper::http::Error, rustls::Error);
-
 impl From<hyper::Error> for FetchError {
     fn from(error: hyper::Error) -> Self {
         let mut reason = error.to_string();
@@ -111,8 +104,6 @@ pub(crate) struct Limits {
 struct Target {
     uri: Uri,
     secure: bool,
-    host: String,
-    port: u16,
 }
 
 impl Target {
@@ -127,35 +118,43 @@ impl Target {
             "https" => true,
             _ => return None,
         };
-        let host = uri.host()?.to_owned();
-        let port = uri.port_u16().unwrap_or_else(|| default_port(secure));
-        Some(Self { uri, secure, host, port })
+        uri.host()?;
+        Some(Self { uri, secure })
+    }
+
+    /// `at` 已确认有主机名。
+    fn host(&self) -> &str {
+        self.uri.host().unwrap_or_default()
+    }
+
+    fn port(&self) -> u16 {
+        self.uri.port_u16().unwrap_or_else(|| default_port(self.secure))
     }
 
     fn request(
         &self,
         headers: &[(&str, &str)],
         form: Option<&str>,
-        absolute: bool,
-        proxy_auth: Option<&str>,
+        forwarder: Option<&Proxy>,
     ) -> Result<Request<String>, FetchError> {
-        let raw_host = self.uri.host().unwrap_or_default();
-        let host: Cow<'_, str> = match self.uri.port_u16() {
+        let host = match self.uri.port_u16() {
             Some(port) if port != default_port(self.secure) => {
-                Cow::Owned(format!("{raw_host}:{port}"))
+                Cow::Owned(format!("{}:{port}", self.host()))
             }
-            _ => Cow::Borrowed(raw_host),
+            _ => Cow::Borrowed(self.host()),
         };
-        let target: Cow<'_, str> = if absolute {
-            Cow::Owned(self.uri.to_string())
+        let target = if forwarder.is_some() {
+            self.uri.clone()
         } else {
-            Cow::Borrowed(
-                self.uri.path_and_query().map_or("/", hyper::http::uri::PathAndQuery::as_str),
-            )
+            self.uri
+                .path_and_query()
+                .cloned()
+                .unwrap_or_else(|| PathAndQuery::from_static("/"))
+                .into()
         };
         let mut request = Request::builder()
             .method(if form.is_some() { Method::POST } else { Method::GET })
-            .uri(target.as_ref())
+            .uri(target)
             .header(HOST, host.as_ref())
             .header(USER_AGENT, AGENT.as_str())
             .header(ACCEPT, "*/*")
@@ -166,10 +165,10 @@ impl Target {
         for &(name, value) in headers {
             request = request.header(name, value);
         }
-        if let Some(auth) = proxy_auth {
+        if let Some(auth) = forwarder.and_then(Proxy::authorization) {
             request = request.header("Proxy-Authorization", auth);
         }
-        Ok(request.body(form.map_or_else(String::new, str::to_owned))?)
+        request.body(form.map_or_else(String::new, str::to_owned)).map_err(FetchError::of)
     }
 
     fn redirected<B>(&self, response: &Response<B>) -> Option<Self> {
@@ -233,16 +232,16 @@ impl Fetcher {
             ..rustls::crypto::aws_lc_rs::default_provider()
         };
         let tls = ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()?
+            .with_safe_default_protocol_versions()
+            .map_err(FetchError::of)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let proxy = match proxy {
-            Some(url) => Some(
+        let proxy = proxy
+            .map(|url| {
                 Proxy::parse(url)
-                    .ok_or_else(|| FetchError::new("the proxy address is not understood"))?,
-            ),
-            None => None,
-        };
+                    .ok_or_else(|| FetchError::new("the proxy address is not understood"))
+            })
+            .transpose()?;
         Ok(Self { tls: TlsConnector::from(Arc::new(tls)), proxy, local })
     }
 
@@ -254,30 +253,11 @@ impl Fetcher {
         limits: Limits,
         via_proxy: bool,
     ) -> Result<Incoming, FetchError> {
-        let deadline = Instant::now() + limits.total;
-        let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
-        let mut target = Target::parse(url)?;
-        for _ in 0..=MAX_REDIRECTS {
-            let (response, driver) =
-                self.answer(&target, headers, None, &mut proxy, limits.stall, deadline).await?;
-            if let Some(next) = target.redirected(&response) {
-                target = next;
-                continue;
-            }
-            if !response.status().is_success() {
-                return Err(FetchError::refused(response.status()));
-            }
-            let length = response
-                .headers()
-                .get(CONTENT_LENGTH)
-                .and_then(|length| length.to_str().ok()?.parse().ok())
-                .ok_or_else(|| FetchError::new("the remote host did not send Content-Length"))?;
-            return Ok(Incoming {
-                length,
-                body: Payload::of(response, driver, limits.stall, deadline),
-            });
+        let incoming = self.open(url, headers, None, limits, via_proxy, true).await?;
+        if incoming.length.is_none() {
+            return Err(FetchError::new("the remote host did not send Content-Length"));
         }
-        Err(FetchError::new("the remote host redirected too many times"))
+        Ok(incoming)
     }
 
     /// 请求完整网页（`form` 非 `None` 时为 POST）；不跟随重定向，上限 1 MiB。
@@ -289,15 +269,7 @@ impl Fetcher {
         limits: Limits,
         via_proxy: bool,
     ) -> Result<String, FetchError> {
-        let deadline = Instant::now() + limits.total;
-        let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
-        let target = Target::parse(url)?;
-        let (response, driver) =
-            self.answer(&target, headers, form, &mut proxy, limits.stall, deadline).await?;
-        if !response.status().is_success() {
-            return Err(FetchError::refused(response.status()));
-        }
-        let mut body = Payload::of(response, driver, limits.stall, deadline);
+        let mut body = self.open(url, headers, form, limits, via_proxy, false).await?;
         let mut page = Vec::new();
         while let Some(chunk) = body.chunk().await? {
             if page.len() + chunk.len() > MAX_PAGE {
@@ -306,6 +278,44 @@ impl Fetcher {
             page.extend_from_slice(&chunk);
         }
         Ok(String::from_utf8_lossy(&page).into_owned())
+    }
+
+    /// 发出请求并等到响应头；非 2xx 一律按拒收处理。
+    async fn open(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        form: Option<&str>,
+        limits: Limits,
+        via_proxy: bool,
+        follow: bool,
+    ) -> Result<Incoming, FetchError> {
+        let deadline = Instant::now() + limits.total;
+        let mut proxy = self.proxy.as_ref().filter(|_| via_proxy);
+        let mut target = Target::parse(url)?;
+        for _ in 0..=MAX_REDIRECTS {
+            let (response, driver) =
+                self.answer(&target, headers, form, &mut proxy, limits.stall, deadline).await?;
+            if follow && let Some(next) = target.redirected(&response) {
+                target = next;
+                continue;
+            }
+            if !response.status().is_success() {
+                return Err(FetchError::refused(response.status()));
+            }
+            let length = response
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|length| length.to_str().ok()?.parse().ok());
+            return Ok(Incoming {
+                length,
+                body: response.into_body(),
+                deadline,
+                stall: limits.stall,
+                _driver: driver,
+            });
+        }
+        Err(FetchError::new("the remote host redirected too many times"))
     }
 
     async fn answer(
@@ -340,22 +350,21 @@ impl Fetcher {
         stall: Duration,
     ) -> Result<(Response<hyper::body::Incoming>, Driver), FetchError> {
         let forwarder = proxy.filter(|proxy| !target.secure && proxy.kind == Kind::Http);
-        let auth = forwarder.and_then(Proxy::authorization);
-        let request = target.request(headers, form, forwarder.is_some(), auth)?;
+        let request = target.request(headers, form, forwarder)?;
         if !target.secure {
             let stream = within(CONNECT_TIMEOUT, self.reach(target, proxy)).await?;
             return converse(stream, request, stall).await;
         }
         let secured = async {
             let stream = self.reach(target, proxy).await?;
-            let name = ServerName::try_from(target.host.clone()).map_err(io::Error::other)?;
+            let name = ServerName::try_from(target.host()).map_err(io::Error::other)?.to_owned();
             self.tls.connect(name, stream).await
         };
         converse(within(CONNECT_TIMEOUT, secured).await?, request, stall).await
     }
 
     async fn reach(&self, target: &Target, proxy: Option<&Proxy>) -> io::Result<TcpStream> {
-        let (host, port) = (target.host.as_str(), target.port);
+        let (host, port) = (target.host(), target.port());
         let Some(proxy) = proxy else {
             return dial::dial(host, port, self.local).await;
         };
@@ -401,40 +410,22 @@ where
 
 /// 正在接收的响应体及长度。
 pub(crate) struct Incoming {
-    length: u64,
-    body: Payload,
-}
-
-impl Incoming {
-    /// 响应头声明的 `Content-Length`。
-    pub(crate) fn length(&self) -> u64 {
-        self.length
-    }
-
-    /// 读取下一块数据；结束返回 `None`。
-    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
-        self.body.chunk().await
-    }
-}
-
-struct Payload {
+    /// `page` 不要求有；`get` 在返回前已确认有。
+    length: Option<u64>,
     body: hyper::body::Incoming,
     deadline: Instant,
     stall: Duration,
     _driver: Driver,
 }
 
-impl Payload {
-    fn of(
-        response: Response<hyper::body::Incoming>,
-        driver: Driver,
-        stall: Duration,
-        deadline: Instant,
-    ) -> Self {
-        Self { body: response.into_body(), deadline, stall, _driver: driver }
+impl Incoming {
+    /// 响应头声明的 `Content-Length`。
+    pub(crate) fn length(&self) -> u64 {
+        self.length.unwrap_or_default()
     }
 
-    async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
+    /// 读取下一块数据；结束返回 `None`。
+    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, FetchError> {
         loop {
             let patience = Instant::now() + self.stall;
             let (wait, reason) = if patience < self.deadline {
@@ -456,20 +447,14 @@ impl Payload {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use rustls::ServerConfig;
     use rustls::pki_types::PrivatePkcs8KeyDer;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::fetch::integration_tests as helper;
-
-    const LIMITS: Limits = Limits { stall: Duration::from_secs(5), total: Duration::from_secs(5) };
-
-    type Heads = Arc<Mutex<Vec<String>>>;
+    use crate::fetch::integration_tests::{self as helper, LIMITS, Requests, body};
 
     fn identity() -> (RootCertStore, TlsAcceptor) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -487,33 +472,34 @@ mod tests {
         (roots, TlsAcceptor::from(Arc::new(config)))
     }
 
-    async fn serve_tls(acceptor: TlsAcceptor, tunnelled: bool, socks5: bool) -> (u16, Heads) {
+    /// 一个 TLS 服务器；`via` 为它假扮的代理种类（`None` 即直连）。
+    async fn serve_tls(acceptor: TlsAcceptor, via: Option<Kind>) -> (u16, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let heads = Heads::default();
+        let heads = Requests::default();
         let seen = heads.clone();
         tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                if tunnelled {
-                    let h = helper::read_head(&mut socket).await;
-                    seen.lock().unwrap().push(h);
-                    socket.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
-                } else if socks5 {
-                    let mut g = [0; 3];
-                    socket.read_exact(&mut g).await.unwrap();
-                    socket.write_all(&[5, 0]).await.unwrap();
-                    let mut h = [0; 5];
-                    socket.read_exact(&mut h).await.unwrap();
-                    let mut rest = vec![0; usize::from(h[4]) + 2];
-                    socket.read_exact(&mut rest).await.unwrap();
-                    socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                match via {
+                    Some(Kind::Http) => {
+                        let head = helper::read_head(&mut socket).await;
+                        seen.lock().unwrap().push(head);
+                        socket
+                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await
+                            .unwrap();
+                    }
+                    Some(Kind::Socks) => {
+                        helper::socks_accept(&mut socket, 0).await;
+                    }
+                    None => {}
                 }
                 let Ok(mut secured) = acceptor.accept(socket).await else {
                     continue;
                 };
-                let h = helper::read_head(&mut secured).await;
-                seen.lock().unwrap().push(h);
+                let head = helper::read_head(&mut secured).await;
+                seen.lock().unwrap().push(head);
                 secured
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
                     .await
@@ -524,13 +510,8 @@ mod tests {
         (port, heads)
     }
 
-    async fn fetch(fetcher: &Fetcher, url: &str) -> Result<Vec<u8>, FetchError> {
-        let mut incoming = fetcher.get(url, &[], LIMITS, true).await?;
-        let mut body = Vec::new();
-        while let Some(chunk) = incoming.chunk().await? {
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+    async fn fetch(fetcher: &Fetcher, url: &str) -> Result<String, FetchError> {
+        body(fetcher.get(url, &[], LIMITS, true).await?).await
     }
 
     #[test]
@@ -541,7 +522,7 @@ mod tests {
             ("https://files.example:443/x", "files.example"),
             ("http://files.example:443/x", "files.example:443"),
         ] {
-            let req = Target::parse(url).unwrap().request(&[], None, false, None).unwrap();
+            let req = Target::parse(url).unwrap().request(&[], None, None).unwrap();
             assert_eq!(req.headers()[HOST], host, "{url}");
         }
         for odd in ["ftp://files.example/x", "files.example/x", "/x", "http://", "http:///x"] {
@@ -559,46 +540,41 @@ mod tests {
         }
         let no_loc = Response::builder().status(StatusCode::FOUND).body(()).unwrap();
         assert!(base.redirected(&no_loc).is_none());
+        assert!(base.request(&[("Cookie", "a\nb")], None, None).is_err());
     }
 
     #[tokio::test]
     async fn https_direct_http_tunnel_socks5_and_unknown_issuer() {
         let (roots, acceptor) = identity();
-        let (port, heads) = serve_tls(acceptor.clone(), false, false).await;
-        let fetcher = Fetcher::trusting(roots.clone(), None, Local::default()).unwrap();
-        assert_eq!(
-            fetch(&fetcher, &format!("https://localhost:{port}/x")).await.unwrap(),
-            b"secret"
-        );
+        let trusting = |proxy: Option<String>| {
+            Fetcher::trusting(roots.clone(), proxy.as_deref(), Local::default()).unwrap()
+        };
+
+        let (port, heads) = serve_tls(acceptor.clone(), None).await;
+        let url = format!("https://localhost:{port}/x");
+        assert_eq!(fetch(&trusting(None), &url).await.unwrap(), "secret");
         assert!(
             heads.lock().unwrap()[0]
                 .starts_with(&format!("GET /x HTTP/1.1\r\nHost: localhost:{port}\r\n"))
         );
 
-        let (tport, theads) = serve_tls(acceptor.clone(), true, false).await;
-        let proxy = format!("http://user:pass@127.0.0.1:{tport}");
-        let fetcher = Fetcher::trusting(roots.clone(), Some(&proxy), Local::default()).unwrap();
-        assert_eq!(fetch(&fetcher, "https://localhost:8443/x").await.unwrap(), b"secret");
+        let (tunnel, heads) = serve_tls(acceptor.clone(), Some(Kind::Http)).await;
+        let fetcher = trusting(Some(format!("http://user:pass@127.0.0.1:{tunnel}")));
+        assert_eq!(fetch(&fetcher, "https://localhost:8443/x").await.unwrap(), "secret");
         {
-            let h = theads.lock().unwrap();
+            let heads = heads.lock().unwrap();
             assert_eq!(
-                h[0],
+                heads[0],
                 "CONNECT localhost:8443 HTTP/1.1\r\nHost: localhost:8443\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n"
             );
-            assert!(!h[1].contains("Proxy-Authorization"), "{}", h[1]);
+            assert!(!heads[1].contains("Proxy-Authorization"), "{}", heads[1]);
         }
 
-        let (sport, _) = serve_tls(acceptor, false, true).await;
-        let sfetcher = Fetcher::trusting(
-            roots,
-            Some(&format!("socks5h://127.0.0.1:{sport}")),
-            Local::default(),
-        )
-        .unwrap();
-        assert_eq!(fetch(&sfetcher, "https://localhost:8443/x").await.unwrap(), b"secret");
+        let (socks, _) = serve_tls(acceptor, Some(Kind::Socks)).await;
+        let fetcher = trusting(Some(format!("socks5h://127.0.0.1:{socks}")));
+        assert_eq!(fetch(&fetcher, "https://localhost:8443/x").await.unwrap(), "secret");
 
-        let untrusted = Fetcher::new(None, Local::default()).unwrap();
-        let err = fetch(&untrusted, &format!("https://localhost:{port}/x")).await.unwrap_err();
+        let err = fetch(&Fetcher::new(None, Local::default()).unwrap(), &url).await.unwrap_err();
         assert!(err.to_string().contains("UnknownIssuer"), "{err}");
     }
 

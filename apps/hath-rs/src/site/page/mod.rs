@@ -26,8 +26,9 @@ impl Account {
     pub(crate) fn new(member_id: &str, pass_hash: &str) -> Option<Self> {
         let digits = !member_id.is_empty() && member_id.bytes().all(|b| b.is_ascii_digit());
         let plain = !pass_hash.is_empty() && pass_hash.bytes().all(|b| b.is_ascii_alphanumeric());
-        let cookie = format!("ipb_member_id={member_id}; ipb_pass_hash={pass_hash}");
-        (digits && plain).then_some(Self { cookie })
+        (digits && plain).then(|| Self {
+            cookie: format!("ipb_member_id={member_id}; ipb_pass_hash={pass_hash}"),
+        })
     }
 }
 

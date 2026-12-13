@@ -60,20 +60,24 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn the_mark_sits_in_the_upper_six_bits_of_the_tos_byte() {
+    async fn listener() -> (TcpListener, u16) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let marked = |dscp| Local { dscp, ..Local::default() };
-        assert_eq!(tos(dial("127.0.0.1", port, marked(10)).await.unwrap()), 40);
-        assert_eq!(tos(dial("127.0.0.1", port, marked(63)).await.unwrap()), 252);
-        assert_eq!(tos(dial("127.0.0.1", port, marked(0)).await.unwrap()), 0);
+        (listener, port)
+    }
+
+    #[tokio::test]
+    async fn the_mark_sits_in_the_upper_six_bits_of_the_tos_byte() {
+        let (_listener, port) = listener().await;
+        for (dscp, tos_byte) in [(10, 40), (63, 252), (0, 0)] {
+            let local = Local { dscp, ..Local::default() };
+            assert_eq!(tos(dial("127.0.0.1", port, local).await.unwrap()), tos_byte);
+        }
     }
 
     #[tokio::test]
     async fn a_name_is_reached_at_its_ipv4_address_and_no_other() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (listener, port) = listener().await;
         let stream = dial("localhost", port, Local::default()).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
 
@@ -83,8 +87,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_connection_leaves_from_the_address_it_was_given() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (listener, port) = listener().await;
         let local = Local { address: Some([127, 0, 0, 2].into()), ..Local::default() };
         dial("127.0.0.1", port, local).await.unwrap();
         let (_, peer) = listener.accept().await.unwrap();
@@ -93,8 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_connection_is_tied_to_the_interface_it_was_given() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (_listener, port) = listener().await;
         let over = |interface| Local { interface: Some(interface), ..Local::default() };
         let device = |stream: TcpStream| {
             TcpSocket::from_std_stream(stream.into_std().unwrap()).device().unwrap()

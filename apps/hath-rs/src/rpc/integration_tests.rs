@@ -154,7 +154,6 @@ async fn rpc_commands_and_binary_certificate() {
         "client_settings" => http_reply(200, signed_ok(&["throttle_bytes=250000"])),
         "get_blacklist" => http_reply(200, signed_ok(&["0a1b-1-jpg"])),
         "srfetch" => http_reply(200, signed_ok(&["http://a.test/1", "", "http://b.test/2"])),
-        "dlfetch" => http_reply(200, signed_ok(&[])),
         _ => http_reply(200, signed_ok(&[])),
     })
     .await;
@@ -165,9 +164,9 @@ async fn rpc_commands_and_binary_certificate() {
     assert_eq!(rpc.notify_overload().await, Ok(()));
     assert_eq!(rpc.start().await, Ok(()));
     assert_eq!(rpc.stop().await, Ok(()));
-    assert_eq!(rpc.suspend().await, Ok(()));
-    assert_eq!(rpc.resume().await, Ok(()));
-    assert_eq!(rpc.still_alive_and_resume().await, Ok(()));
+    for (act, add) in [("client_suspend", ""), ("client_resume", ""), ("still_alive", "resume")] {
+        assert_eq!(rpc.call(act, add).await.map(drop), Ok(()));
+    }
     assert_eq!(rpc.blacklist(Duration::from_secs(60)).await, Ok(vec!["0a1b-1-jpg".to_owned()]));
     assert_eq!(
         rpc.static_range_fetch("1", "org", "abc").await,

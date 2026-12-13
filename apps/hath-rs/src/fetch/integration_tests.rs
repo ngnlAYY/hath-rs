@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::fetch::{FetchError, Fetcher, Incoming, Limits, Local};
 
-const LIMITS: Limits = Limits { stall: Duration::from_secs(5), total: Duration::from_secs(5) };
+pub(super) const LIMITS: Limits =
+    Limits { stall: Duration::from_secs(5), total: Duration::from_secs(5) };
 
 pub(super) type Requests = Arc<Mutex<Vec<String>>>;
 
@@ -22,6 +24,36 @@ pub(super) async fn read_head(socket: &mut (impl AsyncRead + Unpin)) -> String {
         head.push(socket.read_u8().await.unwrap());
     }
     String::from_utf8(head).unwrap()
+}
+
+async fn take(socket: &mut TcpStream, count: usize) -> Vec<u8> {
+    let mut bytes = vec![0; count];
+    socket.read_exact(&mut bytes).await.unwrap();
+    bytes
+}
+
+/// 扮演 SOCKS5 代理走完握手（`login_len` 为用户名口令包的长度，0 表示不认证）；返回（登录包，连接请求）。
+pub(super) async fn socks_accept(socket: &mut TcpStream, login_len: usize) -> (Vec<u8>, Vec<u8>) {
+    let (greeting, chosen): (&[u8], &[u8]) =
+        if login_len == 0 { (&[5, 1, 0], &[5, 0]) } else { (&[5, 2, 0, 2], &[5, 2]) };
+    assert_eq!(take(socket, greeting.len()).await, greeting);
+    socket.write_all(chosen).await.unwrap();
+    let login = take(socket, login_len).await;
+    if login_len > 0 {
+        socket.write_all(&[1, 0]).await.unwrap();
+    }
+    let mut request = take(socket, 4).await;
+    let name_length = match request[3] {
+        1 => 4,
+        3 => {
+            request.extend(take(socket, 1).await);
+            usize::from(request[4])
+        }
+        kind => panic!("bad address type {kind}"),
+    };
+    request.extend(take(socket, name_length + 2).await);
+    socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    (login, request)
 }
 
 async fn serve<A, F>(answer: A) -> (SocketAddr, Requests)
@@ -52,6 +84,27 @@ async fn answering(respond: impl Fn(&str) -> String + Send + 'static) -> (Socket
     .await
 }
 
+async fn replying(response: &str) -> (SocketAddr, Requests) {
+    let response = response.to_owned();
+    answering(move |_| response.clone()).await
+}
+
+/// 收到请求头后就不再作声的服务器；返回它的地址和“收到了请求头”的通知。
+async fn silent() -> (SocketAddr, Arc<Notify>) {
+    let got_head = Arc::new(Notify::new());
+    let seen = got_head.clone();
+    let (server, _) = serve(move |_, socket| {
+        let seen = seen.clone();
+        async move {
+            seen.notify_one();
+            std::future::pending::<()>().await;
+            drop(socket);
+        }
+    })
+    .await;
+    (server, got_head)
+}
+
 fn ok(body: &str) -> String {
     format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
 }
@@ -68,7 +121,11 @@ async fn closed_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
 }
 
-async fn body(mut incoming: Incoming) -> Result<String, FetchError> {
+fn direct() -> Fetcher {
+    Fetcher::new(None, Local::default()).unwrap()
+}
+
+pub(super) async fn body(mut incoming: Incoming) -> Result<String, FetchError> {
     let mut body = Vec::new();
     while let Some(chunk) = incoming.chunk().await? {
         body.extend_from_slice(&chunk);
@@ -77,14 +134,17 @@ async fn body(mut incoming: Incoming) -> Result<String, FetchError> {
 }
 
 async fn fetch(url: &str) -> Result<String, FetchError> {
-    body(Fetcher::new(None, Local::default()).unwrap().get(url, &[], LIMITS, true).await?).await
+    body(direct().get(url, &[], LIMITS, true).await?).await
+}
+
+async fn page(url: &str, form: Option<&str>) -> Result<String, FetchError> {
+    direct().page(url, &[("Cookie", "a=1; b=2")], form, LIMITS, true).await
 }
 
 #[tokio::test]
 async fn request_headers_refusals_and_missing_content_length() {
-    let (server, requests) = answering(|_| ok("hello")).await;
-    let fetcher = Fetcher::new(None, Local::default()).unwrap();
-    let incoming = fetcher
+    let (server, requests) = replying(&ok("hello")).await;
+    let incoming = direct()
         .get(&format!("http://{server}/h/file?x=1"), &[("Hath-Request", "1-abc")], LIMITS, true)
         .await
         .unwrap();
@@ -96,20 +156,21 @@ async fn request_headers_refusals_and_missing_content_length() {
     );
     assert_eq!(*requests.lock().unwrap(), [expected]);
 
-    let (no_len, _) = answering(|_| "HTTP/1.1 200 OK\r\n\r\nhello".to_owned()).await;
+    let (no_len, _) = replying("HTTP/1.1 200 OK\r\n\r\nhello").await;
     assert_eq!(
         fetch(&format!("http://{no_len}/")).await.unwrap_err().to_string(),
         "the remote host did not send Content-Length"
     );
 
-    let (not_found, _) =
-        answering(|_| "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_owned()).await;
+    let (not_found, _) = replying("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
     let err = fetch(&format!("http://{not_found}/")).await.unwrap_err();
     assert_eq!(err.to_string(), "the remote host answered 404 Not Found");
     assert_eq!(err.status(), Some(404));
 
-    let closed = closed_port().await;
-    let err = fetch(&format!("http://127.0.0.1:{closed}/")).await.unwrap_err();
+    let (short, _) = replying("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf").await;
+    assert!(!fetch(&format!("http://{short}/")).await.unwrap_err().to_string().is_empty());
+
+    let err = fetch(&format!("http://127.0.0.1:{}/", closed_port().await)).await.unwrap_err();
     assert!(err.to_string().contains("refused"), "{err}");
     assert_eq!(err.status(), None);
 }
@@ -131,11 +192,11 @@ async fn redirects_follow_same_scheme_and_stop_on_cross_scheme_or_loop() {
         ["/a", "/b?x=1", "/c"]
     );
 
-    let (cross, creqs) = answering(|_| moved("https://127.0.0.1:1/elsewhere")).await;
+    let (cross, creqs) = replying(&moved("https://127.0.0.1:1/elsewhere")).await;
     assert_eq!(fetch(&format!("http://{cross}/a")).await.unwrap_err().status(), Some(302));
     assert_eq!(creqs.lock().unwrap().len(), 1);
 
-    let (looping, lreqs) = answering(|_| moved("/again")).await;
+    let (looping, lreqs) = replying(&moved("/again")).await;
     assert_eq!(
         fetch(&format!("http://{looping}/a")).await.unwrap_err().to_string(),
         "the remote host redirected too many times"
@@ -145,28 +206,25 @@ async fn redirects_follow_same_scheme_and_stop_on_cross_scheme_or_loop() {
 
 #[tokio::test]
 async fn a_host_that_never_answers_is_given_up_on() {
-    let got_head = Arc::new(Notify::new());
-    let seen = got_head.clone();
-    let (server, _) = serve(move |_, socket| {
-        let seen = seen.clone();
-        async move {
-            seen.notify_one();
-            std::future::pending::<()>().await;
-            drop(socket);
-        }
-    })
-    .await;
-    let limits = Limits { stall: Duration::from_millis(200), total: Duration::from_secs(20) };
-    let fetcher = Fetcher::new(None, Local::default()).unwrap();
-    let started = Instant::now();
-    let url = format!("http://{server}/");
-    let (res, ()) = tokio::join!(fetcher.get(&url, &[], limits, true), async {
-        got_head.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(250)).await;
-    });
-    assert_eq!(res.err().unwrap().to_string(), "the remote host did not answer in time");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // （首包等待先到期，总时限先到期）
+    for (stall, total, reason) in [
+        (200, 20_000, "the remote host did not answer in time"),
+        (5_000, 200, "the request took too long"),
+    ] {
+        let (server, got_head) = silent().await;
+        let limits =
+            Limits { stall: Duration::from_millis(stall), total: Duration::from_millis(total) };
+        let url = format!("http://{server}/");
+        let (fetcher, started) = (direct(), Instant::now());
+        let (res, ()) = tokio::join!(fetcher.get(&url, &[], limits, true), async {
+            got_head.notified().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(250)).await;
+            tokio::time::resume();
+        });
+        assert_eq!(res.err().unwrap().to_string(), reason);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
 
 #[tokio::test]
@@ -177,9 +235,8 @@ async fn a_host_that_goes_quiet_in_the_middle_is_given_up_on() {
     })
     .await;
     let limits = Limits { stall: Duration::from_millis(200), total: Duration::from_secs(20) };
-    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let started = Instant::now();
-    let mut incoming = fetcher.get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
+    let mut incoming = direct().get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
     assert_eq!(incoming.chunk().await.unwrap().unwrap(), "half");
     tokio::time::pause();
     let err = tokio::join!(incoming.chunk(), tokio::time::advance(Duration::from_millis(250)))
@@ -199,9 +256,8 @@ async fn a_download_that_keeps_trickling_still_has_to_end_in_time() {
     })
     .await;
     let limits = Limits { stall: Duration::from_secs(5), total: Duration::from_millis(300) };
-    let fetcher = Fetcher::new(None, Local::default()).unwrap();
     let started = Instant::now();
-    let mut incoming = fetcher.get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
+    let mut incoming = direct().get(&format!("http://{server}/"), &[], limits, true).await.unwrap();
     assert_eq!(incoming.chunk().await.unwrap().unwrap(), "x");
     tokio::time::pause();
     let (res, ()) = tokio::join!(body(incoming), async {
@@ -214,104 +270,44 @@ async fn a_download_that_keeps_trickling_still_has_to_end_in_time() {
     assert!(started.elapsed() < Duration::from_secs(1));
 }
 
-#[tokio::test]
-async fn overall_deadline_and_early_eof_and_trailers() {
-    // 总时限先于首包等待到期
-    let got_head = Arc::new(Notify::new());
-    let seen = got_head.clone();
-    let (server, _) = serve(move |_, socket| {
-        let seen = seen.clone();
-        async move {
-            seen.notify_one();
-            std::future::pending::<()>().await;
-            drop(socket);
-        }
-    })
-    .await;
-    let limits = Limits { stall: Duration::from_secs(5), total: Duration::from_millis(200) };
-    let fetcher = Fetcher::new(None, Local::default()).unwrap();
-    let url = format!("http://{server}/");
-    let (res, ()) = tokio::join!(fetcher.get(&url, &[], limits, true), async {
-        got_head.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(250)).await;
+/// 经一个假 SOCKS5 代理（`proxy` 由它的地址给出代理 URL）取 `url`；返回（登录包，连接请求，目标收到的请求头）。
+async fn through_socks(
+    proxy: impl Fn(SocketAddr) -> String,
+    url: &str,
+    login_len: usize,
+) -> (Vec<u8>, Vec<u8>, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving: JoinHandle<_> = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (login, request) = socks_accept(&mut socket, login_len).await;
+        let head = read_head(&mut socket).await;
+        socket.write_all(ok("through socks").as_bytes()).await.unwrap();
+        (login, request, head)
     });
-    assert_eq!(res.err().unwrap().to_string(), "the request took too long");
-
-    let (short, _) =
-        answering(|_| "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf".to_owned()).await;
-    let err = fetch(&format!("http://{short}/")).await.unwrap_err();
-    assert!(!err.to_string().is_empty());
-
-    // chunked 响应带 trailer 帧时，page 跳过 trailer 并正常读完正文
-    let (trailed, _) = answering(|_| {
-        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n\
-         5\r\nhello\r\n0\r\nX-End: ok\r\n\r\n"
-            .to_owned()
-    })
-    .await;
-    assert_eq!(page(&format!("http://{trailed}/"), None).await.unwrap(), "hello");
+    let fetcher = Fetcher::new(Some(&proxy(address)), Local::default()).unwrap();
+    let incoming = fetcher.get(url, &[], LIMITS, true).await.unwrap();
+    assert_eq!(body(incoming).await.unwrap(), "through socks");
+    serving.await.unwrap()
 }
 
 #[tokio::test]
 async fn socks5_proxy_resolution_and_auth() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
-    let serving = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut greeting = [0; 3];
-        socket.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [5, 1, 0]);
-        socket.write_all(&[5, 0]).await.unwrap();
-
-        let mut req = [0; 5];
-        socket.read_exact(&mut req).await.unwrap();
-        let [5, 1, 0, 3, len] = req else { panic!("bad req {req:?}") };
-        let mut name = vec![0; usize::from(len)];
-        socket.read_exact(&mut name).await.unwrap();
-        let port = socket.read_u16().await.unwrap();
-        socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-        let head = read_head(&mut socket).await;
-        socket.write_all(ok("through socks").as_bytes()).await.unwrap();
-        (String::from_utf8(name).unwrap(), port, head)
-    });
-    let fetcher = Fetcher::new(Some(&format!("socks5h://{proxy}")), Local::default()).unwrap();
-    let incoming = fetcher.get("http://files.example:8080/x", &[], LIMITS, true).await.unwrap();
-    assert_eq!(body(incoming).await.unwrap(), "through socks");
-    let (name, port, head) = serving.await.unwrap();
-    assert_eq!((name.as_str(), port), ("files.example", 8080));
+    let (login, request, head) =
+        through_socks(|a| format!("socks5h://{a}"), "http://files.example:8080/x", 0).await;
+    assert!(login.is_empty());
+    assert_eq!(request, [&[5, 1, 0, 3, 13][..], b"files.example", &[0x1f, 0x90]].concat());
     assert!(head.starts_with("GET /x HTTP/1.1\r\nHost: files.example:8080\r\n"), "{head}");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy = listener.local_addr().unwrap();
-    let serving = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut g = [0; 4];
-        socket.read_exact(&mut g).await.unwrap();
-        assert_eq!(g, [5, 2, 0, 2]);
-        socket.write_all(&[5, 2]).await.unwrap();
-        let mut login = [0; 11];
-        socket.read_exact(&mut login).await.unwrap();
-        socket.write_all(&[1, 0]).await.unwrap();
-        let mut req = [0; 10];
-        socket.read_exact(&mut req).await.unwrap();
-        socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-        read_head(&mut socket).await;
-        socket.write_all(ok("through socks").as_bytes()).await.unwrap();
-        (login, req)
-    });
-    let fetcher =
-        Fetcher::new(Some(&format!("socks5://user:p%40ss@{proxy}")), Local::default()).unwrap();
-    let incoming = fetcher.get("http://192.0.2.1:8080/x", &[], LIMITS, true).await.unwrap();
-    assert_eq!(body(incoming).await.unwrap(), "through socks");
-    let (login, req) = serving.await.unwrap();
-    assert_eq!(&login, b"\x01\x04user\x04p@ss");
-    assert_eq!(req, [5, 1, 0, 1, 192, 0, 2, 1, 0x1f, 0x90]);
+    let (login, request, _) =
+        through_socks(|a| format!("socks5://user:p%40ss@{a}"), "http://192.0.2.1:8080/x", 11).await;
+    assert_eq!(login, b"\x01\x04user\x04p@ss");
+    assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 1, 0x1f, 0x90]);
 }
 
 #[tokio::test]
 async fn http_proxy_auth_bypass_and_fallback() {
-    let (proxy, requests) = answering(|_| ok("through the proxy")).await;
+    let (proxy, requests) = replying(&ok("through the proxy")).await;
     let fetcher =
         Fetcher::new(Some(&format!("http://user:pass@{proxy}")), Local::default()).unwrap();
     let incoming = fetcher.get("http://files.example/x?y=2", &[], LIMITS, true).await.unwrap();
@@ -325,45 +321,42 @@ async fn http_proxy_auth_bypass_and_fallback() {
         assert!(reqs[0].contains("\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\n"));
     }
 
-    let (direct_srv, _) = answering(|_| ok("direct")).await;
+    // 调用方不要求走代理时，直连
+    let (server, _) = replying(&ok("direct")).await;
     let fetcher = Fetcher::new(Some(&format!("http://{proxy}")), Local::default()).unwrap();
-    let url = format!("http://{direct_srv}/");
+    let url = format!("http://{server}/");
     assert_eq!(body(fetcher.get(&url, &[], LIMITS, false).await.unwrap()).await.unwrap(), "direct");
 
     // 不可达或拒绝握手的代理会回退到直连；对端返回 HTTP 拒绝则不回退
-    let (server, dreqs) = answering(|_| ok("direct")).await;
+    let (server, direct_requests) = replying(&ok("direct")).await;
     let gone = format!("http://127.0.0.1:{}", closed_port().await);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unwilling = format!("socks5://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut g = [0; 3];
-            socket.read_exact(&mut g).await.unwrap();
+            take(&mut socket, 3).await;
             socket.write_all(&[5, 0xff]).await.unwrap();
         }
     });
-    for p in [gone, unwilling] {
-        let f = Fetcher::new(Some(&p), Local::default()).unwrap();
+    for proxy in [gone, unwilling] {
+        let fetcher = Fetcher::new(Some(&proxy), Local::default()).unwrap();
+        let url = format!("http://{server}/x");
         assert_eq!(
-            body(f.get(&format!("http://{server}/x"), &[], LIMITS, true).await.unwrap())
-                .await
-                .unwrap(),
+            body(fetcher.get(&url, &[], LIMITS, true).await.unwrap()).await.unwrap(),
             "direct"
         );
     }
-    assert!(dreqs.lock().unwrap().iter().all(|h| h.starts_with("GET /x HTTP/1.1\r\n")));
+    assert!(direct_requests.lock().unwrap().iter().all(|h| h.starts_with("GET /x HTTP/1.1\r\n")));
 
-    let (srv2, sreqs) = answering(|_| "HTTP/1.1 404 Not Found\r\n\r\n".to_owned()).await;
-    let (p502, preqs) =
-        answering(|_| "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".to_owned()).await;
-    let f = Fetcher::new(Some(&format!("http://{p502}")), Local::default()).unwrap();
-    assert_eq!(
-        f.get(&format!("http://{srv2}/"), &[], LIMITS, true).await.err().unwrap().status(),
-        Some(502)
-    );
-    assert_eq!(preqs.lock().unwrap().len(), 1);
-    assert!(sreqs.lock().unwrap().is_empty());
+    let (site, site_requests) = replying("HTTP/1.1 404 Not Found\r\n\r\n").await;
+    let (gateway, gateway_requests) =
+        replying("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+    let fetcher = Fetcher::new(Some(&format!("http://{gateway}")), Local::default()).unwrap();
+    let err = fetcher.get(&format!("http://{site}/"), &[], LIMITS, true).await.err().unwrap();
+    assert_eq!(err.status(), Some(502));
+    assert_eq!(gateway_requests.lock().unwrap().len(), 1);
+    assert!(site_requests.lock().unwrap().is_empty());
 }
 
 async fn taking_bodies(response: String) -> (SocketAddr, Requests) {
@@ -376,9 +369,8 @@ async fn taking_bodies(response: String) -> (SocketAddr, Requests) {
                 .split("\r\nContent-Length: ")
                 .nth(1)
                 .map_or(0, |rest| rest.split("\r\n").next().unwrap().parse().unwrap());
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).await.unwrap();
-            seen.lock().unwrap().push(head + &String::from_utf8(body).unwrap());
+            let body = String::from_utf8(take(&mut socket, length).await).unwrap();
+            seen.lock().unwrap().push(head + &body);
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     })
@@ -386,17 +378,10 @@ async fn taking_bodies(response: String) -> (SocketAddr, Requests) {
     (address, bodies)
 }
 
-async fn page(url: &str, form: Option<&str>) -> Result<String, FetchError> {
-    Fetcher::new(None, Local::default())
-        .unwrap()
-        .page(url, &[("Cookie", "a=1; b=2")], form, LIMITS, true)
-        .await
-}
-
 #[tokio::test]
 async fn page_get_post_redirect_refusal_and_limit() {
     let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-    let (s1, reqs) = answering(|_| chunked.to_owned()).await;
+    let (s1, reqs) = replying(chunked).await;
     assert_eq!(page(&format!("http://{s1}/a?x=1"), None).await.unwrap(), "hello world");
     let expected = format!(
         "GET /a?x=1 HTTP/1.1\r\nHost: {s1}\r\nUser-Agent: Hentai@Home 1.6.6\r\n\
@@ -404,11 +389,15 @@ async fn page_get_post_redirect_refusal_and_limit() {
     );
     assert_eq!(*reqs.lock().unwrap(), [expected]);
 
-    let (s2, _) = answering(|_| "HTTP/1.1 200 OK\r\n\r\nhello".to_owned()).await;
-    assert_eq!(page(&format!("http://{s2}/"), None).await.unwrap(), "hello");
-
-    let (s3, _) = answering(|_| ok("hello")).await;
-    assert_eq!(page(&format!("http://{s3}/"), None).await.unwrap(), "hello");
+    // 没有 Content-Length 的、以及带 trailer 的响应也能读完
+    for response in [
+        "HTTP/1.1 200 OK\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n\
+         5\r\nhello\r\n0\r\nX-End: ok\r\n\r\n",
+    ] {
+        let (server, _) = replying(response).await;
+        assert_eq!(page(&format!("http://{server}/"), None).await.unwrap(), "hello");
+    }
 
     let (spost, preqs) = taking_bodies(ok("taken")).await;
     assert_eq!(
@@ -422,20 +411,19 @@ async fn page_get_post_redirect_refusal_and_limit() {
     );
     assert_eq!(*preqs.lock().unwrap(), [expected_post]);
 
-    let (sredir, rreqs) = answering(|_| moved("/login")).await;
+    let (sredir, rreqs) = replying(&moved("/login")).await;
     assert_eq!(
         page(&format!("http://{sredir}/settings"), None).await.unwrap_err().status(),
         Some(302)
     );
     assert_eq!(rreqs.lock().unwrap().len(), 1);
 
-    let (s403, _) =
-        answering(|_| "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned()).await;
+    let (s403, _) = replying("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await;
     let err = page(&format!("http://{s403}/"), None).await.unwrap_err();
     assert_eq!(err.to_string(), "the remote host answered 403 Forbidden");
     assert_eq!(err.status(), Some(403));
 
-    let (sbig, _) = answering(|_| ok(&"x".repeat((1 << 20) + 1))).await;
+    let (sbig, _) = replying(&ok(&"x".repeat((1 << 20) + 1))).await;
     assert_eq!(
         page(&format!("http://{sbig}/"), None).await.unwrap_err().to_string(),
         "the page is too large"

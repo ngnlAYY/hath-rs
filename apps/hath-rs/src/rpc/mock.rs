@@ -9,7 +9,7 @@ use hath_protocol::settings::Settings;
 use hath_protocol::sign::{Credentials, sha1_hex};
 use parking_lot::{Mutex, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) const ID: u32 = 12345;
 pub(crate) const KEY: &str = "abcdefghij0123456789";
@@ -44,46 +44,39 @@ pub(crate) async fn serve_http_at(
     let requests = Requests::default();
     let seen = requests.clone();
     tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else { break };
-            let mut raw = Vec::new();
-            let mut buf = [0; 1024];
-            let header_end = loop {
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                let Ok(read) = socket.read(&mut buf).await else { break 0 };
-                if read == 0 {
-                    break 0;
-                }
-                raw.extend_from_slice(&buf[..read]);
-            };
-            if header_end == 0 {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let Some(request) = read_request(&mut socket).await else {
                 continue;
-            }
-            let head = String::from_utf8_lossy(&raw[..header_end]);
-            let content_len = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())?
-                })
-                .unwrap_or(0);
-            while raw.len() < header_end + content_len {
-                let Ok(read) = socket.read(&mut buf).await else { break };
-                if read == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..read]);
-            }
-            let request = String::from_utf8(raw).unwrap();
+            };
             let reply = respond(&request, address);
             seen.lock().push(request);
             let _ = socket.write_all(&reply).await;
         }
     });
     (address, requests)
+}
+
+/// 读到请求头结束并读满 `Content-Length` 的正文；头没读全就断开则为 `None`。
+async fn read_request(socket: &mut TcpStream) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut wanted = None;
+    while wanted.is_none_or(|wanted| raw.len() < wanted) {
+        if wanted.is_none()
+            && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4)
+        {
+            let head = String::from_utf8_lossy(&raw[..end]);
+            let length = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
+            });
+            wanted = Some(end + length.unwrap_or(0));
+            continue;
+        }
+        if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    wanted.map(|_| String::from_utf8(raw).unwrap())
 }
 
 pub(crate) fn rpc_client(server: SocketAddr) -> (RpcClient, Arc<RwLock<Settings>>) {

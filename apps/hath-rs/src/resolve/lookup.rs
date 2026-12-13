@@ -105,14 +105,8 @@ async fn over_udp(server: SocketAddr, query: &[u8]) -> io::Result<Answer> {
 async fn over_tcp(server: SocketAddr, query: &[u8]) -> io::Result<Answer> {
     let mut stream = TcpStream::connect(server).await?;
     let length = u16::try_from(query.len()).map_err(io::Error::other)?;
-    let mut frame = [0u8; 2 + message::MAX_QUERY];
-    let dst = &mut frame[..2 + query.len()];
-    dst[..2].copy_from_slice(&length.to_be_bytes());
-    dst[2..].copy_from_slice(query);
-    stream.write_all(dst).await?;
-    let mut len_buf = [0; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let mut reply = vec![0; usize::from(u16::from_be_bytes(len_buf))];
+    stream.write_all(&[&length.to_be_bytes(), query].concat()).await?;
+    let mut reply = vec![0; usize::from(stream.read_u16().await?)];
     stream.read_exact(&mut reply).await?;
     message::answer(query, &reply)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "its answer could not be read"))
@@ -184,9 +178,7 @@ mod tests {
                     vec![f, reply(query, 0, &a)]
                 }
                 Reply::OverTcp(_) | Reply::TcpTruncated | Reply::TcpGarbled => {
-                    let mut t = reply(query, 0, &[]);
-                    t[2] |= 0x02;
-                    vec![t]
+                    vec![truncated(query)]
                 }
             };
             for msg in replies {
@@ -202,11 +194,7 @@ mod tests {
             s.read_exact(&mut q).await.unwrap();
             let msg = match told(&table, &asked_name(&q)) {
                 Reply::OverTcp(a) => reply(&q, 0, &a),
-                Reply::TcpTruncated => {
-                    let mut t = reply(&q, 0, &[]);
-                    t[2] |= 0x02;
-                    t
-                }
+                Reply::TcpTruncated => truncated(&q),
                 Reply::TcpGarbled => vec![0, 0],
                 _ => reply(&q, 3, &[]),
             };
@@ -238,6 +226,12 @@ mod tests {
             message.extend([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
             message.extend(address.octets());
         }
+        message
+    }
+
+    fn truncated(query: &[u8]) -> Vec<u8> {
+        let mut message = reply(query, 0, &[]);
+        message[2] |= 0x02;
         message
     }
 

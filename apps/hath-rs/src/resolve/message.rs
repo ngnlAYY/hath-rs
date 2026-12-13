@@ -1,7 +1,6 @@
 //! DNS 报文（RFC 1035）：构造 A 记录查询与解析响应中的 IPv4 地址。
 
 use std::net::Ipv4Addr;
-use std::ops::Deref;
 
 const HEADER_LENGTH: usize = 12;
 const RECURSION_DESIRED: u8 = 0x01;
@@ -14,23 +13,6 @@ const MAX_NAME: usize = 253;
 const MAX_LABEL: u8 = 63;
 const POINTER: u8 = 0xC0;
 
-/// 单条 A 查询报文的最大字节数（12 字节头 + 最长 255 字节域名线格式 + 4 字节类型与类别）。
-pub(crate) const MAX_QUERY: usize = HEADER_LENGTH + MAX_NAME + 6;
-
-/// 栈上存放的 DNS 查询报文，避免每次解析都堆分配。
-pub(crate) struct Query {
-    buf: [u8; MAX_QUERY],
-    len: usize,
-}
-
-impl Deref for Query {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-}
-
 /// 解析后的 DNS 应答。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -40,27 +22,24 @@ pub(crate) enum Answer {
 }
 
 /// 构造询问 `name` 的 A 记录查询；非法主机名返回 `None`。
-pub(crate) fn query(id: u16, name: &str) -> Option<Query> {
+pub(crate) fn query(id: u16, name: &str) -> Option<Vec<u8>> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.len() > MAX_NAME {
         return None;
     }
-    let mut buf = [0u8; MAX_QUERY];
-    buf[..2].copy_from_slice(&id.to_be_bytes());
-    buf[2..12].copy_from_slice(&[RECURSION_DESIRED, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-    let mut pos = HEADER_LENGTH;
+    let mut buf = Vec::with_capacity(HEADER_LENGTH + name.len() + 6);
+    buf.extend(id.to_be_bytes());
+    buf.extend([RECURSION_DESIRED, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     for label in name.split('.') {
         let len = u8::try_from(label.len()).ok().filter(|l| (1..=MAX_LABEL).contains(l))?;
         if !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
             return None;
         }
-        buf[pos] = len;
-        pos += 1;
-        buf[pos..pos + label.len()].copy_from_slice(label.as_bytes());
-        pos += label.len();
+        buf.push(len);
+        buf.extend(label.as_bytes());
     }
-    buf[pos..pos + 5].copy_from_slice(&[0, 0, 1, 0, 1]);
-    Some(Query { buf, len: pos + 5 })
+    buf.extend([0, 0, 1, 0, 1]);
+    Some(buf)
 }
 
 /// 解析对应 `query` 的应答报文；序号或问题不匹配或报文截断/损坏时返回 `None`。
@@ -131,8 +110,8 @@ mod tests {
 
     #[test]
     fn a_query_asks_for_the_a_records_of_one_name() {
-        assert_eq!(&*query(0x1234, "example.com").unwrap(), &QUERY);
-        assert_eq!(&*query(0x1234, "example.com.").unwrap(), &QUERY);
+        assert_eq!(query(0x1234, "example.com").unwrap(), QUERY);
+        assert_eq!(query(0x1234, "example.com.").unwrap(), QUERY);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! RPC client for H@H control servers: server selection, signed requests, and reply verification.
 
-use std::fmt;
+use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::fetch::{FetchError, Fetcher, Limits};
+use crate::fetch::{Fetcher, Limits};
 use hath_protocol::rpc::{RpcError, parse_response};
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
@@ -57,26 +57,6 @@ struct Answer {
     took: Duration,
 }
 
-enum Failure {
-    Fetch(FetchError),
-    TooLarge,
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Fetch(error) => write!(f, "{error}"),
-            Self::TooLarge => f.write_str("the response is too large"),
-        }
-    }
-}
-
-impl From<FetchError> for Failure {
-    fn from(error: FetchError) -> Self {
-        Self::Fetch(error)
-    }
-}
-
 pub(crate) struct RpcClient {
     fetcher: Arc<Fetcher>,
     credentials: Credentials,
@@ -112,8 +92,8 @@ impl RpcClient {
 
     pub(crate) async fn certificate(&self) -> Result<Vec<u8>, RpcError> {
         let path = self.settings.read().rpc_path.clone();
-        let answer = self.fetch(&path, "get_cert", "", LIMITS).await;
-        Ok(answer.ok_or(RpcError::NoResponse)?.body)
+        let answer = self.fetch(&path, "get_cert", "", LIMITS).await.ok_or(RpcError::NoResponse)?;
+        Ok(answer.body)
     }
 
     pub(crate) async fn refresh_settings(&self) -> Result<(), RpcError> {
@@ -134,23 +114,8 @@ impl RpcClient {
         self.call("client_stop", "").await.map(drop)
     }
 
-    #[cfg(test)]
-    pub(crate) async fn suspend(&self) -> Result<(), RpcError> {
-        self.call("client_suspend", "").await.map(drop)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn resume(&self) -> Result<(), RpcError> {
-        self.call("client_resume", "").await.map(drop)
-    }
-
     pub(crate) async fn still_alive(&self) -> Result<(), RpcError> {
         self.call("still_alive", "").await.map(drop)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn still_alive_and_resume(&self) -> Result<(), RpcError> {
-        self.call("still_alive", "resume").await.map(drop)
     }
 
     pub(crate) async fn blacklist(&self, window: Duration) -> Result<Vec<String>, RpcError> {
@@ -263,12 +228,12 @@ impl RpcClient {
         None
     }
 
-    async fn fetch_once(&self, url: &str, limits: Limits) -> Result<Vec<u8>, Failure> {
+    async fn fetch_once(&self, url: &str, limits: Limits) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut incoming = self.fetcher.get(url, &[], limits, false).await?;
         let mut body = Vec::new();
         while let Some(chunk) = incoming.chunk().await? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(Failure::TooLarge);
+                return Err("the response is too large".into());
             }
             body.extend_from_slice(&chunk);
         }
@@ -290,9 +255,20 @@ fn seconds_on_the_way(took: Duration) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::Local;
 
     fn ips(list: &[&str]) -> Vec<Ipv4Addr> {
         list.iter().map(|ip| ip.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn without_listed_servers_the_default_host_is_used() {
+        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
+        let credentials = Credentials::new(mock::ID, mock::KEY).unwrap();
+        let rpc = RpcClient::new(credentials, Arc::default(), fetcher);
+        let (server, url) = rpc.url_at("16/rpc?", "server_stat", "");
+        assert_eq!(server, None);
+        assert!(url.starts_with("http://rpc.hentaiathome.net/16/rpc?clientbuild="), "{url}");
     }
 
     #[test]

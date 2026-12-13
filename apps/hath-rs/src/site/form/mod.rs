@@ -2,6 +2,8 @@
 
 mod html;
 
+use std::fmt::Write as _;
+
 use self::html::{Tag, tags};
 use crate::site::error::SiteError;
 
@@ -127,7 +129,9 @@ fn encode(body: &mut String, text: &str) {
                 body.push(char::from(byte));
             }
             b' ' => body.push('+'),
-            _ => body.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(body, "%{byte:02X}");
+            }
         }
     }
 }

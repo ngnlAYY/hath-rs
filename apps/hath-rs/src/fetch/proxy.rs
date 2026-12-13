@@ -1,6 +1,5 @@
 //! 图片代理：SOCKS5（远端解析域名）和 HTTP CONNECT 隧道。
 
-use std::fmt::Write as _;
 use std::io;
 use std::net::Ipv4Addr;
 
@@ -48,13 +47,7 @@ impl Proxy {
             return None;
         }
         let auth = login.as_ref().map(|(user, pass)| {
-            let mut header = String::from("Basic ");
-            let mut raw = String::with_capacity(user.len() + pass.len() + 1);
-            raw.push_str(user);
-            raw.push(':');
-            raw.push_str(pass);
-            BASE64_STANDARD.encode_string(raw, &mut header);
-            header
+            format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}")))
         });
         Some(Self { kind, host: host.to_owned(), port: port.parse().ok()?, login, auth })
     }
@@ -81,26 +74,21 @@ impl Proxy {
             _ => return Err(refused("the SOCKS proxy wants authentication")),
         }
 
-        let mut req = [0u8; 262];
-        req[..3].copy_from_slice(&[5, 1, 0]);
-        let mut len = 3;
+        let mut req = vec![5, 1, 0];
         match host.parse::<Ipv4Addr>() {
             Ok(ip) => {
-                req[len] = 1;
-                req[len + 1..len + 5].copy_from_slice(&ip.octets());
-                len += 5;
+                req.push(1);
+                req.extend(ip.octets());
             }
             Err(_) => {
-                let hlen = u8::try_from(host.len())
+                let length = u8::try_from(host.len())
                     .map_err(|_| refused("the host name is too long for SOCKS"))?;
-                req[len] = 3;
-                req[len + 1] = hlen;
-                req[len + 2..len + 2 + host.len()].copy_from_slice(host.as_bytes());
-                len += 2 + host.len();
+                req.extend([3, length]);
+                req.extend(host.as_bytes());
             }
         }
-        req[len..len + 2].copy_from_slice(&port.to_be_bytes());
-        stream.write_all(&req[..len + 2]).await?;
+        req.extend(port.to_be_bytes());
+        stream.write_all(&req).await?;
 
         let mut reply = [0; 4];
         stream.read_exact(&mut reply).await?;
@@ -116,8 +104,7 @@ impl Proxy {
             3 => usize::from(stream.read_u8().await?),
             _ => return Err(refused("the proxy does not speak SOCKS5")),
         };
-        let mut rest = [0u8; 257];
-        stream.read_exact(&mut rest[..bound + 2]).await?;
+        stream.read_exact(&mut [0; 257][..bound + 2]).await?;
         Ok(())
     }
 
@@ -128,10 +115,9 @@ impl Proxy {
         host: &str,
         port: u16,
     ) -> io::Result<()> {
-        let mut req = String::with_capacity(64 + host.len() * 2);
-        let _ = write!(req, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+        let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
         if let Some(auth) = self.authorization() {
-            let _ = write!(req, "Proxy-Authorization: {auth}\r\n");
+            req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await?;
@@ -158,20 +144,17 @@ fn refused(reason: impl Into<String>) -> io::Error {
 }
 
 fn unescape(text: &str) -> Option<String> {
-    if !text.contains('%') {
-        return Some(text.to_owned());
-    }
     let mut bytes = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
     while let [first, tail @ ..] = rest {
-        if *first == b'%' {
-            let (code, tail) = tail.split_at_checked(2)?;
-            bytes.push(u8::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok()?);
-            rest = tail;
+        rest = tail;
+        bytes.push(if *first == b'%' {
+            let (code, after) = tail.split_at_checked(2)?;
+            rest = after;
+            u8::from_str_radix(std::str::from_utf8(code).ok()?, 16).ok()?
         } else {
-            bytes.push(*first);
-            rest = tail;
-        }
+            *first
+        });
     }
     String::from_utf8(bytes).ok()
 }
@@ -181,16 +164,11 @@ async fn authenticate(stream: &mut TcpStream, user: &str, password: &str) -> io:
         u8::try_from(s.len())
             .map_err(|_| refused("the user name or password is too long for SOCKS"))
     };
-    let (ulen, plen) = (field(user)?, field(password)?);
-    let mut buf = [0u8; 513];
-    buf[0] = 1;
-    buf[1] = ulen;
-    let uend = 2 + user.len();
-    buf[2..uend].copy_from_slice(user.as_bytes());
-    buf[uend] = plen;
-    let total = uend + 1 + password.len();
-    buf[uend + 1..total].copy_from_slice(password.as_bytes());
-    stream.write_all(&buf[..total]).await?;
+    let mut request = vec![1, field(user)?];
+    request.extend(user.as_bytes());
+    request.push(field(password)?);
+    request.extend(password.as_bytes());
+    stream.write_all(&request).await?;
 
     let mut verdict = [0; 2];
     stream.read_exact(&mut verdict).await?;
@@ -207,30 +185,24 @@ mod tests {
 
     use super::*;
 
-    fn proxy(kind: Kind, host: &str, port: u16, login: Option<(&str, &str)>) -> Option<Proxy> {
-        let mut s = format!("{}://", if kind == Kind::Socks { "socks5" } else { "http" });
-        if let Some((u, p)) = login {
-            s.push_str(&format!("{u}:{p}@"));
-        }
-        s.push_str(&format!("{host}:{port}"));
-        Proxy::parse(&s)
-    }
-
+    /// 一对已连上的套接字：客户端那头，加上服务端那头（已写入 `reply`，须保持存活）。
     async fn pair(reply: &'static [u8]) -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let (mut c, (mut s, _)) = (c.unwrap(), s.unwrap());
-        s.write_all(reply).await.unwrap();
-        let _ = &mut c;
-        (c, s)
+        let (client, server) =
+            tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let (client, mut server) = (client.unwrap(), server.unwrap().0);
+        server.write_all(reply).await.unwrap();
+        (client, server)
     }
 
     #[test]
     fn parse_proxy_urls_and_credentials() {
-        let socks = proxy(Kind::Socks, "proxy.local", 1080, None);
-        assert_eq!(Proxy::parse("socks5h://proxy.local:1080"), socks);
-        assert_eq!(Proxy::parse("socks5://proxy.local:1080/"), socks);
+        let socks = Proxy::parse("socks5h://proxy.local:1080").unwrap();
+        assert_eq!(
+            (socks.kind, socks.host.as_str(), socks.port),
+            (Kind::Socks, "proxy.local", 1080)
+        );
+        assert_eq!(Proxy::parse("socks5://proxy.local:1080/"), Some(socks));
         assert_eq!(Proxy::parse("http://10.0.0.1:8080").unwrap().kind, Kind::Http);
         for odd in [
             "ftp://10.0.0.1:21",
@@ -255,78 +227,69 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_edge_and_error_cases() {
-        let no_auth = Proxy::parse("socks5://user:pass@127.0.0.1:1080").unwrap();
-        let (mut c, _s) =
-            pair(&[5, 0, 5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80]).await;
-        no_auth.socks5(&mut c, "127.0.0.1", 80).await.unwrap();
-
-        let (mut c, _s) = pair(&[5, 0, 5, 0, 0, 3, 1, b'x', 0, 80]).await;
-        no_auth.socks5(&mut c, "example.com", 80).await.unwrap();
-
-        let (mut c, _s) = pair(&[5, 2, 1, 1]).await;
-        assert!(
-            no_auth
-                .socks5(&mut c, "example.com", 80)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("user name and password")
-        );
-
-        for (reply, msg) in [
-            (&[5, 0, 4, 0, 0, 1][..], "does not speak SOCKS5"),
-            (&[5, 0, 5, 1, 0, 1], "code 1"),
-            (&[5, 0, 5, 0, 0, 9], "does not speak SOCKS5"),
-        ] {
-            let (mut c, _s) = pair(reply).await;
-            let err = no_auth.socks5(&mut c, "127.0.0.1", 80).await.unwrap_err().to_string();
-            assert!(err.contains(msg), "{err}");
+        let long_user = format!("socks5://{}:p@127.0.0.1:1080", "u".repeat(256));
+        let long_host = "a".repeat(256);
+        // （代理地址，目标主机，服务端的回复，期望的错误片段；`None` 表示握手成功）
+        let cases: [(&str, &str, &[u8], Option<&str>); 9] = [
+            // 代理要求认证时，对端先选“无需认证”也行；IPv6 的绑定地址
+            (
+                "socks5://user:pass@127.0.0.1:1080",
+                "127.0.0.1",
+                &[5, 0, 5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 80],
+                None,
+            ),
+            // 域名形式的绑定地址
+            (
+                "socks5://user:pass@127.0.0.1:1080",
+                "example.com",
+                &[5, 0, 5, 0, 0, 3, 1, b'x', 0, 80],
+                None,
+            ),
+            (
+                "socks5://user:pass@127.0.0.1:1080",
+                "example.com",
+                &[5, 2, 1, 1],
+                Some("user name and password"),
+            ),
+            (
+                "socks5://127.0.0.1:1080",
+                "127.0.0.1",
+                &[5, 0, 4, 0, 0, 1],
+                Some("does not speak SOCKS5"),
+            ),
+            ("socks5://127.0.0.1:1080", "127.0.0.1", &[5, 0, 5, 1, 0, 1], Some("code 1")),
+            (
+                "socks5://127.0.0.1:1080",
+                "127.0.0.1",
+                &[5, 0, 5, 0, 0, 9],
+                Some("does not speak SOCKS5"),
+            ),
+            ("socks5://127.0.0.1:1080", "127.0.0.1", &[5, 2], Some("wants authentication")),
+            ("socks5://127.0.0.1:1080", &long_host, &[5, 0], Some("too long for SOCKS")),
+            (&long_user, "127.0.0.1", &[5, 2], Some("too long for SOCKS")),
+        ];
+        for (proxy, host, reply, expected) in cases {
+            let (mut client, _server) = pair(reply).await;
+            let result = Proxy::parse(proxy).unwrap().socks5(&mut client, host, 80).await;
+            match expected {
+                None => result.unwrap(),
+                Some(text) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(text), "{host} {reply:?}: {error}");
+                }
+            }
         }
-
-        let (mut c, _s) = pair(&[5, 0]).await;
-        assert!(
-            no_auth
-                .socks5(&mut c, &"a".repeat(256), 80)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("too long for SOCKS")
-        );
-
-        let long_user =
-            Proxy::parse(&format!("socks5://{}:p@127.0.0.1:1080", "u".repeat(256))).unwrap();
-        let (mut c, _s) = pair(&[5, 2]).await;
-        assert!(
-            long_user
-                .socks5(&mut c, "127.0.0.1", 80)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("too long for SOCKS")
-        );
     }
 
     #[tokio::test]
     async fn http_tunnel_refusal_and_oversized_head() {
-        let p = Proxy::parse("http://127.0.0.1:8080").unwrap();
-        let (mut c, _s) = pair(b"HTTP/1.1 407 Auth\r\n\r\n").await;
-        assert!(
-            p.tunnel(&mut c, "example.com", 443).await.unwrap_err().to_string().contains("407")
-        );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
-        let (mut c, (mut s, _)) = (c.unwrap(), s.unwrap());
-        tokio::spawn(async move {
-            let _ = s.write_all(&vec![b'A'; MAX_REPLY_HEAD + 10]).await;
-        });
-        assert!(
-            p.tunnel(&mut c, "example.com", 443)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("too long")
-        );
+        let proxy = Proxy::parse("http://127.0.0.1:8080").unwrap();
+        for (reply, expected) in
+            [(&b"HTTP/1.1 407 Auth\r\n\r\n"[..], "407"), (&[b'A'; MAX_REPLY_HEAD + 10], "too long")]
+        {
+            let (mut client, _server) = pair(reply).await;
+            let error = proxy.tunnel(&mut client, "example.com", 443).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
     }
 }
