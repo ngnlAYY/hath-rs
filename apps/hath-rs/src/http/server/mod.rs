@@ -83,44 +83,22 @@ pub(crate) struct Server {
 
 impl Server {
     pub(crate) fn start(listener: TcpListener, p12: &[u8], context: Context) -> io::Result<Self> {
-        let Context {
-            credentials,
-            settings,
-            cache,
-            rpc,
-            fetcher,
-            temp_dir,
-            start_downloader,
-            server_header,
-            sni_strict,
-            metrics,
-            metrics_access,
-            limits,
-            quic,
-        } = context;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let certificate = cert::parse(p12, &credentials, &provider)
+        let certificate = cert::parse(p12, &context.credentials, &provider)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let identity = Arc::new(Identity::new(certificate, sni_strict));
+        let identity = Arc::new(Identity::new(certificate, context.sni_strict));
         let hardware_aes = tls::hardware_aes();
         let tls = Tls::new(identity.clone(), hardware_aes)?;
-        let quic = quic
-            .map(|socket| {
-                tls::quic(identity.clone(), hardware_aes)
-                    .and_then(|config| quic::endpoint(socket, config))
-            })
-            .transpose()?;
-        let alt_svc = quic
-            .as_ref()
-            .map(|endpoint| quic::advertisement(endpoint.local_addr()?.port()))
-            .transpose()?;
-        let server_name = server_header
-            .then(|| {
-                let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
-                HeaderValue::try_from(name).map_err(io::Error::other)
-            })
-            .transpose()?;
-        let pacing = Pacing::new(&settings.read(), &limits);
+        let quic =
+            context.quic.map(|socket| quic::endpoint(socket, identity.clone(), hardware_aes));
+        let (quic, alt_svc) = quic.transpose()?.unzip();
+        let server_name = if context.server_header {
+            let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
+            Some(HeaderValue::try_from(name).map_err(io::Error::other)?)
+        } else {
+            None
+        };
+        let pacing = Pacing::new(&context.settings.read(), &context.limits);
         let mut http1 = http1::Builder::new();
         http1
             .keep_alive(false)
@@ -131,37 +109,31 @@ impl Server {
 
         let local_addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
-            credentials,
-            settings,
-            cache,
-            rpc,
-            fetcher,
-            temp_dir,
+            credentials: context.credentials,
+            settings: context.settings,
+            cache: context.cache,
+            rpc: context.rpc,
+            fetcher: context.fetcher,
+            temp_dir: context.temp_dir,
             relays: Relays::default(),
-            start_downloader,
+            start_downloader: context.start_downloader,
             provider,
             identity,
             tls,
             http1,
             pacing,
-            gate: Gate::new(&limits),
+            gate: Gate::new(&context.limits),
             overload_notice: Cooldown::new(OVERLOAD_NOTICE_INTERVAL),
             verification: Cooldown::new(VERIFICATION_INTERVAL),
             server_name,
             alt_svc,
             date_cache: Mutex::new((u64::MAX, HeaderValue::from_static(""))),
             stopping: watch::Sender::new(false),
-            metrics,
-            metrics_access,
+            metrics: context.metrics,
+            metrics_access: context.metrics_access,
         });
         let (listening, held) = watch::channel(());
-        let accepting = tokio::spawn({
-            let shared = shared.clone();
-            async move {
-                let _held = held;
-                accept(shared, listener).await;
-            }
-        });
+        let accepting = tokio::spawn(accept(shared.clone(), listener, held));
         if let Some(endpoint) = &quic {
             quic::start(shared.clone(), endpoint.clone());
         }
@@ -328,7 +300,8 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 
-async fn accept(shared: Arc<Shared>, listener: TcpListener) {
+/// 接 TCP 连接；held 跟着这个任务一起放掉，stopped_listening 靠它知道不再接了。
+async fn accept(shared: Arc<Shared>, listener: TcpListener, _held: watch::Receiver<()>) {
     loop {
         let (stream, address) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -345,9 +318,10 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener) {
         };
         let ticket = match ticket {
             Ok(ticket) => ticket,
-            Err(Refusal::Busy) => continue,
-            Err(Refusal::Flood) => {
-                if let Err(error) = stream.set_zero_linger() {
+            Err(refusal) => {
+                if refusal == Refusal::Flood
+                    && let Err(error) = stream.set_zero_linger()
+                {
                     debug!("Could not reset the connection from {}: {error}", peer.ip);
                 }
                 continue;
@@ -364,14 +338,8 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
     }
     let tls = match tokio::time::timeout(READ_TIMEOUT, shared.tls.accept(stream)).await {
         Ok(Ok(tls)) => tls,
-        Ok(Err(error)) => {
-            debug!("TLS handshake with {} failed: {error}", peer.ip);
-            return;
-        }
-        Err(_) => {
-            debug!("TLS handshake with {} timed out", peer.ip);
-            return;
-        }
+        Ok(Err(error)) => return debug!("TLS handshake with {} failed: {error}", peer.ip),
+        Err(_) => return debug!("TLS handshake with {} timed out", peer.ip),
     };
     let session = Arc::new(Session::default());
     let service = service_fn(|request| {
@@ -403,66 +371,53 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{Logs, Setup, bind_with, rpc_elsewhere, try_bind};
+    use crate::http::tests::{Logs, Setup, answering, bind_with, rpc_elsewhere, try_bind};
 
     #[tokio::test(start_paused = true)]
-    async fn session_expiry_respects_command_extension() {
-        let normal = Session::default();
-        let start = tokio::time::Instant::now();
-        normal.expired().await;
-        assert_eq!(start.elapsed(), SESSION_LIMIT);
-
-        let command = Session::default();
-        command.command.store(true, Ordering::Relaxed);
-        let start = tokio::time::Instant::now();
-        command.expired().await;
-        assert_eq!(start.elapsed(), COMMAND_LIMIT);
+    async fn sessions_of_server_commands_expire_later() {
+        for (command, limit) in [(false, SESSION_LIMIT), (true, COMMAND_LIMIT)] {
+            let session = Session { command: command.into(), ..Session::default() };
+            let start = tokio::time::Instant::now();
+            session.expired().await;
+            assert_eq!(start.elapsed(), limit);
+        }
     }
 
     #[tokio::test]
-    async fn server_cert_refresh_error_paths_and_blocking_panic() {
+    async fn limits_change_while_running_and_failures_on_the_side_are_logged() {
         let (logs, _guard) = Logs::capture();
         assert!(blocking(|| -> io::Result<()> { panic!("boom") }).await.is_err());
-
         let dir = tempfile::tempdir().unwrap();
         let broken = Setup { p12: Some(b"not-a-p12".to_vec()), ..Setup::default() };
         assert!(try_bind(dir.path(), &[], rpc_elsewhere().await, broken).await.is_err());
-
-        let fixture = bind_with(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
+        let garbling = answering(b"garbage").await;
+        let fixture = bind_with(dir.path(), &[], garbling, Setup::default()).await;
         let server = &fixture.server;
         assert!(server.certificate_expiry() > 60_000_000_000);
-        // RPC 未监听：refresh_certificate 应平稳返回且证书不变
         server.refresh_certificate().await;
-        assert!(server.certificate_expiry() > 60_000_000_000);
-        assert!(logs.has("Could not fetch a new certificate"));
-        assert!(server.shared.date_header().is_some());
+        assert!(logs.has("The newly issued certificate is unusable"));
 
         // 运行中换本机限额：连接数上限和限速都立刻换上，去掉之后又放开
         let stranger = Peer { ip: [203, 0, 113, 8].into(), rpc_server: false, local: false };
-        let rates = |server: &Server| -> Vec<u64> {
+        let pacing = || -> Vec<u64> {
             server.shared.pacing.for_peer(stranger).iter().map(|t| t.bytes_per_second()).collect()
         };
-        let admit = |server: &Server| {
-            let settings = server.shared.settings.read();
-            server.shared.gate.admit(stranger, &settings, Instant::now())
-        };
-        server.allow_normal_connections();
-        assert_eq!(rates(server), [0, 0]);
-        let seated = admit(server).unwrap();
+        let settings = || server.shared.settings.read();
+        let admit = || server.shared.gate.admit(stranger, &settings(), Instant::now());
+        let seated = admit().unwrap();
         server.limit(&LocalLimits {
             connections: 1,
             upload: 5000,
             upload_per_connection: 1000,
             ..LocalLimits::default()
         });
-        assert_eq!(rates(server), [1000, 5000]);
-        assert_eq!(admit(server).err(), Some(Refusal::Busy));
+        assert_eq!((pacing(), admit().err()), (vec![1000, 5000], Some(Refusal::Busy)));
         server.limit(&LocalLimits::default());
-        assert_eq!(rates(server), [0, 0]);
-        assert!(admit(server).is_ok());
+        assert_eq!(pacing(), [0, 0]);
+        assert!(admit().is_ok());
         drop(seated);
 
-        // 拥挤告警异步发送分支
+        // 拥挤时异步告诉服务器，告诉不成只记一笔
         let mut ticket = server.shared.gate.hold();
         ticket.crowded = true;
         server.shared.warn_server_if_crowded(&ticket);

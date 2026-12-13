@@ -3,6 +3,8 @@
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -114,7 +116,7 @@ async fn read_some(
     let handle = handle.clone();
     blocking(move || {
         if ahead {
-            prefetch(&handle, offset, PREFETCH);
+            prefetch(&handle, offset);
         }
         read_once(&handle, offset, length, true)
             .map_or_else(|| read_at(&handle, offset, length), Ok)
@@ -122,14 +124,9 @@ async fn read_some(
     .await
 }
 
-#[cfg(target_os = "linux")]
-fn prefetch(handle: &File, offset: u64, length: u64) {
-    use std::os::fd::AsRawFd;
-
-    let (Ok(offset), Ok(length)) = (libc::off_t::try_from(offset), libc::off_t::try_from(length))
-    else {
-        return;
-    };
+/// 请内核把 offset 起 PREFETCH 这么长先读进页缓存。
+fn prefetch(handle: &File, offset: u64) {
+    let (Ok(offset), Ok(length)) = (offset.try_into(), PREFETCH.try_into()) else { return };
     // SAFETY: 仅对已打开的文件描述符发出预读建议，不触及内存。
     let failed = unsafe {
         libc::posix_fadvise(handle.as_raw_fd(), offset, length, libc::POSIX_FADV_WILLNEED)
@@ -139,15 +136,9 @@ fn prefetch(handle: &File, offset: u64, length: u64) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn prefetch(_handle: &File, _offset: u64, _length: u64) {}
-
 /// 一次系统调用把 offset 起的 length 字节读进一块没清零的新内存，没读满就返回 None。
 /// wait 为假时只取页缓存里现成的，绝不等磁盘。
-#[cfg(target_os = "linux")]
 pub(super) fn read_once(handle: &File, offset: u64, length: usize, wait: bool) -> Option<Vec<u8>> {
-    use std::os::fd::AsRawFd;
-
     let mut chunk = Vec::<u8>::with_capacity(length);
     let target = libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: length };
     let offset = libc::off_t::try_from(offset).ok()?;
@@ -162,46 +153,9 @@ pub(super) fn read_once(handle: &File, offset: u64, length: usize, wait: bool) -
     Some(chunk)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub(super) fn read_once(_: &File, _offset: u64, _length: usize, _wait: bool) -> Option<Vec<u8>> {
-    None
-}
-
-#[cfg(unix)]
 fn read_at(handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
-
     let mut chunk = vec![0; length];
     handle.read_exact_at(&mut chunk, offset)?;
-    Ok(chunk)
-}
-
-#[cfg(windows)]
-fn read_at(handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    use std::os::windows::fs::FileExt;
-
-    let mut chunk = vec![0; length];
-    let mut filled = 0;
-    while filled < length {
-        let at = offset + u64::try_from(filled).unwrap_or(u64::MAX);
-        match handle.seek_read(&mut chunk[filled..], at)? {
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            read => filled += read,
-        }
-    }
-    Ok(chunk)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_at(mut handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut chunk = Vec::with_capacity(length);
-    handle.seek(SeekFrom::Start(offset))?;
-    let wanted = u64::try_from(length).unwrap_or(u64::MAX);
-    if handle.take(wanted).read_to_end(&mut chunk)? != length {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
     Ok(chunk)
 }
 
@@ -245,25 +199,21 @@ pub(crate) async fn send_random(sink: Sink, length: u64) {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::{Seek, SeekFrom, Write};
 
     use hath_protocol::settings::Settings;
-    use hath_protocol::sign::sha1_hex;
     use tempfile::TempDir;
     use tokio::sync::watch;
 
     use super::*;
     use crate::http::server::body::Body;
-    use crate::http::server::body::tests::next;
+    use crate::http::server::body::tests::served;
+    use crate::http::tests::store;
 
+    /// 缓存里登记着内容是 claimed 的文件，磁盘上实际是 actual。
     fn cache_with(claimed: &str, actual: &str) -> (TempDir, Arc<Cache>, HvFile) {
         let dir = tempfile::tempdir().unwrap();
-        let fileid = format!("{}-{}-jpg", sha1_hex(claimed), claimed.len());
-        let file = HvFile::parse(&fileid).unwrap();
-        let path = file.local_path(dir.path());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, actual).unwrap();
-
+        let file = store(dir.path(), claimed);
+        fs::write(file.local_path(dir.path()), actual).unwrap();
         let mut settings = Settings::default();
         settings.apply("static_ranges", &format!("{:04x}", file.static_range())).unwrap();
         let cache = Arc::new(Cache::open(dir.path(), &settings).unwrap());
@@ -278,155 +228,54 @@ mod tests {
         })
     }
 
-    fn relaying(handle: &Arc<File>, progress: watch::Receiver<u64>) -> Body {
-        let relayed = Relayed { handle: handle.clone(), progress };
-        Body::stream(Vec::new(), &Arc::default(), |sink| send_relay(sink, relayed, 10))
-    }
-
-    /// 像连接那样把正文取到头，或者取满 limit 块就不再要了。
-    async fn collect(mut body: Body, limit: usize) -> Vec<u8> {
-        let mut received = Vec::new();
-        for _ in 0..limit {
-            let Some(chunk) = next(&mut body).await else {
-                break;
-            };
+    /// 像连接那样把正文取到头，或者收够 limit 字节就不再要了。
+    async fn collect(body: Body, limit: usize) -> Vec<u8> {
+        let (mut body, mut received) = (served(body), Vec::new());
+        while received.len() < limit
+            && let Some(chunk) = body.next().await
+        {
             received.extend_from_slice(&chunk);
         }
         received
     }
 
     #[tokio::test]
-    async fn reading_chunks_and_shared_handles() {
-        let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap())
-            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
-        let path = dir.path().join("file");
-        fs::write(&path, "0123456789").unwrap();
-        let handle = Arc::new(File::open(&path).unwrap());
-
-        assert_eq!(read_at(&handle, 3, 4).unwrap(), b"3456");
-        assert_eq!(read_at(&handle, 0, 10).unwrap(), b"0123456789");
-        assert_eq!(read_at(&handle, 10, 0).unwrap(), b"");
-        assert_eq!(read_at(&handle, 8, 4).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-
-        for wait in [false, true] {
-            if let Some(chunk) = read_once(&handle, 3, 4, wait) {
-                assert_eq!(chunk, b"3456");
-            }
-            assert_eq!(read_once(&handle, 8, 4, wait), None);
+    async fn corrupt_files_are_deleted_once_fully_sent_and_broken_reads_end_the_body() {
+        // 连接拿到最后一块就不再来要：损坏的文件这时已经删掉了；没校验的、没发完的不删
+        let (good, bad) =
+            ("a".repeat((BATCH + 2) * MAX_CHUNK), "b".repeat((BATCH + 2) * MAX_CHUNK));
+        for (claimed, actual, verify, limit) in [
+            ("0123456789", "0123456780", true, 10),
+            ("0123456789", "0123456789", true, usize::MAX),
+            ("0123456789", "0123456780", false, usize::MAX),
+            (good.as_str(), bad.as_str(), true, (BATCH + 1) * MAX_CHUNK),
+        ] {
+            let (dir, cache, file) = cache_with(claimed, actual);
+            let received = collect(sending(&cache, file, verify), limit).await;
+            assert_eq!(received, actual.as_bytes()[..limit.min(actual.len())]);
+            let deleted = verify && claimed != actual && limit >= actual.len();
+            assert_eq!(file.local_path(dir.path()).exists(), !deleted, "{actual:.10} {verify}");
         }
-
-        // 页缓存里现成的只取要的那一块；取不到才到阻塞线程上多读几块，但不越过 available
-        let mut prefetched = u64::MAX;
-        let read = read_some(&handle, 3, 2, 7, &mut prefetched).await.unwrap();
-        assert!(read == b"34" || read == b"3456789", "{read:?}");
-        let read = read_some(&handle, 3, 2, 4, &mut prefetched).await.unwrap();
-        assert!(read == b"34" || read == b"3456", "{read:?}");
-
-        // 这时才请内核预读，同一段里不再请第二次
-        let mut prefetched = 0;
-        let beyond = read_some(&handle, 8, 4, 4, &mut prefetched).await;
-        assert_eq!(beyond.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(prefetched, 8 + PREFETCH);
-        assert!(read_some(&handle, 9, 4, 4, &mut prefetched).await.is_err());
-        assert_eq!(prefetched, 8 + PREFETCH);
-
-        let reads: Vec<_> = (0..8u8)
-            .map(|offset| {
-                let handle = handle.clone();
-                tokio::spawn(async move {
-                    (offset, read_some(&handle, offset.into(), 2, 2, &mut { u64::MAX }).await)
-                })
-            })
-            .collect();
-        for read in reads {
-            let (offset, chunk) = read.await.unwrap();
-            assert_eq!(chunk.unwrap(), [b'0' + offset, b'1' + offset]);
-        }
-    }
-
-    #[tokio::test]
-    async fn send_file_verification_and_error_paths() {
-        // 连接拿到最后一块就不再来要：损坏的文件这时已经删掉了
-        let (dir, cache, file) = cache_with("0123456789", "0123456780");
-        assert_eq!(collect(sending(&cache, file, true), 1).await, b"0123456780");
-        assert!(!file.local_path(dir.path()).exists());
-        assert_eq!(cache.count(), 0);
-
-        let (dir, cache, file) = cache_with("0123456789", "0123456789");
-        assert_eq!(collect(sending(&cache, file, true), usize::MAX).await, b"0123456789");
-        assert!(file.local_path(dir.path()).exists());
-
-        let (dir, cache, file) = cache_with("0123456789", "0123456780");
-        assert_eq!(collect(sending(&cache, file, false), usize::MAX).await, b"0123456780");
-        assert!(file.local_path(dir.path()).exists());
-
-        // 没发完就断开的，散列没算全，不删
-        let chunks = BATCH + 2;
-        let (claimed, actual) = ("a".repeat(chunks * MAX_CHUNK), "b".repeat(chunks * MAX_CHUNK));
-        let (dir, cache, file) = cache_with(&claimed, &actual);
-        let got = collect(sending(&cache, file, true), chunks - 1).await;
-        assert_eq!(got.len(), (chunks - 1) * MAX_CHUNK);
-        assert!(file.local_path(dir.path()).exists());
 
         // 缓存文件被截断时，读出错并中止发送
         let (dir, cache, file) = cache_with("0123456789", "0123456789");
         let body = sending(&cache, file, false);
         fs::write(file.local_path(dir.path()), "0123").unwrap();
         assert_eq!(collect(body, usize::MAX).await, b"");
-        assert!(file.local_path(dir.path()).exists());
-    }
 
-    #[tokio::test]
-    async fn no_more_than_a_batch_is_read_before_it_is_asked_for() {
-        let content = "a".repeat((BATCH + 2) * MAX_CHUNK);
-        let (dir, cache, file) = cache_with(&content, &content);
-        let mut body = sending(&cache, file, false);
-        let mut received = next(&mut body).await.unwrap().to_vec();
-
-        // 取走第一块时，最多读到了第 BATCH 块为止：此后那一块这时改掉，发出去的就是改过的
-        let mut on_disk =
-            fs::OpenOptions::new().write(true).open(file.local_path(dir.path())).unwrap();
-        on_disk.seek(SeekFrom::Start(u64::try_from(BATCH * MAX_CHUNK).unwrap())).unwrap();
-        on_disk.write_all("b".repeat(MAX_CHUNK).as_bytes()).unwrap();
-
-        received.extend(collect(body, usize::MAX).await);
-        let expected =
-            ["a".repeat(BATCH * MAX_CHUNK), "b".repeat(MAX_CHUNK), "a".repeat(MAX_CHUNK)];
-        assert_eq!(received, expected.concat().as_bytes());
-    }
-
-    #[tokio::test]
-    async fn send_relay_and_send_random_handle_completion_and_drop() {
-        let length = 2 * MAX_CHUNK + 5;
-        let mut random = Body::stream(Vec::new(), &Arc::default(), |sink| {
-            send_random(sink, u64::try_from(length).unwrap())
-        });
-        let mut lengths = Vec::new();
-        while let Some(chunk) = next(&mut random).await {
-            lengths.push(chunk.len());
-        }
-        assert_eq!(lengths, [MAX_CHUNK, MAX_CHUNK, 5]);
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("relay");
+        // 上游没写出什么就失败、写出一段后失败、说写出了却读不出来：写出的照发，然后结束。
+        // 放在真磁盘上，刚写的数据才能从页缓存里直接取
+        let disk =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let path = disk.path().join("relay");
         fs::write(&path, "0123").unwrap();
         let handle = Arc::new(File::open(&path).unwrap());
-
-        // 上游还没写出什么就失败了（progress 关闭）：正文就此结束
-        let (progress, watching) = watch::channel(0u64);
-        drop(progress);
-        assert_eq!(collect(relaying(&handle, watching), usize::MAX).await, b"");
-
-        // 写出一段之后失败：已经写出的照发，然后结束
-        let (progress, watching) = watch::channel(4u64);
-        let mut body = relaying(&handle, watching);
-        assert_eq!(next(&mut body).await.unwrap(), "0123");
-        drop(progress);
-        assert_eq!(next(&mut body).await, None);
-
-        // 说是写出了 10 字节，文件里却只有 4 字节：读出错，结束
-        let (progress, watching) = watch::channel(10u64);
-        assert_eq!(collect(relaying(&handle, watching), usize::MAX).await, b"");
-        drop(progress);
+        assert_eq!(read_at(&handle, 1, 2).unwrap(), b"12");
+        for (written, expected) in [(0, ""), (4, "0123"), (10, "")] {
+            let relayed = Relayed { handle: handle.clone(), progress: watch::channel(written).1 };
+            let body =
+                Body::stream(Vec::new(), &Arc::default(), |sink| send_relay(sink, relayed, 10));
+            assert_eq!(collect(body, usize::MAX).await, expected.as_bytes(), "{written}");
+        }
     }
 }

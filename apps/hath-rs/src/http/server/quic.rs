@@ -1,32 +1,33 @@
 //! HTTP/3：在 UDP 上经 QUIC 答复请求。
 
-use std::future::poll_fn;
 use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use h3::error::{Code, StreamError};
 use h3::server::{RequestResolver, RequestStream};
-use hyper::body::{Body, Bytes};
+use hyper::body::Bytes;
 use hyper::header::{DATE, HeaderValue};
 use hyper::{Request, Response};
 use quinn::congestion::BbrConfig;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
-    BloomTokenLog, Connection, Endpoint, EndpointConfig, IdleTimeout, Incoming, TokioRuntime,
-    TransportConfig, ValidationTokenConfig,
+    BloomTokenLog, Connection, Endpoint, EndpointConfig, Incoming, TokioRuntime, TransportConfig,
+    ValidationTokenConfig, VarInt,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
+use tokio::task::JoinError;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use super::udp::{self, Marked};
-use super::{CONNECTION_BUFFER, READ_TIMEOUT, Session, Shared, response};
+use super::udp::Marked;
+use super::{CONNECTION_BUFFER, READ_TIMEOUT, Session, Shared, response, tls};
 use crate::http::admission::{Peer, Refusal};
+use crate::http::cert::Identity;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 空闲多久就断开，单位毫秒。
+const IDLE_TIMEOUT: VarInt = VarInt::from_u32(10_000);
 const SEND_WINDOW: u64 = 2_500_000;
 const MAX_HANDSHAKES: usize = 500;
 const TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 3600);
@@ -36,15 +37,20 @@ const TOKEN_LOG_ITEMS: u64 = 65536;
 type Resolver = RequestResolver<h3_quinn::Connection, Bytes>;
 type Stream = RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
-pub(super) fn endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> io::Result<Endpoint> {
+/// 在 socket 上开 QUIC 端点，连同要在 TCP 上通告它的 Alt-Svc 头一起返回。
+pub(super) fn endpoint(
+    socket: UdpSocket,
+    identity: Arc<Identity>,
+    hardware_aes: bool,
+) -> io::Result<(Endpoint, HeaderValue)> {
+    let tls = tls::quic(identity, hardware_aes)?;
     let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
-    let idle = IdleTimeout::try_from(IDLE_TIMEOUT).map_err(io::Error::other)?;
     let mut transport = TransportConfig::default();
     transport
         .congestion_controller_factory(Arc::new(BbrConfig::default()))
         .send_fairness(false)
         .send_window(SEND_WINDOW)
-        .max_idle_timeout(Some(idle));
+        .max_idle_timeout(Some(IDLE_TIMEOUT.into()));
     let mut tokens = ValidationTokenConfig::default();
     tokens
         .lifetime(TOKEN_LIFETIME)
@@ -55,23 +61,22 @@ pub(super) fn endpoint(socket: UdpSocket, tls: rustls::ServerConfig) -> io::Resu
         .transport_config(Arc::new(transport))
         .validation_token_config(tokens)
         .max_incoming(MAX_HANDSHAKES);
+    let port = socket.local_addr()?.port();
+    let alt_svc = HeaderValue::try_from(format!("h3=\":{port}\"; persist=1"));
     let (endpoint, runtime) = (EndpointConfig::default(), Arc::new(TokioRuntime));
-    if udp::is_marked(&socket)? {
+    let endpoint = if socket.tos_v4()? != 0 {
         let socket = Arc::new(Marked::new(socket)?);
         Endpoint::new_with_abstract_socket(endpoint, Some(config), socket, runtime)
     } else {
         Endpoint::new(endpoint, Some(config), socket.into_std()?, runtime)
-    }
-}
-
-pub(super) fn advertisement(port: u16) -> io::Result<HeaderValue> {
-    HeaderValue::try_from(format!("h3=\":{port}\"; persist=1")).map_err(io::Error::other)
+    };
+    Ok((endpoint?, alt_svc.map_err(io::Error::other)?))
 }
 
 pub(super) fn start(shared: Arc<Shared>, endpoint: Endpoint) {
     let accepting = tokio::spawn(accept(shared, endpoint));
     tokio::spawn(async move {
-        if accepting.await.is_err_and(|ended| ended.is_panic()) {
+        if accepting.await.as_ref().is_err_and(JoinError::is_panic) {
             warn!(
                 "The task that accepts HTTP/3 connections has stopped; visitors still get through over TCP. Start the client again to have HTTP/3 back."
             );
@@ -107,7 +112,10 @@ async fn stopped(stopping: &mut watch::Receiver<bool>) {
 async fn serve(shared: Arc<Shared>, h3_builder: Arc<h3::server::Builder>, incoming: Incoming) {
     let address = incoming.remote_address().ip();
     let opening = async {
-        let connection = handshake(incoming).await?;
+        let mut connecting = incoming.accept().ok()?;
+        connecting.handshake_data().await.ok()?;
+        // 服务端这一步总能成：握手还没完就能发 0.5-RTT 数据、收 0-RTT 请求
+        let (connection, _) = connecting.into_0rtt().ok()?;
         let h3: h3::server::Connection<h3_quinn::Connection, Bytes> =
             h3_builder.build(h3_quinn::Connection::new(connection.clone())).await.ok()?;
         Some((connection, h3))
@@ -136,15 +144,6 @@ async fn serve(shared: Arc<Shared>, h3_builder: Arc<h3::server::Builder>, incomi
         }
     }
     connection.closed().await;
-}
-
-async fn handshake(incoming: Incoming) -> Option<Connection> {
-    let mut connecting = incoming.accept().ok()?;
-    connecting.handshake_data().await.ok()?;
-    match connecting.into_0rtt() {
-        Ok((connection, _)) => Some(connection),
-        Err(connecting) => connecting.await.ok(),
-    }
 }
 
 async fn answer(shared: Arc<Shared>, connection: Connection, resolver: Resolver) {
@@ -189,14 +188,10 @@ async fn send(
     stream: &mut Stream,
 ) -> Result<(), StreamError> {
     let (mut head, mut body) = response::respond(shared, peer, session, request).await.into_parts();
-    if let Some(date) = shared.date_header() {
-        head.headers.insert(DATE, date);
-    }
+    head.headers.extend(shared.date_header().map(|date| (DATE, date)));
     stream.send_response(Response::from_parts(head, ())).await?;
-    while let Some(Ok(frame)) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-        if let Ok(data) = frame.into_data() {
-            stream.send_data(data).await?;
-        }
+    while let Some(data) = body.next().await {
+        stream.send_data(data).await?;
     }
     stream.finish().await
 }

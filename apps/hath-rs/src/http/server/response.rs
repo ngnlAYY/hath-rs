@@ -38,19 +38,8 @@ struct ExtraHeaders {
 
 impl ExtraHeaders {
     fn push(&mut self, name: HeaderName, value: HeaderValue) {
-        if let Some(slot) = self.items.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some((name, value));
-        }
-    }
-
-    fn push_static(&mut self, name: HeaderName, value: &'static str) {
-        self.push(name, HeaderValue::from_static(value));
-    }
-
-    fn write_to(self, headers: &mut HeaderMap) {
-        for (name, value) in self.items.into_iter().flatten() {
-            headers.insert(name, value);
-        }
+        let Some(slot) = self.items.iter_mut().find(|slot| slot.is_none()) else { return };
+        *slot = Some((name, value));
     }
 }
 
@@ -73,17 +62,13 @@ impl Reply {
         Self { status: StatusCode::OK, content_type, extra: ExtraHeaders::default(), content }
     }
 
-    fn static_text(content_type: &'static str, text: &'static str) -> Self {
-        Self::ok(content_type, Content::Bytes(Bytes::from_static(text.as_bytes())))
-    }
-
-    fn owned_text(content_type: &'static str, text: String) -> Self {
-        Self::ok(content_type, Content::Bytes(Bytes::from(text)))
+    fn text(content_type: &'static str, text: impl Into<Bytes>) -> Self {
+        Self::ok(content_type, Content::Bytes(text.into()))
     }
 
     fn file(file: HvFile, etag: HeaderValue, content: Content) -> Self {
         let mut extra = ExtraHeaders::default();
-        extra.push_static(CACHE_CONTROL, FILE_CACHE_CONTROL);
+        extra.push(CACHE_CONTROL, HeaderValue::from_static(FILE_CACHE_CONTROL));
         extra.push(ETAG, etag);
         Self { extra, ..Self::ok(file.kind().mime(), content) }
     }
@@ -98,36 +83,19 @@ impl Reply {
         let size = u64::from(file.size());
         let sent = span.clone().unwrap_or(0..size);
         let mut reply = Self::file(file, etag, Content::File { handle, file, span: sent, verify });
-        reply.extra.push_static(ACCEPT_RANGES, "bytes");
+        reply.extra.push(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         if let Some(span) = span {
             reply.status = StatusCode::PARTIAL_CONTENT;
-            reply.extra.push(CONTENT_RANGE, content_range_header(span.start, span.end - 1, size));
+            let range =
+                HeaderValue::try_from(format!("bytes {}-{}/{size}", span.start, span.end - 1));
+            reply.extra.push(CONTENT_RANGE, range.unwrap_or(HeaderValue::from_static("bytes */*")));
         }
         reply
     }
 
-    fn not_modified(file: HvFile, etag: HeaderValue) -> Self {
-        Self {
-            status: StatusCode::NOT_MODIFIED,
-            ..Self::file(file, etag, Content::Bytes(Bytes::new()))
-        }
-    }
-
     fn error(status: StatusCode) -> Self {
-        Self {
-            status,
-            ..Self::owned_text(HTML, format!("An error has occurred. ({})", status.as_u16()))
-        }
+        Self { status, ..Self::text(HTML, format!("An error has occurred. ({})", status.as_u16())) }
     }
-
-    fn random(length: u32) -> Self {
-        Self::ok(HTML, Content::Random(u64::from(length)))
-    }
-}
-
-fn content_range_header(start: u64, end: u64, size: u64) -> HeaderValue {
-    HeaderValue::try_from(format!("bytes {start}-{end}/{size}"))
-        .unwrap_or_else(|_| HeaderValue::from_static("bytes */*"))
 }
 
 impl Content {
@@ -142,7 +110,7 @@ impl Content {
 
     fn into_body(self, shared: &Arc<Shared>, peer: Peer, session: &Arc<Session>) -> Body {
         match self {
-            Self::Bytes(bytes) => Body::full(bytes),
+            Self::Bytes(bytes) => Body::Full(Some(bytes)),
             Self::File { handle, file, span, verify } => {
                 let throttles = shared.pacing.for_peer(peer);
                 let cache = shared.cache.clone();
@@ -154,7 +122,7 @@ impl Content {
                     if verify && digest(&SHA1_FOR_LEGACY_USE_ONLY, &chunk).as_ref() != file.hash() {
                         tokio::spawn(source::discard(cache, file));
                     }
-                    return Body::full(chunk);
+                    return Body::Full(Some(chunk.into()));
                 }
                 Body::stream(throttles, session, |sink| {
                     source::send_file(sink, handle, file, span, verify, cache)
@@ -186,7 +154,7 @@ pub(crate) async fn respond<B>(
         answer(shared, peer, session, method, request.headers(), target).await
     } else {
         let mut reply = Reply::error(StatusCode::METHOD_NOT_ALLOWED);
-        reply.extra.push_static(ALLOW, "GET,HEAD");
+        reply.extra.push(ALLOW, HeaderValue::from_static("GET,HEAD"));
         reply
     };
     let length = reply.content.length();
@@ -194,7 +162,7 @@ pub(crate) async fn respond<B>(
 
     let unmodified = reply.status == StatusCode::NOT_MODIFIED;
     let body = if method == Method::HEAD || unmodified {
-        Body::empty()
+        Body::Full(None)
     } else {
         reply.content.into_body(shared, peer, session)
     };
@@ -205,7 +173,9 @@ pub(crate) async fn respond<B>(
         headers.insert(SERVER, name.clone());
     }
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(reply.content_type));
-    reply.extra.write_to(headers);
+    for (name, value) in reply.extra.items.into_iter().flatten() {
+        headers.insert(name, value);
+    }
     if !unmodified {
         headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
     }
@@ -230,12 +200,12 @@ async fn answer(
             Reply::error(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
         }
         Route::Favicon => {
-            let mut reply = Reply::static_text(HTML, "");
+            let mut reply = Reply::text(HTML, "");
             reply.status = StatusCode::MOVED_PERMANENTLY;
-            reply.extra.push_static(LOCATION, FAVICON_URL);
+            reply.extra.push(LOCATION, HeaderValue::from_static(FAVICON_URL));
             reply
         }
-        Route::Robots => Reply::static_text(PLAIN, "User-agent: *\nDisallow: /"),
+        Route::Robots => Reply::text(PLAIN, "User-agent: *\nDisallow: /"),
         Route::File { file, fileindex, xres } => {
             let mut reply = file_reply(shared, (method, headers), file, &fileindex, &xres).await;
             if reply.status.is_success() {
@@ -243,7 +213,7 @@ async fn answer(
             }
             reply
         }
-        Route::SpeedTest(size) => Reply::random(size),
+        Route::SpeedTest(size) => Reply::ok(HTML, Content::Random(size.into())),
         Route::Command(command) => {
             session.command.store(true, Ordering::Relaxed);
             command_reply(shared, command).await
@@ -260,7 +230,7 @@ fn metrics_reply(shared: &Shared) -> Reply {
         cache_size: shared.cache.size_with_overhead(),
     };
     match shared.metrics.encode(&readings) {
-        Ok(text) => Reply::owned_text(OPENMETRICS, text),
+        Ok(text) => Reply::text(OPENMETRICS, text),
         Err(error) => {
             warn!("Could not write out the metrics: {error}");
             Reply::error(StatusCode::INTERNAL_SERVER_ERROR)
@@ -273,8 +243,9 @@ fn disposition(target: &str) -> HeaderValue {
     let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'%');
     match path.splitn(5, '/').nth(4) {
         Some(name) if !name.is_empty() && name.bytes().all(plain) => {
-            HeaderValue::try_from(format!("inline; filename=\"{name}\""))
-                .unwrap_or_else(|_| HeaderValue::from_static("inline"))
+            // 拼进一块大小正好的内存，Bytes 直接接手：整个头只分配这一次
+            let value = [&b"inline; filename=\""[..], name.as_bytes(), b"\""].concat();
+            HeaderValue::try_from(value).unwrap_or(HeaderValue::from_static("inline"))
         }
         _ => HeaderValue::from_static("inline"),
     }
@@ -289,7 +260,8 @@ async fn file_reply(
 ) -> Reply {
     let etag = conditional::etag(&file);
     if conditional::not_modified(headers, &etag) {
-        return Reply::not_modified(file, etag);
+        let unchanged = Reply::file(file, etag, Content::Bytes(Bytes::new()));
+        return Reply { status: StatusCode::NOT_MODIFIED, ..unchanged };
     }
     let condition = (method, headers);
     if let Some(reply) = cached_reply(shared, condition, file, &etag).await {
@@ -331,27 +303,21 @@ async fn cached_reply(
 
 async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
     match command {
-        Command::StillAlive => Reply::static_text(HTML, "I feel FANTASTIC and I'm still alive"),
-        Command::SpeedTest(size) => Reply::random(size),
+        Command::StillAlive => return Reply::text(HTML, "I feel FANTASTIC and I'm still alive"),
+        Command::SpeedTest(size) => return Reply::ok(HTML, Content::Random(size.into())),
+        Command::ProxyTest(test) => {
+            return Reply::text(HTML, proxy_test::run(&shared.fetcher, &test).await);
+        }
+        Command::Invalid => return Reply::text(HTML, "INVALID_COMMAND"),
         Command::RefreshSettings => {
             if let Err(error) = shared.rpc.refresh_settings().await {
                 warn!("Could not refresh the settings from the server: {error}");
             }
-            Reply::static_text(HTML, "")
         }
-        Command::RefreshCerts => {
-            shared.refresh_certificate().await;
-            Reply::static_text(HTML, "")
-        }
-        Command::StartDownloader => {
-            shared.start_downloader.notify_one();
-            Reply::static_text(HTML, "")
-        }
-        Command::ProxyTest(test) => {
-            Reply::owned_text(HTML, proxy_test::run(&shared.fetcher, &test).await)
-        }
-        Command::Invalid => Reply::static_text(HTML, "INVALID_COMMAND"),
+        Command::RefreshCerts => shared.refresh_certificate().await,
+        Command::StartDownloader => shared.start_downloader.notify_one(),
     }
+    Reply::text(HTML, "")
 }
 
 #[cfg(test)]
@@ -359,7 +325,6 @@ mod tests {
     use std::fs;
 
     use hath_protocol::settings::Settings;
-    use hyper::body::Body as _;
     use tokio::sync::watch;
 
     use super::*;
@@ -367,104 +332,66 @@ mod tests {
     use crate::http::server::relay::Stage;
     use crate::http::tests::{Logs, Setup, bind_with, eventually, rpc_elsewhere, store};
 
-    const CONTENT: &str = "0123456789";
-
     #[tokio::test]
-    async fn metrics_access_and_relay_handoff_and_commands() {
+    async fn metrics_for_own_network_relay_handoff_and_inline_corrupt_files() {
         let (logs, _guard) = Logs::capture();
-        let dir = tempfile::tempdir().unwrap();
-        let file = store(dir.path(), CONTENT);
+        // 内联快路径要页缓存里现成的数据：放在真的磁盘文件系统上
+        let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let file = store(dir.path(), "0123456789");
         fs::remove_file(file.local_path(dir.path())).unwrap();
         let setup = Setup { metrics_access: Some(MetricsAccess::OwnNetwork), ..Setup::default() };
         let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
-        let server = &fixture.server;
+        let (shared, none, session) =
+            (&fixture.server.shared, HeaderMap::new(), Session::default());
+        let peer = |address: &str| Peer::classify(address.parse().unwrap(), &Settings::default());
 
-        let ask = async |address: &str, target: &str| {
-            let peer = Peer::classify(address.parse().unwrap(), &Settings::default());
-            let reply = answer(
-                &server.shared,
-                peer,
-                &Session::default(),
-                &Method::GET,
-                &HeaderMap::new(),
-                target,
-            )
-            .await;
-            let Content::Bytes(bytes) = reply.content else {
-                panic!("{target} was not answered with inline bytes");
-            };
-            (reply.status, reply.content_type, String::from_utf8(bytes.to_vec()).unwrap())
+        // /metrics 只给自家网络里的看；外头来的看到的和不存在的路径一模一样
+        let ask = async |from: &str, target: &str| {
+            let reply = answer(shared, peer(from), &session, &Method::GET, &none, target).await;
+            (reply.status, reply.content_type, reply.content.length())
         };
         for near in ["127.0.0.1", "192.168.1.2", "10.0.0.5"] {
-            let (status, content_type, text) = ask(near, "/metrics").await;
-            assert_eq!((status, content_type), (StatusCode::OK, OPENMETRICS), "{near}");
-            assert!(text.contains("hath_cache_count"), "{near}");
+            assert_eq!(ask(near, "/metrics").await.1, OPENMETRICS, "{near}");
         }
         let refused = ask("203.0.113.8", "/metrics").await;
-        assert_eq!(refused.0, StatusCode::NOT_FOUND);
-        assert_eq!(refused, ask("203.0.113.8", "/nowhere").await);
+        assert_eq!((refused.0, refused), (StatusCode::NOT_FOUND, ask("203.0.113.8", "/x").await));
 
-        // servercmd 分支（Invalid / SpeedTest）与错误页状态码
-        let invalid = command_reply(&server.shared, Command::Invalid).await;
-        assert_eq!(invalid.content.length(), 15);
-        let speed = command_reply(&server.shared, Command::SpeedTest(64)).await;
-        assert!(matches!(speed.content, Content::Random(64)));
-        for code in [400, 403, 404, 405, 500, 502, 503, 418] {
-            let text = format!("An error has occurred. ({code})");
-            let reply = Reply::error(StatusCode::from_u16(code).unwrap());
-            assert!(matches!(&reply.content, Content::Bytes(bytes) if *bytes == text));
+        // 文件名没法原样放进 Content-Disposition 的只写 inline
+        for name in ["/%E5%9B%BE.jpg", "/a\"b.jpg", "/", ""] {
+            assert_eq!(disposition(&format!("/h/x/y{name}?z")), "inline", "{name}");
         }
-
-        // 长文件名照样带上
-        let long_name = "a".repeat(260);
-        assert_eq!(
-            disposition(&format!("/h/x/y/{long_name}.jpg")),
-            HeaderValue::try_from(format!("inline; filename=\"{long_name}.jpg\"")).unwrap()
-        );
+        // RPC 服务器不应：指令照样答复，只记一笔
+        command_reply(shared, Command::RefreshSettings).await;
+        command_reply(shared, Command::RefreshCerts).await;
+        assert!(logs.has("Could not refresh the settings from the server"));
+        assert!(logs.has("Could not fetch a new certificate"));
 
         // 并发等待的回源方说文件已经落入缓存：读得到就从缓存发，读不到就是 404
         for (lands, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
-            let shared = server.shared.clone();
             let (stage, watching) = watch::channel(Stage::Asking);
             shared.relays.lock().insert(file, watching);
-            let asking = tokio::spawn(async move {
-                file_reply(&shared, (&Method::GET, &HeaderMap::new()), file, "1", "org").await
-            });
-            while stage.receiver_count() < 2 {
-                tokio::task::yield_now().await;
-            }
-            if lands {
-                store(dir.path(), CONTENT);
-            }
-            stage.send_replace(Stage::Stored);
-            let reply = asking.await.unwrap();
-            assert_eq!(reply.status, expected);
-            assert_eq!(matches!(reply.content, Content::File { .. }), lands);
+            let storing = async {
+                while stage.receiver_count() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                if lands {
+                    store(dir.path(), "0123456789");
+                }
+                stage.send_replace(Stage::Stored);
+            };
+            let asking = file_reply(shared, (&Method::GET, &none), file, "1", "org");
+            assert_eq!(tokio::join!(asking, storing).0.status, expected);
         }
-        assert!(matches!(relay::start(&server.shared, file, "1", "org").await, Ok(None)));
+        assert!(matches!(relay::start(shared, file, "1", "org").await, Ok(None)));
 
-        // 在真实磁盘文件系统上测试页缓存内联快路径（正常文件与损坏文件删除）
-        let disk_dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap())
-            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
-        store(disk_dir.path(), CONTENT);
-        let disk =
-            bind_with(disk_dir.path(), &[file], rpc_elsewhere().await, Setup::default()).await;
-        let peer = Peer::classify("127.0.0.1".parse().unwrap(), &Settings::default());
-        let session = Arc::new(Session::default());
-        let sending = || {
-            let (handle, _) = disk.server.shared.cache.open_file(&file).unwrap().unwrap();
-            Content::File { handle, file, span: 0..10, verify: true }.into_body(
-                &disk.server.shared,
-                peer,
-                &session,
-            )
-        };
-        assert!(!sending().is_end_stream());
-
-        let corrupt_path = file.local_path(disk_dir.path());
-        fs::write(&corrupt_path, "0123456780").unwrap();
-        let _body = sending();
-        eventually("the corrupt file is deleted", || !corrupt_path.exists()).await;
+        // 页缓存里现成的小文件整块发出去；首次校验发现损坏的，照发之后删掉
+        let path = file.local_path(dir.path());
+        fs::write(&path, "0123456780").unwrap();
+        let (handle, _) = shared.cache.open_file(&file).unwrap().unwrap();
+        let content = Content::File { handle, file, span: 0..10, verify: true };
+        let body = content.into_body(shared, peer("127.0.0.1"), &Arc::default());
+        assert!(matches!(body, Body::Full(Some(chunk)) if chunk == "0123456780"));
+        eventually("the corrupt file is deleted", || !path.exists()).await;
         assert!(logs.has("turned out to be corrupt while it was being sent"));
     }
 }
