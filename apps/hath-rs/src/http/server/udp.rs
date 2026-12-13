@@ -226,6 +226,7 @@ mod tests {
     use std::future::poll_fn;
 
     use super::*;
+    use crate::http::tests::Logs;
 
     async fn send_packet(marked: &Arc<Marked>, transmit: &Transmit<'_>) -> io::Result<()> {
         let mut writable = marked.clone().create_io_poller();
@@ -353,12 +354,14 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_packet_and_repeated_poll_writable() {
+        let (logs, _guard) = Logs::capture();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let marked = Arc::new(Marked::new(socket).unwrap());
         let oversized = vec![0; 70_000];
         assert!(
             send_packet(&marked, &packet(marked.local_addr().unwrap(), &oversized)).await.is_ok()
         );
+        assert!(logs.has("Could not send a QUIC packet"));
 
         let mut writable = marked.create_io_poller();
         assert!(format!("{writable:?}").contains("Writable"));

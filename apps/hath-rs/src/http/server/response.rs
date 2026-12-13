@@ -1,7 +1,6 @@
 //! 构建 HTTP 响应：状态码、零拷贝静态头、缓存文件内联快路径与流式回源。
 
 use std::fs::File;
-use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -35,14 +34,12 @@ const FAVICON_URL: &str = "https://e-hentai.org/favicon.ico";
 #[derive(Default)]
 struct ExtraHeaders {
     items: [Option<(HeaderName, HeaderValue)>; 5],
-    len: usize,
 }
 
 impl ExtraHeaders {
     fn push(&mut self, name: HeaderName, value: HeaderValue) {
-        if let Some(slot) = self.items.get_mut(self.len) {
+        if let Some(slot) = self.items.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some((name, value));
-            self.len += 1;
         }
     }
 
@@ -51,8 +48,8 @@ impl ExtraHeaders {
     }
 
     fn write_to(self, headers: &mut HeaderMap) {
-        for item in self.items.into_iter().take(self.len).flatten() {
-            headers.insert(item.0, item.1);
+        for (name, value) in self.items.into_iter().flatten() {
+            headers.insert(name, value);
         }
     }
 }
@@ -117,17 +114,10 @@ impl Reply {
     }
 
     fn error(status: StatusCode) -> Self {
-        let bytes = match status.as_u16() {
-            400 => Bytes::from_static(b"An error has occurred. (400)"),
-            403 => Bytes::from_static(b"An error has occurred. (403)"),
-            404 => Bytes::from_static(b"An error has occurred. (404)"),
-            405 => Bytes::from_static(b"An error has occurred. (405)"),
-            500 => Bytes::from_static(b"An error has occurred. (500)"),
-            502 => Bytes::from_static(b"An error has occurred. (502)"),
-            503 => Bytes::from_static(b"An error has occurred. (503)"),
-            code => Bytes::from(format!("An error has occurred. ({code})")),
-        };
-        Self { status, ..Self::ok(HTML, Content::Bytes(bytes)) }
+        Self {
+            status,
+            ..Self::owned_text(HTML, format!("An error has occurred. ({})", status.as_u16()))
+        }
     }
 
     fn random(length: u32) -> Self {
@@ -136,12 +126,7 @@ impl Reply {
 }
 
 fn content_range_header(start: u64, end: u64, size: u64) -> HeaderValue {
-    let mut buf = [0u8; 80];
-    let total = buf.len();
-    let mut cursor = &mut buf[..];
-    let _ = write!(cursor, "bytes {start}-{end}/{size}");
-    let written = total - cursor.len();
-    HeaderValue::from_bytes(&buf[..written])
+    HeaderValue::try_from(format!("bytes {start}-{end}/{size}"))
         .unwrap_or_else(|_| HeaderValue::from_static("bytes */*"))
 }
 
@@ -288,15 +273,6 @@ fn disposition(target: &str) -> HeaderValue {
     let plain = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'%');
     match path.splitn(5, '/').nth(4) {
         Some(name) if !name.is_empty() && name.bytes().all(plain) => {
-            let mut buf = [0u8; 256];
-            let total = buf.len();
-            let mut cursor = &mut buf[..];
-            if write!(cursor, "inline; filename=\"{name}\"").is_ok() {
-                let written = total - cursor.len();
-                if let Ok(value) = HeaderValue::from_bytes(&buf[..written]) {
-                    return value;
-                }
-            }
             HeaderValue::try_from(format!("inline; filename=\"{name}\""))
                 .unwrap_or_else(|_| HeaderValue::from_static("inline"))
         }
@@ -381,75 +357,27 @@ async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
 
-    use crate::cache::Cache;
-    use crate::fetch::{Fetcher, Local};
-    use crate::metrics::Metrics;
-    use crate::rpc::RpcClient;
     use hath_protocol::settings::Settings;
-    use hath_protocol::sign::{Credentials, sha1_hex};
     use hyper::body::Body as _;
-    use parking_lot::RwLock;
-    use tokio::net::TcpListener;
-    use tokio::sync::{Notify, watch};
+    use tokio::sync::watch;
 
     use super::*;
-    use crate::http::limits::LocalLimits;
+    use crate::http::server::MetricsAccess;
     use crate::http::server::relay::Stage;
-    use crate::http::server::{Context, MetricsAccess, Server};
+    use crate::http::tests::{Logs, Setup, bind_with, eventually, rpc_elsewhere, store};
 
-    const KEY: &str = "abcdefghij0123456789";
     const CONTENT: &str = "0123456789";
-
-    fn file() -> HvFile {
-        HvFile::parse(&format!("{}-{}-jpg", sha1_hex(CONTENT), CONTENT.len())).unwrap()
-    }
-
-    fn put_in(cache_dir: &Path) {
-        let path = file().local_path(cache_dir);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, CONTENT).unwrap();
-    }
-
-    async fn serving(cache_dir: &Path, temp_dir: &Path) -> Server {
-        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let mut settings = Settings::default();
-        settings.apply("static_ranges", &format!("{:04x}", file().static_range())).unwrap();
-        settings.apply("rpc_server_ip", &nobody.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &nobody.port().to_string()).unwrap();
-        let cache = Arc::new(Cache::open(cache_dir, &settings).unwrap());
-        let settings = Arc::new(RwLock::new(settings));
-        let credentials = Credentials::new(12345, KEY).unwrap();
-        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
-        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
-
-        let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
-        let key = issued.signing_key.serialize_der();
-        let p12 = p12::PFX::new(issued.cert.der(), &key, None, KEY, "hath.network").unwrap();
-        let context = Context {
-            credentials,
-            settings,
-            cache,
-            rpc,
-            fetcher,
-            temp_dir: temp_dir.to_owned(),
-            start_downloader: Arc::new(Notify::new()),
-            server_header: true,
-            sni_strict: false,
-            metrics: Arc::new(Metrics::new()),
-            metrics_access: MetricsAccess::OwnNetwork,
-            limits: LocalLimits::default(),
-            quic: None,
-        };
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Server::start(listener, &p12.to_der(), context).unwrap()
-    }
 
     #[tokio::test]
     async fn metrics_access_and_relay_handoff_and_commands() {
-        let (cache_dir, temp_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let server = serving(cache_dir.path(), temp_dir.path()).await;
+        let (logs, _guard) = Logs::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let file = store(dir.path(), CONTENT);
+        fs::remove_file(file.local_path(dir.path())).unwrap();
+        let setup = Setup { metrics_access: Some(MetricsAccess::OwnNetwork), ..Setup::default() };
+        let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+        let server = &fixture.server;
 
         let ask = async |address: &str, target: &str| {
             let peer = Peer::classify(address.parse().unwrap(), &Settings::default());
@@ -482,61 +410,61 @@ mod tests {
         let speed = command_reply(&server.shared, Command::SpeedTest(64)).await;
         assert!(matches!(speed.content, Content::Random(64)));
         for code in [400, 403, 404, 405, 500, 502, 503, 418] {
-            assert!(Reply::error(StatusCode::from_u16(code).unwrap()).content.length() >= 28);
+            let text = format!("An error has occurred. ({code})");
+            let reply = Reply::error(StatusCode::from_u16(code).unwrap());
+            assert!(matches!(&reply.content, Content::Bytes(bytes) if *bytes == text));
         }
 
-        // 长文件名回退分支
+        // 长文件名照样带上
         let long_name = "a".repeat(260);
         assert_eq!(
             disposition(&format!("/h/x/y/{long_name}.jpg")),
             HeaderValue::try_from(format!("inline; filename=\"{long_name}.jpg\"")).unwrap()
         );
 
-        // 中途文件已落入缓存时，relay::start 返回 Ok(None)，并发等待方从缓存读取
-        let shared = server.shared.clone();
-        let (stage, watching) = watch::channel(Stage::Asking);
-        shared.relays.lock().insert(file(), watching);
-        let asking = tokio::spawn(async move {
-            file_reply(&shared, (&Method::GET, &HeaderMap::new()), file(), "1", "org").await
-        });
-        while stage.receiver_count() < 2 {
-            tokio::task::yield_now().await;
+        // 并发等待的回源方说文件已经落入缓存：读得到就从缓存发，读不到就是 404
+        for (lands, expected) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+            let shared = server.shared.clone();
+            let (stage, watching) = watch::channel(Stage::Asking);
+            shared.relays.lock().insert(file, watching);
+            let asking = tokio::spawn(async move {
+                file_reply(&shared, (&Method::GET, &HeaderMap::new()), file, "1", "org").await
+            });
+            while stage.receiver_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+            if lands {
+                store(dir.path(), CONTENT);
+            }
+            stage.send_replace(Stage::Stored);
+            let reply = asking.await.unwrap();
+            assert_eq!(reply.status, expected);
+            assert_eq!(matches!(reply.content, Content::File { .. }), lands);
         }
-        put_in(cache_dir.path());
-        stage.send_replace(Stage::Stored);
-        let reply = asking.await.unwrap();
-        assert_eq!(reply.status, StatusCode::OK);
-        assert!(matches!(reply.content, Content::File { .. }));
-        assert!(matches!(relay::start(&server.shared, file(), "1", "org").await, Ok(None)));
+        assert!(matches!(relay::start(&server.shared, file, "1", "org").await, Ok(None)));
 
         // 在真实磁盘文件系统上测试页缓存内联快路径（正常文件与损坏文件删除）
         let disk_dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap())
             .unwrap_or_else(|_| tempfile::tempdir().unwrap());
-        let disk_server = serving(disk_dir.path(), temp_dir.path()).await;
-        put_in(disk_dir.path());
+        store(disk_dir.path(), CONTENT);
+        let disk =
+            bind_with(disk_dir.path(), &[file], rpc_elsewhere().await, Setup::default()).await;
         let peer = Peer::classify("127.0.0.1".parse().unwrap(), &Settings::default());
-        let (handle, _) = disk_server.shared.cache.open_file(&file()).unwrap().unwrap();
-        let body = Content::File { handle, file: file(), span: 0..10, verify: true }.into_body(
-            &disk_server.shared,
-            peer,
-            &Arc::new(Session::default()),
-        );
-        assert!(!body.is_end_stream());
+        let session = Arc::new(Session::default());
+        let sending = || {
+            let (handle, _) = disk.server.shared.cache.open_file(&file).unwrap().unwrap();
+            Content::File { handle, file, span: 0..10, verify: true }.into_body(
+                &disk.server.shared,
+                peer,
+                &session,
+            )
+        };
+        assert!(!sending().is_end_stream());
 
-        let corrupt_path = file().local_path(disk_dir.path());
+        let corrupt_path = file.local_path(disk_dir.path());
         fs::write(&corrupt_path, "0123456780").unwrap();
-        let (handle, _) = disk_server.shared.cache.open_file(&file()).unwrap().unwrap();
-        let _body = Content::File { handle, file: file(), span: 0..10, verify: true }.into_body(
-            &disk_server.shared,
-            peer,
-            &Arc::new(Session::default()),
-        );
-        for _ in 0..500 {
-            if !corrupt_path.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        assert!(!corrupt_path.exists());
+        let _body = sending();
+        eventually("the corrupt file is deleted", || !corrupt_path.exists()).await;
+        assert!(logs.has("turned out to be corrupt while it was being sent"));
     }
 }

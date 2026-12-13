@@ -84,8 +84,7 @@ async fn accept(shared: Arc<Shared>, endpoint: Endpoint) {
     h3_builder.max_field_section_size(u64::try_from(CONNECTION_BUFFER).unwrap_or(u64::MAX));
     let h3_builder = Arc::new(h3_builder);
     while let Some(incoming) = endpoint.accept().await {
-        let stopping = *shared.stopping.borrow();
-        let refused = stopping || {
+        let refused = *shared.stopping.borrow() || {
             let settings = shared.settings.read();
             let peer = Peer::classify(incoming.remote_address().ip(), &settings);
             let open = u64::try_from(endpoint.open_connections()).unwrap_or(u64::MAX);
@@ -100,6 +99,7 @@ async fn accept(shared: Arc<Shared>, endpoint: Endpoint) {
     }
 }
 
+/// 单独成函数，是为了不让 wait_for 返回的守卫活过 select 里的 await。
 async fn stopped(stopping: &mut watch::Receiver<bool>) {
     let _ = stopping.wait_for(|&stopping| stopping).await;
 }

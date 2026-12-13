@@ -49,18 +49,13 @@ pub(crate) async fn send_file(
     while remaining > 0 {
         let length = next_length(remaining, sink.chunk_size());
         sink.turn(length).await;
-        if read.is_empty() {
-            let reading =
-                read_some(&handle, span.end - remaining, length, remaining, &mut prefetched);
-            read = match reading.await {
-                Ok(read) => read.into(),
-                Err(error) => {
-                    warn!("Could not read {file} from the cache: {error}");
-                    return;
-                }
-            };
-        }
-        let chunk = read.split_to(length.min(read.len()));
+        let at = span.end - remaining;
+        let chunk = next_chunk(&mut read, &handle, at, length, remaining, &mut prefetched).await;
+        let Ok(chunk) = chunk.inspect_err(|error| {
+            warn!("Could not read {file} from the cache: {error}");
+        }) else {
+            return;
+        };
         if let Some(digest) = &mut digest {
             digest.update(&chunk);
         }
@@ -81,6 +76,21 @@ pub(super) async fn discard(cache: Arc<Cache>, file: HvFile) {
     if let Err(error) = blocking(move || cache.delete(&file)).await {
         warn!("Could not delete the corrupt file {file}: {error}");
     }
+}
+
+/// 取下一块：上一趟多读出来的还没发完就先用它，用完了再读一趟。
+async fn next_chunk(
+    read: &mut Bytes,
+    handle: &Arc<File>,
+    offset: u64,
+    length: usize,
+    available: u64,
+    prefetched: &mut u64,
+) -> io::Result<Bytes> {
+    if read.is_empty() {
+        *read = read_some(handle, offset, length, available, prefetched).await?.into();
+    }
+    Ok(read.split_to(length.min(read.len())))
 }
 
 /// 从 offset 起读出 length 字节。页缓存里现成的直接取；不然到阻塞线程上读，这一趟不便宜，
@@ -208,19 +218,13 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
         while sent < available {
             let size = next_length(available - sent, sink.chunk_size());
             sink.turn(size).await;
-            if read.is_empty() {
-                let reading = read_some(&handle, sent, size, available - sent, &mut prefetched);
-                read = match reading.await {
-                    Ok(read) => read.into(),
-                    Err(error) => {
-                        warn!(
-                            "Could not read back a file that is being fetched from upstream: {error}"
-                        );
-                        return;
-                    }
-                };
-            }
-            let chunk = read.split_to(size.min(read.len()));
+            let chunk =
+                next_chunk(&mut read, &handle, sent, size, available - sent, &mut prefetched);
+            let Ok(chunk) = chunk.await.inspect_err(|error| {
+                warn!("Could not read back a file that is being fetched from upstream: {error}");
+            }) else {
+                return;
+            };
             sent += u64::try_from(chunk.len()).unwrap_or(length);
             sink.send(chunk).await;
         }

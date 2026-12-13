@@ -104,22 +104,22 @@ impl Server {
         let identity = Arc::new(Identity::new(certificate, sni_strict));
         let hardware_aes = tls::hardware_aes();
         let tls = Tls::new(identity.clone(), hardware_aes)?;
-        let quic = match quic {
-            Some(socket) => {
-                Some(quic::endpoint(socket, tls::quic(identity.clone(), hardware_aes)?)?)
-            }
-            None => None,
-        };
-        let alt_svc = match &quic {
-            Some(endpoint) => Some(quic::advertisement(endpoint.local_addr()?.port())?),
-            None => None,
-        };
-        let server_name = if server_header {
-            let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
-            Some(HeaderValue::try_from(name).map_err(io::Error::other)?)
-        } else {
-            None
-        };
+        let quic = quic
+            .map(|socket| {
+                tls::quic(identity.clone(), hardware_aes)
+                    .and_then(|config| quic::endpoint(socket, config))
+            })
+            .transpose()?;
+        let alt_svc = quic
+            .as_ref()
+            .map(|endpoint| quic::advertisement(endpoint.local_addr()?.port()))
+            .transpose()?;
+        let server_name = server_header
+            .then(|| {
+                let name = format!("Genetic Lifeform and Distributed Open Server {CLIENT_VERSION}");
+                HeaderValue::try_from(name).map_err(io::Error::other)
+            })
+            .transpose()?;
         let pacing = Pacing::new(&settings.read(), &limits);
         let mut http1 = http1::Builder::new();
         http1
@@ -402,11 +402,8 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
 
 #[cfg(test)]
 mod tests {
-    use crate::fetch::Local;
-
     use super::*;
-
-    const KEY: &str = "abcdefghij0123456789";
+    use crate::http::tests::{Logs, Setup, bind_with, rpc_elsewhere, try_bind};
 
     #[tokio::test(start_paused = true)]
     async fn session_expiry_respects_command_extension() {
@@ -424,54 +421,20 @@ mod tests {
 
     #[tokio::test]
     async fn server_cert_refresh_error_paths_and_blocking_panic() {
+        let (logs, _guard) = Logs::capture();
         assert!(blocking(|| -> io::Result<()> { panic!("boom") }).await.is_err());
 
         let dir = tempfile::tempdir().unwrap();
-        let temp = tempfile::tempdir().unwrap();
-        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let mut settings = Settings::default();
-        settings.apply("rpc_server_ip", &nobody.ip().to_string()).unwrap();
-        settings.apply("rpc_server_port", &nobody.port().to_string()).unwrap();
-        let cache = Arc::new(Cache::open(dir.path(), &settings).unwrap());
-        let settings = Arc::new(RwLock::new(settings));
-        let credentials = Credentials::new(12345, KEY).unwrap();
-        let fetcher = Arc::new(Fetcher::new(None, Local::default()).unwrap());
-        let rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
-        let make_ctx = || Context {
-            credentials: credentials.clone(),
-            settings: settings.clone(),
-            cache: cache.clone(),
-            rpc: rpc.clone(),
-            fetcher: fetcher.clone(),
-            temp_dir: temp.path().to_owned(),
-            start_downloader: Arc::new(Notify::new()),
-            server_header: false,
-            sni_strict: false,
-            metrics: Arc::new(Metrics::new()),
-            metrics_access: MetricsAccess::Nobody,
-            limits: LocalLimits::default(),
-            quic: None,
-        };
+        let broken = Setup { p12: Some(b"not-a-p12".to_vec()), ..Setup::default() };
+        assert!(try_bind(dir.path(), &[], rpc_elsewhere().await, broken).await.is_err());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        assert!(Server::start(listener, b"not-a-p12", make_ctx()).is_err());
-
-        let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
-        let p12 = p12::PFX::new(
-            issued.cert.der(),
-            &issued.signing_key.serialize_der(),
-            None,
-            KEY,
-            "hath.network",
-        )
-        .unwrap()
-        .to_der();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = Server::start(listener, &p12, make_ctx()).unwrap();
+        let fixture = bind_with(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
+        let server = &fixture.server;
         assert!(server.certificate_expiry() > 60_000_000_000);
         // RPC 未监听：refresh_certificate 应平稳返回且证书不变
         server.refresh_certificate().await;
         assert!(server.certificate_expiry() > 60_000_000_000);
+        assert!(logs.has("Could not fetch a new certificate"));
         assert!(server.shared.date_header().is_some());
 
         // 运行中换本机限额：连接数上限和限速都立刻换上，去掉之后又放开
@@ -479,28 +442,30 @@ mod tests {
         let rates = |server: &Server| -> Vec<u64> {
             server.shared.pacing.for_peer(stranger).iter().map(|t| t.bytes_per_second()).collect()
         };
-        let admit =
-            |server: &Server| server.shared.gate.admit(stranger, &settings.read(), Instant::now());
+        let admit = |server: &Server| {
+            let settings = server.shared.settings.read();
+            server.shared.gate.admit(stranger, &settings, Instant::now())
+        };
         server.allow_normal_connections();
-        assert_eq!(rates(&server), [0, 0]);
-        let seated = admit(&server).unwrap();
+        assert_eq!(rates(server), [0, 0]);
+        let seated = admit(server).unwrap();
         server.limit(&LocalLimits {
             connections: 1,
             upload: 5000,
             upload_per_connection: 1000,
             ..LocalLimits::default()
         });
-        assert_eq!(rates(&server), [1000, 5000]);
-        assert_eq!(admit(&server).err(), Some(Refusal::Busy));
+        assert_eq!(rates(server), [1000, 5000]);
+        assert_eq!(admit(server).err(), Some(Refusal::Busy));
         server.limit(&LocalLimits::default());
-        assert_eq!(rates(&server), [0, 0]);
-        assert!(admit(&server).is_ok());
+        assert_eq!(rates(server), [0, 0]);
+        assert!(admit(server).is_ok());
         drop(seated);
 
         // 拥挤告警异步发送分支
         let mut ticket = server.shared.gate.hold();
         ticket.crowded = true;
         server.shared.warn_server_if_crowded(&ticket);
-        tokio::task::yield_now().await;
+        logs.eventually_has("Could not notify the server of the overload").await;
     }
 }
