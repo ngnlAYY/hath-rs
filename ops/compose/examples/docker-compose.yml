@@ -1,18 +1,19 @@
 # 按网络场景选一个 profile 启动（凭据放同目录 .env：HATH_CLIENT_ID=... / HATH_CLIENT_KEY=...）：
-#   docker compose --profile direct  up --detach   # 公网直连或已手工转发端口
+#   docker compose --profile direct  up --detach   # 公网直连或已手工转发端口（4443 改为设置页端口）
 #   docker compose --profile forward up --detach   # 路由器支持 NAT-PMP/UPnP
 #   docker compose --profile punch   up --detach   # 完全锥形 NAT（NAT1）打洞
 # 停止/查看日志：docker compose --profile <name> down | logs --follow
 # 若改用宿主机目录挂载（如 /srv/hath:/hath），目录须允许 uid 1000 写入。
+# 优雅退出最长约 44s，默认 10s 不够，故 stop_grace_period 为 1m（见 ops/README.md）。
 
 x-hath: &hath
   image: ghcr.io/ngnlayy/hath-rs:latest
   container_name: hath
   restart: unless-stopped
   stop_grace_period: 1m
-  environment:
-    - HATH_CLIENT_ID
-    - HATH_CLIENT_KEY
+  environment: &credentials
+    HATH_CLIENT_ID: ${HATH_CLIENT_ID:?在 .env 里写上客户端 ID}
+    HATH_CLIENT_KEY: ${HATH_CLIENT_KEY:?在 .env 里写上客户端密钥}
   volumes:
     - hath:/hath
 
@@ -40,11 +41,10 @@ services:
     profiles: [punch]
     network_mode: host
     environment:
-      - HATH_CLIENT_ID
-      - HATH_CLIENT_KEY
+      <<: *credentials
       # 可选：提供网站 cookie 以自动更新设置页端口；否则改好设置页后执行 docker kill --signal=USR1 hath
-      - HATH_IPB_MEMBER_ID
-      - HATH_IPB_PASS_HASH
+      HATH_IPB_MEMBER_ID:
+      HATH_IPB_PASS_HASH:
     command:
       - --nat-punch
       #- --port=4443                      # 固定本地端口（配合保留端口的 NAT）

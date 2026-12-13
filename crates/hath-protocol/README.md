@@ -1,6 +1,6 @@
 # hath-protocol
 
-[README.md](../../README.md) · [crates/hath-rpc/README.md](../hath-rpc/README.md) · [crates/hath-http/README.md](../hath-http/README.md) · [crates/hath-cache/README.md](../hath-cache/README.md)
+[README.md](../../README.md)
 
 Hentai@Home 协议里不涉及 I/O 的部分：文件标识、签名、设置、入站请求和 RPC 答复的解析。不发请求，不读文件，不读配置；不依赖任何内部 crate。
 
@@ -22,7 +22,7 @@ Hentai@Home 协议里不涉及 I/O 的部分：文件标识、签名、设置、
 
 | 地址 | 去向 |
 | --- | --- |
-| `/h/{fileid}/{additional}/{filename}` | 发一个文件。`additional` 是分号分隔的 `key=value`，其中的 `keystamp` 不对一律 403；fileid 不合规，或者缺 `fileindex`、`xres`，404 |
+| `/h/{fileid}/{additional}/{filename}` | 发一个文件。`additional` 是分号分隔的 `key=value`，其中的 `keystamp` 不对一律 403；fileid 不合规，或者缺 `fileindex`、`xres`（`org` 或数字），404 |
 | `/t/{size}/{time}/{key}` | 发 `size` 字节的随机数据（测速）；签名不对 403 |
 | `/servercmd/{command}/{additional}/{time}/{key}` | 执行命令。只有 RPC 服务器发来、签名也对才执行，否则 403 |
 | `/favicon.ico`、`/robots.txt` | 主站的图标；`robots.txt` |
