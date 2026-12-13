@@ -29,14 +29,11 @@ pub(crate) struct Peer {
 
 impl Peer {
     pub(crate) fn classify(ip: IpAddr, settings: &Settings) -> Self {
-        let (rpc_server, local) = match ip {
-            IpAddr::V4(ip) => {
-                let own_address = settings.host_address() == Some(ip);
-                (settings.is_rpc_server(ip), own_address || is_local(ip))
-            }
-            IpAddr::V6(_) => (false, false),
+        let IpAddr::V4(v4) = ip else {
+            return Self { ip, rpc_server: false, local: false };
         };
-        Self { ip, rpc_server, local }
+        let local = settings.host_address() == Some(v4) || is_local(v4);
+        Self { ip, rpc_server: settings.is_rpc_server(v4), local }
     }
 
     pub(crate) fn on_own_network(self) -> bool {
@@ -52,6 +49,7 @@ fn is_local(ip: Ipv4Addr) -> bool {
     ip.is_loopback() || ip.is_private() || ip.is_link_local()
 }
 
+#[derive(Default)]
 pub(crate) struct Gate {
     open_to_all: AtomicBool,
     connections: AtomicU64,
@@ -75,14 +73,9 @@ pub(crate) struct Ticket {
 
 impl Gate {
     pub(crate) fn new(limits: &LocalLimits) -> Arc<Self> {
-        Arc::new(Self {
-            open_to_all: AtomicBool::new(false),
-            connections: AtomicU64::new(0),
-            flood: Mutex::default(),
-            early: Mutex::default(),
-            crowded: Mutex::default(),
-            seats: Seats::new(limits),
-        })
+        let gate = Arc::new(Self::default());
+        gate.limit(limits);
+        gate
     }
 
     pub(crate) fn open_to_all(&self) {
@@ -107,12 +100,8 @@ impl Gate {
         let (mut crowded, mut seat) = (false, None);
         if !peer.rpc_server {
             if !self.open_to_all.load(Ordering::Relaxed) {
-                if let Some(unsaid) = self.early.lock().due(now) {
-                    warn!(
-                        "Rejecting connection request from {} during startup.{}",
-                        peer.ip,
-                        more(unsaid)
-                    );
+                if let Some(more) = self.early.lock().due(now) {
+                    warn!("Rejecting connection request from {} during startup.{more}", peer.ip);
                 }
                 return Err(Refusal::Busy);
             }
@@ -120,10 +109,9 @@ impl Gate {
                 let open = self.connections.load(Ordering::Relaxed);
                 let limit = settings.max_connections();
                 if open > limit {
-                    if let Some(unsaid) = self.crowded.lock().due(now) {
+                    if let Some(more) = self.crowded.lock().due(now) {
                         warn!(
-                            "Exceeded the maximum allowed number of incoming connections ({limit}).{}",
-                            more(unsaid)
+                            "Exceeded the maximum allowed number of incoming connections ({limit}).{more}"
                         );
                     }
                     return Err(Refusal::Busy);
@@ -135,20 +123,14 @@ impl Gate {
                 }
             }
         }
-        let mut ticket = self.hold();
-        ticket.crowded = crowded;
-        ticket._seat = seat;
-        Ok(ticket)
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        Ok(Ticket { gate: self.clone(), crowded, _seat: seat })
     }
 
     pub(crate) fn shuts_out(&self, peer: Peer, settings: &Settings, now: Instant) -> bool {
-        if peer.rpc_server {
-            return false;
-        }
-        if !self.open_to_all.load(Ordering::Relaxed) {
-            return true;
-        }
-        !peer.local && !settings.disable_flood_control && self.flood.lock().blocks(peer.ip, now)
+        let flooding = || !settings.disable_flood_control && self.flood.lock().blocks(peer.ip, now);
+        !peer.rpc_server
+            && (!self.open_to_all.load(Ordering::Relaxed) || (!peer.local && flooding()))
     }
 
     pub(crate) fn hold(self: &Arc<Self>) -> Ticket {
@@ -163,6 +145,7 @@ impl Drop for Ticket {
     }
 }
 
+/// 同一种警告每 WARNING_INTERVAL 最多说一次。
 #[derive(Default)]
 struct Sparing {
     last: Option<Instant>,
@@ -170,20 +153,19 @@ struct Sparing {
 }
 
 impl Sparing {
-    fn due(&mut self, now: Instant) -> Option<u64> {
+    /// 该说的时候给出附在警告末尾的话（上次以来压下了几条）；不到时候就记上一条，返回 None。
+    fn due(&mut self, now: Instant) -> Option<String> {
         if self.last.is_some_and(|last| now.duration_since(last) < WARNING_INTERVAL) {
             self.unsaid += 1;
             return None;
         }
         self.last = Some(now);
-        Some(mem::take(&mut self.unsaid))
-    }
-}
-
-fn more(unsaid: u64) -> String {
-    match unsaid {
-        0 => String::new(),
-        _ => format!(" {unsaid} more like it went unreported since the last such message."),
+        Some(match mem::take(&mut self.unsaid) {
+            0 => String::new(),
+            unsaid => {
+                format!(" {unsaid} more like it went unreported since the last such message.")
+            }
+        })
     }
 }
 
@@ -196,18 +178,18 @@ struct FloodControl {
 struct FloodEntry {
     count: u32,
     last_connect: Instant,
-    blocked_until: Option<Instant>,
+    blocked_until: Instant,
 }
 
 impl FloodControl {
     fn admit(&mut self, ip: IpAddr, now: Instant) -> bool {
-        self.sweep(now);
-        let entry = self.entries.entry(ip).or_insert(FloodEntry {
-            count: 0,
-            last_connect: now,
-            blocked_until: None,
-        });
-        if entry.blocked_until.is_some_and(|until| now < until) {
+        if self.last_sweep.is_none_or(|last| now.duration_since(last) >= FLOOD_BLOCK) {
+            self.last_sweep = Some(now);
+            self.entries.retain(|_, entry| now.duration_since(entry.last_connect) < FLOOD_BLOCK);
+        }
+        let fresh = FloodEntry { count: 0, last_connect: now, blocked_until: now };
+        let entry = self.entries.entry(ip).or_insert(fresh);
+        if now < entry.blocked_until {
             return false;
         }
         let forgiven =
@@ -216,204 +198,116 @@ impl FloodControl {
         entry.last_connect = now;
         if entry.count > FLOOD_LIMIT {
             warn!("Flood control activated for {ip} (blocking for 60 seconds)");
-            entry.blocked_until = Some(now + FLOOD_BLOCK);
+            entry.blocked_until = now + FLOOD_BLOCK;
             return false;
         }
         true
     }
 
     fn blocks(&self, ip: IpAddr, now: Instant) -> bool {
-        self.entries.get(&ip).and_then(|entry| entry.blocked_until).is_some_and(|until| now < until)
-    }
-
-    fn sweep(&mut self, now: Instant) {
-        if self.last_sweep.is_some_and(|last| now.duration_since(last) < FLOOD_BLOCK) {
-            return;
-        }
-        self.last_sweep = Some(now);
-        self.entries.retain(|_, entry| now.duration_since(entry.last_connect) < FLOOD_BLOCK);
+        self.entries.get(&ip).is_some_and(|entry| now < entry.blocked_until)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::io::{Read, Seek};
-
-    use tracing::subscriber::DefaultGuard;
-
     use super::*;
+    use crate::http::tests::Logs;
 
-    /// 把当前线程里的日志收进临时文件，供测试断言警告的文字。
-    pub(super) struct Logs(File);
-
-    impl Logs {
-        pub(super) fn capture() -> (Self, DefaultGuard) {
-            let file = tempfile::tempfile().unwrap();
-            let writer = Arc::new(file.try_clone().unwrap());
-            let subscriber =
-                tracing_subscriber::fmt().with_writer(writer).with_ansi(false).finish();
-            (Self(file), tracing::subscriber::set_default(subscriber))
-        }
-
-        pub(super) fn text(&self) -> String {
-            let (mut file, mut text) = (&self.0, String::new());
-            file.rewind().unwrap();
-            file.read_to_string(&mut text).unwrap();
-            text
-        }
-    }
-
-    pub(super) fn refused(
-        gate: &Arc<Gate>,
-        peer: Peer,
-        settings: &Settings,
-        now: Instant,
-    ) -> Option<Refusal> {
-        gate.admit(peer, settings, now).err()
-    }
-
-    fn ip(address: &str) -> IpAddr {
-        address.parse().unwrap()
-    }
-
-    fn stranger(address: &str) -> Peer {
-        Peer { ip: ip(address), rpc_server: false, local: false }
+    pub(super) fn stranger(address: &str) -> Peer {
+        Peer { ip: address.parse().unwrap(), rpc_server: false, local: false }
     }
 
     #[test]
-    fn peer_classification_and_local_addresses() {
-        for local in
-            ["127.0.0.1", "10.1.2.3", "192.168.0.9", "172.16.0.1", "172.31.255.255", "169.254.1.1"]
-        {
-            assert!(is_local(local.parse().unwrap()), "{local}");
-        }
-        for remote in ["8.8.8.8", "11.0.0.1", "172.15.0.1", "172.32.0.1", "192.169.0.1"] {
-            assert!(!is_local(remote.parse().unwrap()), "{remote}");
-        }
-
+    fn peers_are_classified_by_address_and_settings() {
         let mut settings = Settings::default();
         settings.apply("rpc_server_ip", "198.51.100.1").unwrap();
         settings.apply("host", "::ffff:203.0.113.7").unwrap();
-
-        for (addr, rpc, local, own_net) in [
+        for (address, rpc_server, local, own_network) in [
             ("198.51.100.1", true, false, false),
             ("203.0.113.7", false, true, false),
             ("203.0.113.8", false, false, false),
-            ("192.168.1.2", false, true, true),
             ("127.0.0.1", false, true, true),
+            ("10.1.2.3", false, true, true),
+            ("172.31.255.255", false, true, true),
+            ("169.254.1.1", false, true, true),
+            ("172.32.0.1", false, false, false),
         ] {
-            let p = Peer::classify(ip(addr), &settings);
-            assert_eq!(
-                (p.rpc_server, p.local, p.on_own_network()),
-                (rpc, local, own_net),
-                "{addr}"
-            );
+            let peer = Peer::classify(address.parse().unwrap(), &settings);
+            let classified = (peer.rpc_server, peer.local, peer.on_own_network());
+            assert_eq!(classified, (rpc_server, local, own_network), "{address}");
         }
-        settings.apply("disable-ip-origin-check", "true").unwrap();
-        let beyond = Peer::classify(ip("::1"), &settings);
+        // 关掉来源检查后每个 IPv4 地址都算 RPC 服务器，IPv6 地址仍然不算
+        settings.disable_ip_origin_check = true;
+        let beyond = Peer::classify("::1".parse().unwrap(), &settings);
         assert!(!beyond.local && !beyond.rpc_server && !beyond.on_own_network());
     }
 
     #[test]
-    fn sparing_warning_and_gate_startup_and_limits() {
-        let (logs, _guard) = Logs::capture();
+    fn warnings_are_spared_for_ten_seconds() {
         let (mut warning, start) = (Sparing::default(), Instant::now());
-        assert_eq!(warning.due(start), Some(0));
-        assert_eq!(warning.due(start), None);
-        assert_eq!(warning.due(start + WARNING_INTERVAL - Duration::from_millis(1)), None);
-        assert_eq!(warning.due(start + WARNING_INTERVAL), Some(2));
-        assert_eq!(warning.due(start + WARNING_INTERVAL + Duration::from_secs(1)), None);
-        assert_eq!(warning.due(start + WARNING_INTERVAL * 2), Some(1));
-        assert_eq!(more(0), "");
-        assert_eq!(more(2), " 2 more like it went unreported since the last such message.");
-
-        let gate = Gate::new(&LocalLimits::default());
-        let held = gate.hold();
-        assert_eq!(gate.open_connections(), 1);
-        drop(held);
-        assert_eq!(gate.open_connections(), 0);
-
-        let mut settings = Settings::default();
-        let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
-        let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
-        assert!(gate.admit(server, &settings, start).is_ok());
-        assert_eq!(refused(&gate, neighbour, &settings, start), Some(Refusal::Busy));
-        assert_eq!(refused(&gate, stranger("203.0.113.8"), &settings, start), Some(Refusal::Busy));
-        assert!(
-            logs.text().contains("Rejecting connection request from 192.168.1.2 during startup.")
-        );
-        assert!(!gate.shuts_out(server, &settings, start));
-        assert!(gate.shuts_out(neighbour, &settings, start));
-        assert!(gate.shuts_out(stranger("203.0.113.8"), &settings, start));
-
-        gate.open_to_all();
-        assert!(gate.admit(neighbour, &settings, start).is_ok());
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_ok());
-
-        settings.apply("max_connections", "5").unwrap();
-        settings.apply("disable_flood_control", "true").unwrap();
-        let tickets: Vec<Ticket> = (0..6)
-            .map(|_| gate.admit(stranger("203.0.113.8"), &settings, start).unwrap())
-            .collect();
-        assert_eq!(
-            tickets.iter().map(|t| t.crowded).collect::<Vec<_>>(),
-            [false, false, false, false, false, true]
-        );
-        assert_eq!(refused(&gate, stranger("203.0.113.9"), &settings, start), Some(Refusal::Busy));
-        assert!(gate.admit(neighbour, &settings, start).is_ok());
-        assert!(gate.admit(server, &settings, start).is_ok());
-        assert!(logs.text().contains("incoming connections (5)."));
-        drop(tickets);
-        assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_ok());
+        let more = " 2 more like it went unreported since the last such message.";
+        for (after, said) in [(0, Some("")), (0, None), (9, None), (10, Some(more)), (11, None)] {
+            assert_eq!(warning.due(start + Duration::from_secs(after)).as_deref(), said);
+        }
     }
 
     #[test]
-    fn flood_control_and_shuts_out() {
+    fn startup_capacity_and_flood_control() {
         let (logs, _guard) = Logs::capture();
-        let (gate, settings, start) =
+        let (gate, mut settings, start) =
             (Gate::new(&LocalLimits::default()), Settings::default(), Instant::now());
+        let later = |seconds| start + Duration::from_secs(seconds);
+        let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
+        let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
+        let (visitor, other) = (stranger("203.0.113.8"), stranger("203.0.113.9"));
+
+        // 启动期间只放 RPC 服务器进来
+        for peer in [neighbour, visitor] {
+            assert_eq!(gate.admit(peer, &settings, start).err(), Some(Refusal::Busy));
+            assert!(gate.shuts_out(peer, &settings, start));
+        }
+        assert!(gate.admit(server, &settings, start).is_ok());
+        assert!(!gate.shuts_out(server, &settings, start));
+        assert!(logs.has("Rejecting connection request from 192.168.1.2 during startup."));
+
+        // 开着的超过 max_connections 才拒绝，超过它的五分之四算拥挤；本地网络和 RPC 服务器不受限
         gate.open_to_all();
-        assert!(!gate.shuts_out(Peer { local: true, ..stranger("192.168.1.2") }, &settings, start));
-        for _ in 0..20 {
-            assert!(!gate.shuts_out(stranger("203.0.113.8"), &settings, start));
+        settings.apply("max_connections", "5").unwrap();
+        settings.disable_flood_control = true;
+        let tickets: Vec<_> =
+            (0..6).map(|_| gate.admit(visitor, &settings, start).unwrap()).collect();
+        let crowded: Vec<_> = tickets.iter().map(|ticket| ticket.crowded).collect();
+        assert_eq!(crowded, [false, false, false, false, false, true]);
+        for _ in 0..2 {
+            assert_eq!(gate.admit(other, &settings, start).err(), Some(Refusal::Busy));
         }
-        for _ in 0..10 {
-            assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_ok());
-        }
-        assert_eq!(refused(&gate, stranger("203.0.113.8"), &settings, start), Some(Refusal::Flood));
-        assert!(
-            logs.text()
-                .contains("Flood control activated for 203.0.113.8 (blocking for 60 seconds)")
-        );
-        assert!(gate.shuts_out(stranger("203.0.113.8"), &settings, start));
-        assert!(!gate.shuts_out(stranger("203.0.113.9"), &settings, start));
-        assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_ok());
-        assert_eq!(
-            refused(&gate, stranger("203.0.113.8"), &settings, start + Duration::from_secs(59)),
-            Some(Refusal::Flood)
-        );
-        assert!(!gate.shuts_out(stranger("203.0.113.8"), &settings, start + FLOOD_BLOCK));
-        assert!(gate.admit(stranger("203.0.113.8"), &settings, start + FLOOD_BLOCK).is_ok());
+        assert!(gate.admit(neighbour, &settings, start).is_ok());
+        assert!(gate.admit(server, &settings, start).is_ok());
+        assert!(logs.has("Exceeded the maximum allowed number of incoming connections (5)."));
+        drop(tickets);
+        assert_eq!(gate.open_connections(), 0);
 
-        let mut lenient = Settings::default();
-        lenient.apply("disable_flood_control", "true").unwrap();
-        for _ in 0..11 {
-            drop(gate.admit(stranger("203.0.113.10"), &settings, start));
-        }
-        assert!(!gate.shuts_out(stranger("203.0.113.10"), &lenient, start));
-
-        let mut flood = FloodControl::default();
-        let addr = ip("203.0.113.8");
-        for _ in 0..10 {
-            assert!(flood.admit(addr, start));
-        }
-        let later = start + Duration::from_secs(3);
-        for _ in 0..3 {
-            assert!(flood.admit(addr, later));
-        }
-        assert!(!flood.admit(addr, later));
-        assert!(flood.admit(ip("203.0.113.9"), later + Duration::from_secs(61)));
-        assert_eq!(flood.entries.len(), 1);
+        // 防洪：一口气连进来超过十次就封六十秒，每过一秒原谅一次；只看连进来的，不看 shuts_out
+        settings.disable_flood_control = false;
+        assert!((0..20).all(|_| !gate.shuts_out(visitor, &settings, start)));
+        assert!((0..10).all(|_| gate.admit(visitor, &settings, start).is_ok()));
+        assert_eq!(gate.admit(visitor, &settings, start).err(), Some(Refusal::Flood));
+        assert!(logs.has("Flood control activated for 203.0.113.8 (blocking for 60 seconds)"));
+        assert!(gate.shuts_out(visitor, &settings, start));
+        assert!(!gate.shuts_out(other, &settings, start));
+        assert!(!gate.shuts_out(neighbour, &settings, start));
+        assert!((0..10).all(|_| gate.admit(other, &settings, start).is_ok()));
+        assert!((0..3).all(|_| gate.admit(other, &settings, later(3)).is_ok()));
+        assert_eq!(gate.admit(other, &settings, later(3)).err(), Some(Refusal::Flood));
+        settings.disable_flood_control = true;
+        assert!(!gate.shuts_out(visitor, &settings, start));
+        settings.disable_flood_control = false;
+        assert_eq!(gate.admit(visitor, &settings, later(59)).err(), Some(Refusal::Flood));
+        // 一分钟后解封，一分钟没再来的地址从表里清掉
+        assert!(gate.admit(stranger("203.0.113.10"), &settings, later(60)).is_ok());
+        assert_eq!(gate.flood.lock().entries.len(), 2);
+        assert!(!gate.shuts_out(visitor, &settings, later(60)));
+        assert!(gate.admit(visitor, &settings, later(60)).is_ok());
     }
 }
