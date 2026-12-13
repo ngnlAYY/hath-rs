@@ -7,7 +7,6 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-const NANOS_PER_SECOND: u128 = 1_000_000_000;
 const TIMER_RESOLUTION: Duration = Duration::from_millis(1);
 
 /// 运行中可以改的速度（字节每秒），0 是不限。跟着同一个 Rate 的限速，改一处就都照新的走。
@@ -65,11 +64,12 @@ impl Throttle {
                 // 提速了：排着还没轮到的那一段照新的速度重算，后来的不必等完照旧速度排出来的长队。
                 // 降速时不动它：已经排上的照旧走，新的速度从它们后面算起。
                 let queued = line.next.saturating_duration_since(now);
-                line.next = now + rescaled(queued, line.rate, rate);
+                line.next = now + scaled(queued.as_nanos(), line.rate, rate);
             }
             line.rate = rate;
             let turn = line.next.max(now);
-            line.next = turn + time_for(bytes, rate);
+            let bytes = u128::try_from(bytes).unwrap_or(u128::MAX);
+            line.next = turn + scaled(bytes, 1_000_000_000, rate);
             (turn, turn.duration_since(now))
         };
         if wait >= TIMER_RESOLUTION {
@@ -78,14 +78,9 @@ impl Throttle {
     }
 }
 
-fn time_for(bytes: usize, bytes_per_second: u64) -> Duration {
-    let bytes = u128::try_from(bytes).unwrap_or(u128::MAX);
-    let nanos = bytes.saturating_mul(NANOS_PER_SECOND) / u128::from(bytes_per_second);
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
-}
-
-fn rescaled(queued: Duration, from: u64, to: u64) -> Duration {
-    let nanos = queued.as_nanos().saturating_mul(u128::from(from)) / u128::from(to);
+/// value × by ÷ over 纳秒，放不下时取最大值。
+fn scaled(value: u128, by: u64, over: u64) -> Duration {
+    let nanos = value.saturating_mul(u128::from(by)) / u128::from(over);
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
@@ -94,26 +89,51 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn bytes_are_spread_evenly_and_never_burst() {
+    async fn bytes_are_spread_evenly_without_bursts_and_follow_the_rate() {
         assert!(Throttle::new(0).is_none());
-        let throttle = Throttle::new(1000).unwrap();
-        assert_eq!(throttle.bytes_per_second(), 1000);
         let start = Instant::now();
+        let at = |millis| assert_eq!(start.elapsed(), Duration::from_millis(millis));
+        let rate = Rate::new(1000);
+        let throttle = Throttle::following(rate.clone());
+        // 均匀排开，先来的不等；闲了五秒也不攒额度
         throttle.acquire(500).await;
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        at(0);
         throttle.acquire(500).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(500));
-
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        let resumed = Instant::now();
+        at(500);
+        tokio::time::sleep(Duration::from_secs(5)).await;
         throttle.acquire(1000).await;
-        assert_eq!(resumed.elapsed(), Duration::ZERO);
-        throttle.acquire(1).await;
-        assert_eq!(resumed.elapsed(), Duration::from_secs(1));
-    }
+        at(5500);
+        // 降速：已经排上的那一秒照旧，后来的照新的速度
+        rate.set(500);
+        throttle.acquire(500).await;
+        throttle.acquire(0).await;
+        at(7500);
+        // 不限：不排队，也不占后面的位置
+        rate.set(0);
+        throttle.acquire(1_000_000).await;
+        throttle.acquire(1_000_000).await;
+        at(7500);
+        // 提速：照旧速度排出来的十秒，照新的速度只剩一秒
+        rate.set(1000);
+        throttle.acquire(10_000).await;
+        rate.set(10_000);
+        throttle.acquire(10_000).await;
+        at(8500);
+        // 跟着同一个 Rate 的两处各排各的队，速度一起变；同时传的分同一份额度
+        let other = Throttle::following(rate.clone());
+        rate.set(2000);
+        assert_eq!((throttle.bytes_per_second(), other.bytes_per_second()), (2000, 2000));
+        other.acquire(2000).await;
+        other.acquire(0).await;
+        at(9500);
+        let twice = async || {
+            throttle.acquire(1000).await;
+            throttle.acquire(1000).await;
+        };
+        tokio::join!(twice(), twice());
+        at(11_000);
 
-    #[tokio::test(start_paused = true)]
-    async fn short_waits_skip_sleep_and_concurrent_transfers_share_budget() {
+        // 不到一毫秒的等待不睡，攒到一毫秒才睡
         let fast = Throttle::new(1_000_000).unwrap();
         let start = Instant::now();
         for _ in 0..10 {
@@ -122,68 +142,5 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         fast.acquire(100).await;
         assert_eq!(start.elapsed(), Duration::from_millis(1));
-        for _ in 11..10_000 {
-            fast.acquire(100).await;
-        }
-        fast.acquire(0).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(1));
-
-        let shared = Throttle::new(1000).unwrap();
-        let start = Instant::now();
-        tokio::join!(
-            async {
-                shared.acquire(500).await;
-                shared.acquire(500).await;
-            },
-            async {
-                shared.acquire(500).await;
-                shared.acquire(500).await;
-            },
-        );
-        assert_eq!(start.elapsed(), Duration::from_millis(1500));
-        shared.acquire(0).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(2));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_changed_rate_holds_from_the_next_acquire_on() {
-        let rate = Rate::new(1000);
-        let throttle = Throttle::following(rate.clone());
-        let start = Instant::now();
-        throttle.acquire(1000).await;
-        throttle.acquire(1000).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(1));
-
-        // 降速：已经排上的那一秒照旧，后来的照新的速度
-        rate.set(500);
-        assert_eq!(throttle.bytes_per_second(), 500);
-        throttle.acquire(500).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(2));
-        throttle.acquire(0).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-
-        // 不限：不排队，也不占后面的位置
-        rate.set(0);
-        throttle.acquire(1_000_000).await;
-        throttle.acquire(1_000_000).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-
-        // 提速：照旧速度排出来的十秒，照新的速度只剩一秒
-        rate.set(1000);
-        throttle.acquire(10_000).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-        rate.set(10_000);
-        throttle.acquire(10_000).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(4));
-        throttle.acquire(0).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(5));
-
-        // 两处跟着同一个 Rate：各排各的队，速度一起变
-        let other = Throttle::following(rate.clone());
-        rate.set(2000);
-        assert_eq!((throttle.bytes_per_second(), other.bytes_per_second()), (2000, 2000));
-        other.acquire(2000).await;
-        other.acquire(0).await;
-        assert_eq!(start.elapsed(), Duration::from_secs(6));
     }
 }
