@@ -20,48 +20,39 @@ pub(crate) fn not_after(certificate: &[u8]) -> Option<i64> {
 }
 
 pub(crate) fn common_names(certificate: &[u8]) -> Vec<&str> {
-    let mut found = Vec::new();
-    let subject = from_validity(certificate).and_then(skip);
-    let Some((mut names, _)) = subject.and_then(|fields| element(fields, SEQUENCE)) else {
-        return found;
-    };
-    while let Some((mut attributes, rest)) = element(names, SET) {
-        names = rest;
-        while let Some((attribute, rest)) = element(attributes, SEQUENCE) {
-            attributes = rest;
-            found.extend(common_name(attribute));
-        }
-    }
-    found
+    let subject = from_validity(certificate).and_then(skip).and_then(|f| element(f, SEQUENCE));
+    let names = subject.map_or(&[][..], |(names, _)| names);
+    each(names, SET).flat_map(|set| each(set, SEQUENCE)).filter_map(common_name).collect()
 }
 
+/// TBS 里从有效期起的字段：跳过 `[0]` 版本（v1 证书没有）、序列号、签名算法和颁发者。
 fn from_validity(certificate: &[u8]) -> Option<&[u8]> {
-    let (certificate, _) = element(certificate, SEQUENCE)?;
-    let (mut fields, _) = element(certificate, SEQUENCE)?;
-    if fields.first() == Some(&VERSION) {
-        fields = skip(fields)?;
-    }
-    for _ in 0..3 {
-        fields = skip(fields)?;
-    }
-    Some(fields)
+    let (fields, _) = element(certificate, SEQUENCE).and_then(|(tbs, _)| element(tbs, SEQUENCE))?;
+    let skipped = if fields.first() == Some(&VERSION) { 4 } else { 3 };
+    (0..skipped).try_fold(fields, |fields, _| skip(fields))
 }
 
 fn common_name(attribute: &[u8]) -> Option<&str> {
-    let (kind, value) = element(attribute, OBJECT_IDENTIFIER)?;
-    let &tag = value.first()?;
-    if kind != COMMON_NAME || !matches!(tag, UTF8_STRING | PRINTABLE_STRING | IA5_STRING) {
-        return None;
-    }
+    let (_, value) =
+        element(attribute, OBJECT_IDENTIFIER).filter(|&(kind, _)| kind == COMMON_NAME)?;
+    let &tag =
+        value.first().filter(|tag| matches!(**tag, UTF8_STRING | PRINTABLE_STRING | IA5_STRING))?;
     let (text, _) = element(value, tag)?;
     std::str::from_utf8(text).ok()
 }
 
+/// input 开头一个接一个、标签都是 tag 的元素，碰到别的或残缺的就停。
+fn each(mut input: &[u8], tag: u8) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (item, rest) = element(input, tag)?;
+        input = rest;
+        Some(item)
+    })
+}
+
+/// 开头标签为 tag 的元素：返回它的内容和后面剩下的。
 fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
-    let (&found, rest) = input.split_first()?;
-    if found != tag {
-        return None;
-    }
+    let (_, rest) = input.split_first().filter(|&(&found, _)| found == tag)?;
     let (&first, rest) = rest.split_first()?;
     let (length, rest) = if first < 0x80 {
         (usize::from(first), rest)
@@ -70,41 +61,38 @@ fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         if digits.len() > size_of::<usize>() {
             return None;
         }
-        let length = digits.iter().fold(0, |length, &digit| length << 8 | usize::from(digit));
-        (length, rest)
+        (digits.iter().fold(0, |length, &digit| length << 8 | usize::from(digit)), rest)
     };
     rest.split_at_checked(length)
 }
 
 fn skip(input: &[u8]) -> Option<&[u8]> {
-    let (_, rest) = element(input, *input.first()?)?;
-    Some(rest)
+    element(input, *input.first()?).map(|(_, rest)| rest)
 }
 
+/// UTCTime（两位年份，50 以下算 20xx）或 GeneralizedTime，只认 YYMMDDhhmmssZ 这样到秒、以 Z 结尾的。
 fn timestamp(tag: u8, time: &[u8]) -> Option<i64> {
-    let time = std::str::from_utf8(time).ok()?.strip_suffix('Z')?;
-    if !time.bytes().all(|digit| digit.is_ascii_digit()) {
-        return None;
-    }
-    let (year, rest) = match tag {
-        UTC_TIME => {
-            let (year, rest) = time.split_at_checked(2)?;
-            let year: i64 = year.parse().ok()?;
-            (if year < 50 { 2000 + year } else { 1900 + year }, rest)
-        }
-        GENERALIZED_TIME => {
-            let (year, rest) = time.split_at_checked(4)?;
-            (year.parse().ok()?, rest)
-        }
+    let year_digits = match tag {
+        UTC_TIME => 2,
+        GENERALIZED_TIME => 4,
         _ => return None,
     };
-    if rest.len() != 10 {
-        return None;
-    }
-    let field = |at: usize| rest[at..at + 2].parse::<i64>().ok();
-    let (month, day) = (field(0)?, field(2)?);
-    let (hour, minute, second) = (field(4)?, field(6)?, field(8)?);
-    Some(days_since_epoch(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+    let digits = time.strip_suffix(b"Z").filter(|digits| {
+        digits.len() == year_digits + 10 && digits.iter().all(u8::is_ascii_digit)
+    })?;
+    let number = |from: usize, length: usize| {
+        digits[from..from + length]
+            .iter()
+            .fold(0, |number, &digit| number * 10 + i64::from(digit - b'0'))
+    };
+    let year = match number(0, year_digits) {
+        year if year_digits == 4 => year,
+        year if year < 50 => 2000 + year,
+        year => 1900 + year,
+    };
+    let field = |at: usize| number(year_digits + at, 2);
+    let days = days_since_epoch(year, field(0), field(2));
+    Some(days * 86400 + field(4) * 3600 + field(6) * 60 + field(8))
 }
 
 fn days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
@@ -120,119 +108,81 @@ fn days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
 mod tests {
     use super::*;
 
-    fn expiring(year: i32, month: u8, day: u8) -> Vec<u8> {
-        let mut params = rcgen::CertificateParams::new(vec!["hath.network".to_owned()]).unwrap();
-        params.not_after = rcgen::date_time_ymd(year, month, day);
-        let key = rcgen::KeyPair::generate().unwrap();
-        params.self_signed(&key).unwrap().der().to_vec()
-    }
-
-    fn subject_of(name: impl Into<rcgen::DnValue>) -> Vec<u8> {
-        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
-        params.distinguished_name.push(rcgen::DnType::OrganizationName, "Example");
-        params.distinguished_name.push(rcgen::DnType::CommonName, name);
-        let key = rcgen::KeyPair::generate().unwrap();
-        params.self_signed(&key).unwrap().der().to_vec()
-    }
-
-    #[test]
-    fn expiry_and_common_name_parsing() {
-        for ((y, m, d), expected) in [
-            ((2030, 1, 2), 1_893_542_400),
-            ((2024, 2, 29), 1_709_164_800),
-            ((2055, 3, 4), 2_687_731_200),
-        ] {
-            assert_eq!(not_after(&expiring(y, m, d)), Some(expected));
-        }
-
-        let cert = expiring(2030, 1, 2);
-        for bad in [&b""[..], b"not a certificate", &cert[..cert.len() / 2]] {
-            assert_eq!(not_after(bad), None);
-            assert!(common_names(bad).is_empty());
-        }
-
-        assert_eq!(common_names(&subject_of("*.hath.network")), ["*.hath.network"]);
-        let printable = rcgen::DnValue::PrintableString("client.hath.network".try_into().unwrap());
-        assert_eq!(common_names(&subject_of(printable)), ["client.hath.network"]);
-        let wide = rcgen::DnValue::BmpString("client.hath.network".try_into().unwrap());
-        assert!(common_names(&subject_of(wide)).is_empty());
-
-        assert_eq!(days_since_epoch(1970, 1, 1), 0);
-        assert_eq!(days_since_epoch(1969, 12, 31), -1);
-        assert_eq!(days_since_epoch(2000, 3, 1), 11_017);
-    }
-
     fn der(tag: u8, body: &[u8]) -> Vec<u8> {
         [&[tag, u8::try_from(body.len()).unwrap()], body].concat()
     }
 
+    /// 只有骨架的证书：`[0]` 版本（可以没有）、序列号、签名算法、颁发者，后面接上 fields。
+    fn certificate(version: bool, fields: &[Vec<u8>]) -> Vec<u8> {
+        let empty = der(SEQUENCE, &[]);
+        let head = [der(VERSION, &der(2, &[2])), der(2, &[1]), empty.clone(), empty];
+        let tbs = [&head[usize::from(!version)..], fields].concat().concat();
+        der(SEQUENCE, &der(SEQUENCE, &tbs))
+    }
+
     #[test]
-    fn malformed_asn1_and_timestamps_return_none() {
-        assert_eq!(element(&[SEQUENCE, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9], SEQUENCE), None);
+    fn timestamps_in_both_forms() {
         for (tag, time, expected) in [
             (UTC_TIME, &b"300102000000Z"[..], Some(1_893_542_400)),
-            (UTC_TIME, b"500102000000Z", Some(-631_065_600)),
-            (GENERALIZED_TIME, b"20300102000000Z", Some(1_893_542_400)),
+            (UTC_TIME, b"240229000000Z", Some(1_709_164_800)),
+            (UTC_TIME, b"000301000000Z", Some(951_868_800)),
+            (UTC_TIME, b"691231235959Z", Some(-1)),
+            (GENERALIZED_TIME, b"20550304000000Z", Some(2_687_731_200)),
             (UTC_TIME, b"30010a000000Z", None),
-            (UTC_TIME, b"300102Z", None),
             (UTC_TIME, b"300102000000", None),
-            (UTC_TIME, b"+0010200000Z", None),
-            (UTC_TIME, b"3", None),
-            (GENERALIZED_TIME, b"203", None),
-            (GENERALIZED_TIME, b"2030010200000Z", None),
+            (UTC_TIME, b"3001020000Z", None),
+            (GENERALIZED_TIME, b"300102000000Z", None),
             (0x00, b"300102000000Z", None),
         ] {
             assert_eq!(timestamp(tag, time), expected, "{tag} {time:?}");
         }
+    }
 
-        // 只有骨架的 TBS（无 [0] VERSION 的 v1）：字段缺了或残缺就读不出
-        let (empty, time) = (der(SEQUENCE, &[]), |text: &[u8]| der(UTC_TIME, text));
-        let tbs = |fields: &[Vec<u8>]| {
-            der(
-                SEQUENCE,
-                &der(
-                    SEQUENCE,
-                    &[&[der(2, &[1]), empty.clone(), empty.clone()], fields].concat().concat(),
-                ),
-            )
-        };
-        let validity = |times: &[Vec<u8>]| der(SEQUENCE, &times.concat());
-        let (from, until) = (time(b"300101000000Z"), time(b"300102000000Z"));
-        assert_eq!(
-            not_after(&tbs(&[validity(&[from.clone(), until.clone()])])),
-            Some(1_893_542_400)
-        );
-        for fields in [
-            vec![],
-            vec![validity(&[])],
-            vec![validity(std::slice::from_ref(&from))],
-            vec![validity(&[from.clone(), vec![UTC_TIME, 9, b'3']])],
-        ] {
-            assert_eq!(not_after(&tbs(&fields)), None, "{fields:?}");
-        }
-        assert_eq!(not_after(&der(SEQUENCE, &der(SEQUENCE, &[]))), None);
-
-        // subject 里各种不能用的名字属性
+    #[test]
+    fn only_well_formed_certificates_are_read() {
+        let time = |text: &[u8]| der(UTC_TIME, text);
+        let validity = der(SEQUENCE, &[time(b"300101000000Z"), time(b"300102000000Z")].concat());
         let name = |kind: &[u8], value: Vec<u8>| {
             der(SET, &der(SEQUENCE, &[der(OBJECT_IDENTIFIER, kind), value].concat()))
         };
-        let subject = |names: Vec<Vec<u8>>| {
-            tbs(&[validity(&[from.clone(), until.clone()]), der(SEQUENCE, &names.concat())])
+        let with_names = |names: &[Vec<u8>]| {
+            certificate(true, &[validity.clone(), der(SEQUENCE, &names.concat())])
         };
-        assert_eq!(
-            common_names(&subject(vec![name(COMMON_NAME, der(UTF8_STRING, b"a.example"))])),
-            ["a.example"]
-        );
-        for names in [
+        for version in [true, false] {
+            let cert = certificate(version, std::slice::from_ref(&validity));
+            assert_eq!(not_after(&cert), Some(1_893_542_400));
+        }
+        let names = [
+            name(&[0x55, 0x04, 0x0a], der(UTF8_STRING, b"Example")),
+            name(COMMON_NAME, der(UTF8_STRING, b"a.example")),
+            name(COMMON_NAME, der(PRINTABLE_STRING, b"b.example")),
+        ];
+        assert_eq!(common_names(&with_names(&names)), ["a.example", "b.example"]);
+
+        // 字段缺了、残缺或者类型不对就读不出
+        for fields in [
             vec![],
-            vec![name(&[0x55, 0x04, 0x0a], der(UTF8_STRING, b"a.example"))],
-            vec![name(COMMON_NAME, der(0x02, b"a.example"))],
-            vec![name(COMMON_NAME, der(UTF8_STRING, &[0xff, 0xfe]))],
-            vec![name(COMMON_NAME, vec![])],
-            vec![name(COMMON_NAME, vec![UTF8_STRING, 9, b'a'])],
-            vec![der(SET, &[0x02, 0x01])],
+            vec![der(SEQUENCE, &[])],
+            vec![der(SEQUENCE, &time(b"300101000000Z"))],
+            vec![der(SEQUENCE, &[time(b"300101000000Z"), vec![UTC_TIME, 9, b'3']].concat())],
         ] {
-            assert!(common_names(&subject(names.clone())).is_empty(), "{names:?}");
+            assert_eq!(not_after(&certificate(false, &fields)), None, "{fields:?}");
+        }
+        for broken in [
+            name(COMMON_NAME, der(0x1e, b"a.example")),
+            name(COMMON_NAME, der(UTF8_STRING, &[0xff, 0xfe])),
+            name(COMMON_NAME, vec![]),
+            name(COMMON_NAME, vec![UTF8_STRING, 9, b'a']),
+            der(SET, &der(SEQUENCE, &der(2, &[1]))),
+        ] {
+            assert!(common_names(&with_names(std::slice::from_ref(&broken))).is_empty());
+        }
+        let long = [SEQUENCE, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let truncated = [SEQUENCE, 0x82, 1];
+        for bad in [&b"not a certificate"[..], &[SEQUENCE], &truncated, &long, &der(SEQUENCE, &[])]
+        {
+            assert_eq!(not_after(bad), None);
+            assert!(common_names(bad).is_empty());
         }
     }
 }

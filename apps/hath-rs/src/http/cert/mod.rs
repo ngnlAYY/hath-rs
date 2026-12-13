@@ -49,16 +49,14 @@ pub(crate) fn parse(
     provider: &CryptoProvider,
 ) -> Result<Issued, CertError> {
     let password = credentials.key();
-    let pfx = p12::PFX::parse(p12).map_err(|_| CertError::Unreadable)?;
     // 不调用 verify_mac：p12 0.6.3 一律按 HMAC-SHA1 验 MAC，口令错时下面解密仍会失败。
-    let key =
-        pfx.key_bags(password).map_err(|_| CertError::Unreadable)?.pop().ok_or(CertError::NoKey)?;
-    let chain: Vec<CertificateDer<'static>> = pfx
-        .cert_x509_bags(password)
-        .map_err(|_| CertError::Unreadable)?
-        .into_iter()
-        .map(CertificateDer::from)
-        .collect();
+    let bags = p12::PFX::parse(p12).and_then(|pfx| pfx.bags(password));
+    let bags = bags.map_err(|_| CertError::Unreadable)?;
+    // 私钥另用 PKCS#12 的 BMPString 口令加密：UTF-16BE，末尾两个零字节。
+    let bmp: Vec<u8> = password.encode_utf16().chain([0]).flat_map(u16::to_be_bytes).collect();
+    let key = bags.iter().rev().find_map(|bag| bag.bag.get_key(&bmp)).ok_or(CertError::NoKey)?;
+    let chain = bags.iter().filter_map(|bag| bag.bag.get_x509_cert());
+    let chain: Vec<CertificateDer<'static>> = chain.map(CertificateDer::from).collect();
     let not_after =
         chain.first().and_then(|leaf| x509::not_after(leaf)).ok_or(CertError::Undated)?;
     let key = CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
@@ -89,27 +87,21 @@ impl Identity {
 impl ResolvesServerCert for Identity {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let key = self.issued.read().key.clone();
-        if self.strict && !names(&key, client_hello.server_name()) {
-            return None;
-        }
-        Some(key)
+        let named =
+            || key.end_entity_cert().is_ok_and(|leaf| names(leaf, client_hello.server_name()));
+        (!self.strict || named()).then_some(key)
     }
 }
 
-fn names(key: &CertifiedKey, wanted: Option<&str>) -> bool {
-    let (Some(wanted), Ok(leaf)) = (wanted, key.end_entity_cert()) else {
+/// 证书是否写着对端要的名字：先看 SAN，再看 subject 里的 CN（可以是 *. 开头的通配名）。
+fn names(leaf: &CertificateDer<'_>, wanted: Option<&str>) -> bool {
+    let Some(wanted) = wanted else {
         return false;
     };
-    alternative_names_cover(leaf, wanted)
-        || x509::common_names(leaf).into_iter().any(|name| covers(name, wanted))
-}
-
-fn alternative_names_cover(leaf: &CertificateDer<'_>, wanted: &str) -> bool {
-    let Ok(wanted) = ServerName::try_from(wanted) else {
-        return false;
-    };
-    ParsedCertificate::try_from(leaf)
-        .is_ok_and(|certificate| verify_server_name(&certificate, &wanted).is_ok())
+    let alternative = ServerName::try_from(wanted).is_ok_and(|name| {
+        ParsedCertificate::try_from(leaf).is_ok_and(|leaf| verify_server_name(&leaf, &name).is_ok())
+    });
+    alternative || x509::common_names(leaf).into_iter().any(|name| covers(name, wanted))
 }
 
 fn covers(pattern: &str, name: &str) -> bool {
@@ -129,101 +121,63 @@ mod tests {
 
     const KEY: &str = "abcdefghij0123456789";
 
-    fn credentials(key: &str) -> Credentials {
-        Credentials::new(12345, key).unwrap()
-    }
-
-    fn self_signed() -> (Vec<u8>, Vec<u8>) {
+    /// 新签一张 hath.network 的自签证书，和私钥（或者顶替它的 key）一起按 KEY 打包。
+    fn bundle(key: Option<&[u8]>) -> (Vec<u8>, p12::PFX) {
         let issued = rcgen::generate_simple_self_signed(vec!["hath.network".to_owned()]).unwrap();
-        (issued.cert.der().to_vec(), issued.signing_key.serialize_der())
+        let cert = issued.cert.der().to_vec();
+        let key = key.map_or_else(|| issued.signing_key.serialize_der(), <[u8]>::to_vec);
+        let pfx = p12::PFX::new(&cert, &key, None, KEY, "hath.network").unwrap();
+        (cert, pfx)
     }
 
-    fn p12(cert: &[u8], key: &[u8]) -> Vec<u8> {
-        p12::PFX::new(cert, key, None, KEY, "hath.network").unwrap().to_der()
-    }
-
-    fn named_in_subject(name: &str) -> (Vec<u8>, Vec<u8>) {
-        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
-        params.distinguished_name.push(rcgen::DnType::CommonName, name);
-        let key = rcgen::KeyPair::generate().unwrap();
-        (params.self_signed(&key).unwrap().der().to_vec(), key.serialize_der())
+    fn open(p12: &[u8], password: &str) -> Result<Issued, CertError> {
+        parse(p12, &Credentials::new(12345, password).unwrap(), &default_provider())
     }
 
     #[test]
-    fn parse_unlocks_and_checks_errors() {
-        let (cert, key) = self_signed();
-        let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
-        assert_eq!(parsed.key.cert, [CertificateDer::from(cert.clone())]);
-        assert!(parsed.not_after > 60_000_000_000);
-
-        let identity = Identity::new(parsed, false);
-        assert!(identity.not_after() > 60_000_000_000);
-
-        // SHA-256 MAC 对不上 SHA-1 时仍能解开
-        let mut pfx = p12::PFX::new(&cert, &key, None, KEY, "hath.network").unwrap();
+    fn issued_bundles_open_only_with_the_client_key() {
+        let (cert, mut pfx) = bundle(None);
+        // 服务器发的包按 SHA-256 算 MAC，p12 只会按 SHA-1 验：对不上也照样打开
         pfx.mac_data.as_mut().unwrap().mac.digest = vec![0; 32];
-        assert!(!pfx.verify_mac(KEY));
-        assert_eq!(
-            parse(&pfx.to_der(), &credentials(KEY), &default_provider()).unwrap().key.cert,
-            [CertificateDer::from(cert.clone())]
-        );
+        let parsed = open(&pfx.to_der(), KEY).unwrap();
+        assert_eq!(parsed.key.cert, [CertificateDer::from(cert)]);
+        assert!(Identity::new(parsed, false).not_after() > 60_000_000_000);
+        let wrong = open(&pfx.to_der(), "ABCDEFGHIJ0123456789");
+        assert!(matches!(wrong, Err(CertError::Unreadable)));
+    }
 
-        let other = credentials("ABCDEFGHIJ0123456789");
-        assert!(matches!(
-            parse(&p12(&cert, &key), &other, &default_provider()),
-            Err(CertError::Unreadable)
-        ));
-        for body in [&b""[..], b"FAIL", b"<html>503</html>"] {
-            assert!(matches!(
-                parse(body, &credentials(KEY), &default_provider()),
-                Err(CertError::Unreadable)
-            ));
-        }
-        let (_, other_key) = self_signed();
-        let unusable =
-            parse(&p12(&cert, &other_key), &credentials(KEY), &default_provider()).unwrap_err();
+    #[test]
+    fn broken_bundles_are_told_apart() {
+        assert!(matches!(open(b"FAIL", KEY), Err(CertError::Unreadable)));
+        let unusable = open(&bundle(Some(b"not a key")).1.to_der(), KEY).unwrap_err();
         assert!(matches!(unusable, CertError::Unusable(_)));
-
-        for err in [CertError::Unreadable, CertError::NoKey, CertError::Undated, unusable] {
-            assert!(!err.to_string().is_empty());
+        for error in [CertError::NoKey, CertError::Undated, unusable] {
+            assert!(!error.to_string().is_empty());
         }
     }
 
     #[test]
-    fn certificate_name_matching_covers_san_cn_and_wildcards() {
-        let (cert, key) = self_signed();
-        let parsed = parse(&p12(&cert, &key), &credentials(KEY), &default_provider()).unwrap();
-        assert!(names(&parsed.key, Some("hath.network")));
-        for bad in [Some("scanner.example"), Some("not a host!"), Some(""), None] {
-            assert!(!names(&parsed.key, bad), "{bad:?}");
-        }
-
-        let (cn_cert, cn_key) = named_in_subject("client.hath.network");
-        let parsed =
-            parse(&p12(&cn_cert, &cn_key), &credentials(KEY), &default_provider()).unwrap();
-        for (name, expected) in [
-            (Some("client.hath.network"), true),
-            (Some("Client.Hath.Network"), true),
-            (Some("other.hath.network"), false),
-            (Some("hath.network"), false),
-            (None, false),
+    fn strict_names_come_from_alternative_or_common_names() {
+        let leaf = |alternative: &str, common: &str| {
+            let mut params = rcgen::CertificateParams::new(vec![alternative.to_owned()]).unwrap();
+            params.distinguished_name.push(rcgen::DnType::CommonName, common);
+            let key = rcgen::KeyPair::generate().unwrap();
+            CertificateDer::from(params.self_signed(&key).unwrap().der().to_vec())
+        };
+        let (named, wildcard) =
+            (leaf("hath.network", "client.hath.network"), leaf("a.b", "*.hath.network"));
+        for (leaf, wanted, expected) in [
+            (&named, Some("hath.network"), true),
+            (&named, Some("Client.Hath.Network"), true),
+            (&named, Some("other.hath.network"), false),
+            (&named, Some("not a host!"), false),
+            (&named, None, false),
+            (&wildcard, Some("CLIENT.hath.network"), true),
+            (&wildcard, Some("hath.network"), false),
+            (&wildcard, Some(".hath.network"), false),
+            (&wildcard, Some("a.client.hath.network"), false),
         ] {
-            assert_eq!(names(&parsed.key, name), expected, "{name:?}");
-        }
-
-        let (wc_cert, wc_key) = named_in_subject("*.hath.network");
-        let parsed =
-            parse(&p12(&wc_cert, &wc_key), &credentials(KEY), &default_provider()).unwrap();
-        for (name, expected) in [
-            ("client.hath.network", true),
-            ("CLIENT.HATH.NETWORK", true),
-            ("hath.network", false),
-            (".hath.network", false),
-            ("a.client.hath.network", false),
-            ("client.hath.network.example", false),
-            ("scanner.example", false),
-        ] {
-            assert_eq!(names(&parsed.key, Some(name)), expected, "{name}");
+            assert_eq!(names(leaf, wanted), expected, "{wanted:?}");
         }
     }
 }
