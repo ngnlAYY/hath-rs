@@ -1,4 +1,4 @@
-//! Console and rotating file logging (log_out and log_err) backed by a dedicated writer thread.
+//! 控制台和滚动的文件日志（log_out 与 log_err），由专门的写线程负责落地。
 
 mod scribe;
 
@@ -80,13 +80,7 @@ pub(crate) struct Logs {
 static SCRIBE: OnceLock<Arc<Scribe>> = OnceLock::new();
 
 pub(crate) fn init() -> Logs {
-    let scribe = SCRIBE
-        .get_or_init(|| {
-            let out = Arc::new(LogFile::new(OUT_LIMIT));
-            let err = Arc::new(LogFile::new(ERR_LIMIT));
-            Arc::new(Scribe::start(Desk { out, err }))
-        })
-        .clone();
+    let scribe = SCRIBE.get_or_init(start_scribe).clone();
     let pen = |place| Arc::new(Pen { scribe: scribe.clone(), place });
     let (shown, console) = reload::Layer::new(LevelFilter::INFO);
     let ansi = io::stdout().is_terminal();
@@ -109,13 +103,16 @@ pub(crate) fn init() -> Logs {
     Logs { scribe, console }
 }
 
-#[cfg(test)]
-pub(crate) fn test_logs() -> Logs {
+fn start_scribe() -> Arc<Scribe> {
     let out = Arc::new(LogFile::new(OUT_LIMIT));
     let err = Arc::new(LogFile::new(ERR_LIMIT));
-    let scribe = Arc::new(Scribe::start(Desk { out, err }));
+    Arc::new(Scribe::start(Desk { out, err }))
+}
+
+#[cfg(test)]
+pub(crate) fn test_logs() -> Logs {
     let (_, console) = reload::Layer::new(LevelFilter::INFO);
-    Logs { scribe, console }
+    Logs { scribe: start_scribe(), console }
 }
 
 pub(crate) fn flush() {
@@ -185,6 +182,11 @@ mod tests {
         }
     }
 
+    /// 去掉每行的时间戳和级别，只留下日志正文。
+    fn said(written: &str) -> Vec<&str> {
+        written.lines().filter_map(|l| l.split_once(": ")).map(|(_, s)| s).collect()
+    }
+
     fn writing_to(path: PathBuf) -> (Arc<Scribe>, Arc<Pen>) {
         let out = Arc::new(LogFile::new(100));
         out.open(path).unwrap();
@@ -214,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn nonblocking_logging_filters_and_panic_hook() {
+    fn nonblocking_logging_and_filters() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log_out");
         let (scribe, pen) = writing_to(path.clone());
@@ -236,25 +238,10 @@ mod tests {
         assert!(returned.is_ok(), "logging waited for the file");
 
         scribe.flush();
-        let written = fs::read_to_string(&path).unwrap();
-        let said: Vec<&str> =
-            written.lines().filter_map(|l| l.split_once(": ")).map(|(_, s)| s).collect();
         let expected: Vec<String> = (0..20).map(|s| format!("entry {s}")).collect();
-        assert_eq!(said, expected);
+        assert_eq!(said(&fs::read_to_string(&path).unwrap()), expected);
 
-        // Panic hook writes directly.
-        let err_path = dir.path().join("log_err");
-        let (err_scribe, err_pen) = writing_to(err_path.clone());
-        let err_sub =
-            tracing_subscriber::registry().with(fmt::layer().with_ansi(false).with_writer(err_pen));
-        record_panics(err_scribe);
-        tracing::subscriber::with_default(err_sub, || {
-            assert!(panic::catch_unwind(|| panic!("the roof fell in")).is_err());
-        });
-        let written = fs::read_to_string(&err_path).unwrap();
-        assert!(written.contains("ERROR") && written.contains("the roof fell in"));
-
-        // Target filter & switch filter.
+        // 目标过滤与开关过滤。
         let f_path = dir.path().join("filtered");
         let (f_scribe, f_pen) = writing_to(f_path.clone());
         let out = f_scribe.desk.out.clone();
@@ -275,17 +262,57 @@ mod tests {
             tracing::warn!(target: "rustls::conn", "theirs, in alarm");
         });
         f_scribe.flush();
-        let written = fs::read_to_string(&f_path).unwrap();
-        let said: Vec<&str> =
-            written.lines().filter_map(|l| l.split_once(": ")).map(|(_, s)| s).collect();
-        assert_eq!(said, ["ours, in detail", "ours2", "theirs, in passing", "theirs, in alarm"]);
+        let expected = ["ours, in detail", "ours2", "theirs, in passing", "theirs, in alarm"];
+        assert_eq!(said(&fs::read_to_string(&f_path).unwrap()), expected);
 
+        // 控制台的过滤层已经没了：改级别只记一条警告
         let logs = test_logs();
-        logs.open(dir.path()).unwrap();
-        logs.write_out(false);
         for level in 0..=3 {
             logs.quiet(level);
         }
-        flush();
+    }
+
+    /// init 装的是进程级的订阅者和 panic 钩子，所以让测试程序自己再跑一份来试。
+    #[test]
+    fn init_logs_to_console_and_files_and_records_panics() {
+        const CHILD_DIR: &str = "HATH_TEST_LOGGING_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let logs = init();
+            logs.open(Path::new(&dir)).unwrap();
+            tracing::info!("seen everywhere");
+            tracing::debug!("seen in the file only");
+            logs.quiet(3);
+            tracing::warn!("seen in the files only");
+            logs.write_out(false);
+            tracing::warn!("seen in the error file only");
+            assert!(panic::catch_unwind(|| panic!("the roof fell in")).is_err());
+            flush();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let name = "logging::tests::init_logs_to_console_and_files_and_records_panics";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD_DIR, dir.path())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        let console = String::from_utf8_lossy(&child.stdout);
+        let [out, err] =
+            ["log_out", "log_err"].map(|f| fs::read_to_string(dir.path().join(f)).unwrap());
+        assert!(console.contains("seen everywhere") && !console.contains("only"), "{console}");
+        for said in ["seen everywhere", "seen in the file only", "seen in the files only"] {
+            assert!(out.contains(said), "{said} missing from {out}");
+        }
+        assert!(!out.contains("error file only") && !out.contains("roof"), "{out}");
+        for said in [
+            "seen in the files only",
+            "seen in the error file only",
+            "ERROR hath_rs::logging: Internal error (a panic) at",
+            "the roof fell in",
+        ] {
+            assert!(err.contains(said), "{said} missing from {err}");
+        }
+        assert!(!err.contains("seen everywhere"), "{err}");
     }
 }

@@ -93,13 +93,9 @@ fn rescaled(queued: Duration, from: u64, to: u64) -> Duration {
 mod tests {
     use super::*;
 
-    #[test]
-    fn zero_means_unlimited() {
-        assert!(Throttle::new(0).is_none());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn bytes_are_spread_evenly_and_never_burst() {
+        assert!(Throttle::new(0).is_none());
         let throttle = Throttle::new(1000).unwrap();
         assert_eq!(throttle.bytes_per_second(), 1000);
         let start = Instant::now();

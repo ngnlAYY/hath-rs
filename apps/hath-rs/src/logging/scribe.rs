@@ -1,4 +1,4 @@
-//! Dedicated background log-writer thread so callers never block on slow disk or stdout pipes.
+//! 专门的后台写日志线程，调用方不会被慢磁盘或堵住的标准输出拖住。
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -44,48 +44,33 @@ impl Desk {
     }
 }
 
+#[derive(Default)]
 struct Queue {
     state: Mutex<QueueState>,
     space: Condvar,
     items: Condvar,
 }
 
+#[derive(Default)]
 struct QueueState {
     items: VecDeque<Task>,
     closed: bool,
 }
 
 impl Queue {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(QueueState { items: VecDeque::new(), closed: false }),
-            space: Condvar::new(),
-            items: Condvar::new(),
-        }
-    }
-
-    fn push(&self, task: Task) -> bool {
+    /// 排到队尾；队列满了就等空位，有 deadline 时等不到就返回 false。队列只在 Scribe 释放时才关，
+    /// 而那时不会再有人来排，所以排队时不必看 closed。
+    fn push(&self, task: Task, deadline: Option<Instant>) -> bool {
         let mut state = self.state.lock();
-        while state.items.len() >= BACKLOG && !state.closed {
-            self.space.wait(&mut state);
-        }
-        if state.closed {
-            return false;
-        }
-        state.items.push_back(task);
-        self.items.notify_one();
-        true
-    }
-
-    fn push_until(&self, task: Task, deadline: Instant) -> bool {
-        let mut state = self.state.lock();
-        while state.items.len() >= BACKLOG && !state.closed {
-            if self.space.wait_until(&mut state, deadline).timed_out() {
-                return false;
+        while state.items.len() >= BACKLOG {
+            match deadline {
+                None => self.space.wait(&mut state),
+                Some(deadline) => {
+                    if self.space.wait_until(&mut state, deadline).timed_out() {
+                        return false;
+                    }
+                }
             }
-        }
-        if state.closed {
-            return false;
         }
         state.items.push_back(task);
         self.items.notify_one();
@@ -111,7 +96,7 @@ pub(super) struct Scribe {
 impl Scribe {
     pub(super) fn start(desk: Desk) -> Self {
         let desk = Arc::new(desk);
-        let queue = Arc::new(Queue::new());
+        let queue = Arc::new(Queue::default());
         let working = (desk.clone(), queue.clone());
         let spawned = thread::Builder::new()
             .name("hath-log".to_owned())
@@ -129,7 +114,7 @@ impl Scribe {
 
     pub(super) fn write(&self, place: Place, entry: &[u8]) {
         let handed =
-            self.queue().is_some_and(|queue| queue.push(Task::Write(place, entry.to_vec())));
+            self.queue().is_some_and(|queue| queue.push(Task::Write(place, entry.to_vec()), None));
         if !handed {
             self.desk.write(place, entry);
         }
@@ -150,7 +135,7 @@ impl Scribe {
         };
         let deadline = Instant::now() + wait;
         let (done, finished) = mpsc::sync_channel(1);
-        let handed = queue.push_until(Task::Flush(done), deadline);
+        let handed = queue.push(Task::Flush(done), Some(deadline));
         let left = deadline.saturating_duration_since(Instant::now());
         if !(handed && finished.recv_timeout(left).is_ok()) {
             eprintln!("Some log entries may not have been written out.");
@@ -198,15 +183,22 @@ impl Write for &Pen {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
+
+    use super::super::Open;
     use super::*;
+
+    fn desk_in(dir: &std::path::Path) -> Desk {
+        let (out, err) = (Arc::new(LogFile::new(100)), Arc::new(LogFile::new(10)));
+        out.open(dir.join("log_out")).unwrap();
+        err.open(dir.join("log_err")).unwrap();
+        Desk { out, err }
+    }
 
     #[test]
     fn flush_times_out_when_writer_is_blocked_with_full_backlog() {
         let dir = tempfile::tempdir().unwrap();
-        let out = Arc::new(LogFile::new(100));
-        out.open(dir.path().join("log_out")).unwrap();
-        let err = Arc::new(LogFile::new(10));
-        let scribe = Scribe::start(Desk { out, err });
+        let scribe = Scribe::start(desk_in(dir.path()));
 
         let held = scribe.desk.out.open.lock();
         scribe.write(Place::Out, b"first\n");
@@ -214,12 +206,40 @@ mod tests {
         while !queue.state.lock().items.is_empty() {
             thread::yield_now();
         }
-        // Fill the backlog while the worker is blocked on `open.lock()`.
+        // 写线程卡在 `open.lock()` 上，把积压队列填满。
         for _ in 0..BACKLOG {
             scribe.write(Place::Out, b"x\n");
         }
-        scribe.flush_within(Duration::from_millis(5));
-        drop(held);
+        thread::scope(|scope| {
+            // 这时再来的写入要等空位，而不是丢掉。
+            let late = scope.spawn(|| scribe.write(Place::Out, b"late\n"));
+            scribe.flush_within(Duration::from_millis(5));
+            drop(held);
+            late.join().unwrap();
+        });
         scribe.flush();
+        let written = fs::read_to_string(dir.path().join("log_out")).unwrap();
+        assert!(written.ends_with("late\n"), "{written:?}");
+    }
+
+    #[test]
+    fn without_a_writer_thread_entries_go_straight_to_their_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let scribe = Arc::new(Scribe { desk: Arc::new(desk_in(dir.path())), thread: None });
+        scribe.write(Place::Console, b"");
+        scribe.write(Place::Out, b"to out\n");
+        scribe.write(Place::Err, b"to err\n");
+        scribe.flush();
+        assert_eq!(fs::read_to_string(dir.path().join("log_out")).unwrap(), "to out\n");
+        assert_eq!(fs::read_to_string(dir.path().join("log_err")).unwrap(), "to err\n");
+
+        // 写不进去的文件只报一句，调用方照常往下走。
+        let path = dir.path().join("log_out");
+        let file = File::open(&path).unwrap();
+        *scribe.desk.out.open.lock() = Some(Open { path, file, written: 0 });
+        let mut pen = &Pen { scribe, place: Place::Out };
+        pen.write_all(b"lost\n").unwrap();
+        pen.flush().unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("log_out")).unwrap(), "to out\n");
     }
 }
