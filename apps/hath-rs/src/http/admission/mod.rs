@@ -237,7 +237,41 @@ impl FloodControl {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::{Read, Seek};
+
+    use tracing::subscriber::DefaultGuard;
+
     use super::*;
+
+    /// 把当前线程里的日志收进临时文件，供测试断言警告的文字。
+    pub(super) struct Logs(File);
+
+    impl Logs {
+        pub(super) fn capture() -> (Self, DefaultGuard) {
+            let file = tempfile::tempfile().unwrap();
+            let writer = Arc::new(file.try_clone().unwrap());
+            let subscriber =
+                tracing_subscriber::fmt().with_writer(writer).with_ansi(false).finish();
+            (Self(file), tracing::subscriber::set_default(subscriber))
+        }
+
+        pub(super) fn text(&self) -> String {
+            let (mut file, mut text) = (&self.0, String::new());
+            file.rewind().unwrap();
+            file.read_to_string(&mut text).unwrap();
+            text
+        }
+    }
+
+    pub(super) fn refused(
+        gate: &Arc<Gate>,
+        peer: Peer,
+        settings: &Settings,
+        now: Instant,
+    ) -> Option<Refusal> {
+        gate.admit(peer, settings, now).err()
+    }
 
     fn ip(address: &str) -> IpAddr {
         address.parse().unwrap()
@@ -283,6 +317,7 @@ mod tests {
 
     #[test]
     fn sparing_warning_and_gate_startup_and_limits() {
+        let (logs, _guard) = Logs::capture();
         let (mut warning, start) = (Sparing::default(), Instant::now());
         assert_eq!(warning.due(start), Some(0));
         assert_eq!(warning.due(start), None);
@@ -303,10 +338,10 @@ mod tests {
         let server = Peer { rpc_server: true, ..stranger("198.51.100.1") };
         let neighbour = Peer { local: true, ..stranger("192.168.1.2") };
         assert!(gate.admit(server, &settings, start).is_ok());
-        assert_eq!(gate.admit(neighbour, &settings, start).err(), Some(Refusal::Busy));
-        assert_eq!(
-            gate.admit(stranger("203.0.113.8"), &settings, start).err(),
-            Some(Refusal::Busy)
+        assert_eq!(refused(&gate, neighbour, &settings, start), Some(Refusal::Busy));
+        assert_eq!(refused(&gate, stranger("203.0.113.8"), &settings, start), Some(Refusal::Busy));
+        assert!(
+            logs.text().contains("Rejecting connection request from 192.168.1.2 during startup.")
         );
         assert!(!gate.shuts_out(server, &settings, start));
         assert!(gate.shuts_out(neighbour, &settings, start));
@@ -325,18 +360,17 @@ mod tests {
             tickets.iter().map(|t| t.crowded).collect::<Vec<_>>(),
             [false, false, false, false, false, true]
         );
-        assert_eq!(
-            gate.admit(stranger("203.0.113.9"), &settings, start).err(),
-            Some(Refusal::Busy)
-        );
+        assert_eq!(refused(&gate, stranger("203.0.113.9"), &settings, start), Some(Refusal::Busy));
         assert!(gate.admit(neighbour, &settings, start).is_ok());
         assert!(gate.admit(server, &settings, start).is_ok());
+        assert!(logs.text().contains("incoming connections (5)."));
         drop(tickets);
         assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_ok());
     }
 
     #[test]
     fn flood_control_and_shuts_out() {
+        let (logs, _guard) = Logs::capture();
         let (gate, settings, start) =
             (Gate::new(&LocalLimits::default()), Settings::default(), Instant::now());
         gate.open_to_all();
@@ -347,15 +381,16 @@ mod tests {
         for _ in 0..10 {
             assert!(gate.admit(stranger("203.0.113.8"), &settings, start).is_ok());
         }
-        assert_eq!(
-            gate.admit(stranger("203.0.113.8"), &settings, start).err(),
-            Some(Refusal::Flood)
+        assert_eq!(refused(&gate, stranger("203.0.113.8"), &settings, start), Some(Refusal::Flood));
+        assert!(
+            logs.text()
+                .contains("Flood control activated for 203.0.113.8 (blocking for 60 seconds)")
         );
         assert!(gate.shuts_out(stranger("203.0.113.8"), &settings, start));
         assert!(!gate.shuts_out(stranger("203.0.113.9"), &settings, start));
         assert!(gate.admit(stranger("203.0.113.9"), &settings, start).is_ok());
         assert_eq!(
-            gate.admit(stranger("203.0.113.8"), &settings, start + Duration::from_secs(59)).err(),
+            refused(&gate, stranger("203.0.113.8"), &settings, start + Duration::from_secs(59)),
             Some(Refusal::Flood)
         );
         assert!(!gate.shuts_out(stranger("203.0.113.8"), &settings, start + FLOOD_BLOCK));

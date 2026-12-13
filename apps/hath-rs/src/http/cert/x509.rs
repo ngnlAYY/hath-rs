@@ -148,6 +148,7 @@ mod tests {
         let cert = expiring(2030, 1, 2);
         for bad in [&b""[..], b"not a certificate", &cert[..cert.len() / 2]] {
             assert_eq!(not_after(bad), None);
+            assert!(common_names(bad).is_empty());
         }
 
         assert_eq!(common_names(&subject_of("*.hath.network")), ["*.hath.network"]);
@@ -156,24 +157,82 @@ mod tests {
         let wide = rcgen::DnValue::BmpString("client.hath.network".try_into().unwrap());
         assert!(common_names(&subject_of(wide)).is_empty());
 
-        let cn_cert = subject_of("client.hath.network");
-        for bad in [&b""[..], b"not a certificate", &cn_cert[..cn_cert.len() / 3]] {
-            assert!(common_names(bad).is_empty());
-        }
-
         assert_eq!(days_since_epoch(1970, 1, 1), 0);
         assert_eq!(days_since_epoch(1969, 12, 31), -1);
         assert_eq!(days_since_epoch(2000, 3, 1), 11_017);
     }
 
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        [&[tag, u8::try_from(body.len()).unwrap()], body].concat()
+    }
+
     #[test]
     fn malformed_asn1_and_timestamps_return_none() {
         assert_eq!(element(&[SEQUENCE, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9], SEQUENCE), None);
-        assert_eq!(timestamp(UTC_TIME, b"30010a000000Z"), None);
-        assert_eq!(timestamp(UTC_TIME, b"300102Z"), None);
-        assert_eq!(timestamp(0x00, b"300102000000Z"), None);
-        // 无 [0] VERSION 字段的 v1 TBS（serial, sig, issuer, validity...）
-        let v1 = [SEQUENCE, 11, SEQUENCE, 9, 0x02, 1, 1, 0x02, 1, 2, 0x02, 1, 3];
-        assert!(from_validity(&v1).is_some());
+        for (tag, time, expected) in [
+            (UTC_TIME, &b"300102000000Z"[..], Some(1_893_542_400)),
+            (UTC_TIME, b"500102000000Z", Some(-631_065_600)),
+            (GENERALIZED_TIME, b"20300102000000Z", Some(1_893_542_400)),
+            (UTC_TIME, b"30010a000000Z", None),
+            (UTC_TIME, b"300102Z", None),
+            (UTC_TIME, b"300102000000", None),
+            (UTC_TIME, b"+0010200000Z", None),
+            (UTC_TIME, b"3", None),
+            (GENERALIZED_TIME, b"203", None),
+            (GENERALIZED_TIME, b"2030010200000Z", None),
+            (0x00, b"300102000000Z", None),
+        ] {
+            assert_eq!(timestamp(tag, time), expected, "{tag} {time:?}");
+        }
+
+        // 只有骨架的 TBS（无 [0] VERSION 的 v1）：字段缺了或残缺就读不出
+        let (empty, time) = (der(SEQUENCE, &[]), |text: &[u8]| der(UTC_TIME, text));
+        let tbs = |fields: &[Vec<u8>]| {
+            der(
+                SEQUENCE,
+                &der(
+                    SEQUENCE,
+                    &[&[der(2, &[1]), empty.clone(), empty.clone()], fields].concat().concat(),
+                ),
+            )
+        };
+        let validity = |times: &[Vec<u8>]| der(SEQUENCE, &times.concat());
+        let (from, until) = (time(b"300101000000Z"), time(b"300102000000Z"));
+        assert_eq!(
+            not_after(&tbs(&[validity(&[from.clone(), until.clone()])])),
+            Some(1_893_542_400)
+        );
+        for fields in [
+            vec![],
+            vec![validity(&[])],
+            vec![validity(std::slice::from_ref(&from))],
+            vec![validity(&[from.clone(), vec![UTC_TIME, 9, b'3']])],
+        ] {
+            assert_eq!(not_after(&tbs(&fields)), None, "{fields:?}");
+        }
+        assert_eq!(not_after(&der(SEQUENCE, &der(SEQUENCE, &[]))), None);
+
+        // subject 里各种不能用的名字属性
+        let name = |kind: &[u8], value: Vec<u8>| {
+            der(SET, &der(SEQUENCE, &[der(OBJECT_IDENTIFIER, kind), value].concat()))
+        };
+        let subject = |names: Vec<Vec<u8>>| {
+            tbs(&[validity(&[from.clone(), until.clone()]), der(SEQUENCE, &names.concat())])
+        };
+        assert_eq!(
+            common_names(&subject(vec![name(COMMON_NAME, der(UTF8_STRING, b"a.example"))])),
+            ["a.example"]
+        );
+        for names in [
+            vec![],
+            vec![name(&[0x55, 0x04, 0x0a], der(UTF8_STRING, b"a.example"))],
+            vec![name(COMMON_NAME, der(0x02, b"a.example"))],
+            vec![name(COMMON_NAME, der(UTF8_STRING, &[0xff, 0xfe]))],
+            vec![name(COMMON_NAME, vec![])],
+            vec![name(COMMON_NAME, vec![UTF8_STRING, 9, b'a'])],
+            vec![der(SET, &[0x02, 0x01])],
+        ] {
+            assert!(common_names(&subject(names.clone())).is_empty(), "{names:?}");
+        }
     }
 }

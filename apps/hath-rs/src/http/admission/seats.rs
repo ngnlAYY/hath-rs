@@ -62,19 +62,20 @@ impl Seats {
             }
             return Err(Refusal::Busy);
         }
-        let held = taken.by_address.get(&ip).copied().unwrap_or(0);
-        if held >= taken.limit_per_address {
+        // 单地址上限至少为 1（0 已换成 u64::MAX），所以新插入的 0 不会触发拒绝，也不会残留。
+        let limit = taken.limit_per_address;
+        let held = taken.by_address.entry(ip).or_insert(0);
+        if *held >= limit {
             if let Some(unsaid) = self.greedy.lock().due(now) {
                 warn!(
-                    "Refusing a connection from {ip}: --limit-connections-per-address={} is reached for it.{}",
-                    taken.limit_per_address,
+                    "Refusing a connection from {ip}: --limit-connections-per-address={limit} is reached for it.{}",
                     more(unsaid)
                 );
             }
             return Err(Refusal::Busy);
         }
+        *held += 1;
         taken.total += 1;
-        taken.by_address.insert(ip, held + 1);
         Ok(Seat { seats: self.clone(), ip })
     }
 }
@@ -89,9 +90,8 @@ impl Drop for Seat {
         let mut taken = self.seats.taken.lock();
         taken.total -= 1;
         if let Some(held) = taken.by_address.get_mut(&self.ip) {
-            if *held > 1 {
-                *held -= 1;
-            } else {
+            *held -= 1;
+            if *held == 0 {
                 taken.by_address.remove(&self.ip);
             }
         }
@@ -103,6 +103,7 @@ mod tests {
     use hath_protocol::settings::Settings;
 
     use super::*;
+    use crate::http::admission::tests::{Logs, refused};
     use crate::http::admission::{Gate, Peer};
 
     fn stranger(address: &str) -> Peer {
@@ -122,14 +123,16 @@ mod tests {
 
     #[test]
     fn total_and_per_address_limits_are_enforced() {
+        let (logs, _guard) = Logs::capture();
         let (settings, now) = (Settings::default(), Instant::now());
         let gate_total = gate(LocalLimits { connections: 2, ..Default::default() });
         let first = gate_total.admit(stranger("198.51.100.1"), &settings, now).unwrap();
         let _second = gate_total.admit(stranger("198.51.100.2"), &settings, now).unwrap();
         assert_eq!(
-            gate_total.admit(stranger("198.51.100.3"), &settings, now).err(),
+            refused(&gate_total, stranger("198.51.100.3"), &settings, now),
             Some(Refusal::Busy)
         );
+        assert!(logs.text().contains("--limit-connections=2 is reached."));
         assert_eq!(taken(&gate_total), (2, 2));
         drop(first);
         assert!(gate_total.admit(stranger("198.51.100.3"), &settings, now).is_ok());
@@ -139,9 +142,10 @@ mod tests {
         let greedy = stranger("198.51.100.1");
         let first = gate_ip.admit(greedy, &settings, now).unwrap();
         let second = gate_ip.admit(greedy, &settings, now).unwrap();
-        assert_eq!(gate_ip.admit(greedy, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&gate_ip, greedy, &settings, now), Some(Refusal::Busy));
         let other = gate_ip.admit(stranger("198.51.100.2"), &settings, now).unwrap();
         drop(first);
+        assert!(logs.text().contains("--limit-connections-per-address=2 is reached for it."));
         let third = gate_ip.admit(greedy, &settings, now).unwrap();
         assert_eq!(taken(&gate_ip), (3, 2));
         drop((second, third, other));
@@ -169,14 +173,14 @@ mod tests {
         let g_one = gate(LocalLimits { connections_per_address: 1, ..Default::default() });
         let held = g_one.admit(eager, &settings, now).unwrap();
         for _ in 0..50 {
-            assert_eq!(g_one.admit(eager, &settings, now).err(), Some(Refusal::Busy));
+            assert_eq!(refused(&g_one, eager, &settings, now), Some(Refusal::Busy));
         }
         drop(held);
         assert!(g_one.admit(eager, &settings, now).is_ok());
 
         let g_flood = gate(LocalLimits { connections: 100, ..Default::default() });
         let refusals: Vec<_> =
-            (0..12).filter_map(|_| g_flood.admit(eager, &settings, now).err()).collect();
+            (0..12).filter_map(|_| refused(&g_flood, eager, &settings, now)).collect();
         assert_eq!(refusals, [Refusal::Flood, Refusal::Flood]);
         assert_eq!(taken(&g_flood), (0, 0));
 
@@ -184,7 +188,7 @@ mod tests {
         capped.apply("max_connections", "2").unwrap();
         capped.apply("disable_flood_control", "true").unwrap();
         let _held: Vec<_> = (0..3).map(|_| g_flood.admit(eager, &capped, now).unwrap()).collect();
-        assert_eq!(g_flood.admit(eager, &capped, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g_flood, eager, &capped, now), Some(Refusal::Busy));
         assert_eq!(taken(&g_flood), (3, 1));
     }
 
@@ -205,23 +209,23 @@ mod tests {
 
         // 调到比已经坐下的少：不赶人，也不再放人，走到新的上限以下才放
         g.limit(&LocalLimits { connections: 3, ..Default::default() });
-        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g, other, &settings, now), Some(Refusal::Busy));
         assert_eq!(taken(&g), (4, 2));
         held.truncate(2);
         held.push(g.admit(other, &settings, now).unwrap());
-        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g, other, &settings, now), Some(Refusal::Busy));
 
         // 换成只限单个地址：总数放开了，已经占了两个的那个地址进不来
         g.limit(&LocalLimits { connections_per_address: 2, ..Default::default() });
-        assert_eq!(g.admit(one, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g, one, &settings, now), Some(Refusal::Busy));
         held.push(g.admit(other, &settings, now).unwrap());
-        assert_eq!(g.admit(other, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g, other, &settings, now), Some(Refusal::Busy));
         assert_eq!(taken(&g), (4, 2));
 
         // 调高、去掉都立刻算数
         g.limit(&LocalLimits { connections_per_address: 3, ..Default::default() });
         held.push(g.admit(one, &settings, now).unwrap());
-        assert_eq!(g.admit(one, &settings, now).err(), Some(Refusal::Busy));
+        assert_eq!(refused(&g, one, &settings, now), Some(Refusal::Busy));
         g.limit(&LocalLimits::default());
         held.extend((0..10).map(|_| g.admit(one, &settings, now).unwrap()));
         assert_eq!(taken(&g), (15, 2));

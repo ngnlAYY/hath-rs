@@ -6,17 +6,11 @@ use hath_protocol::hvfile::HvFile;
 use hyper::Method;
 use hyper::header::{HeaderMap, HeaderValue, IF_NONE_MATCH, IF_RANGE, RANGE};
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// 文件的 ETag，取内容 SHA-1 的前 8 位十六进制数。
 pub(crate) fn etag(file: &HvFile) -> HeaderValue {
     let [a, b, c, d, ..] = *file.hash();
-    let mut buf = [b'"'; 10];
-    for (i, byte) in [a, b, c, d].into_iter().enumerate() {
-        buf[1 + i * 2] = HEX[usize::from(byte >> 4)];
-        buf[2 + i * 2] = HEX[usize::from(byte & 0x0f)];
-    }
-    HeaderValue::from_bytes(&buf).unwrap_or_else(|_| HeaderValue::from_static("\"\""))
+    HeaderValue::try_from(format!("\"{:08x}\"", u32::from_be_bytes([a, b, c, d])))
+        .unwrap_or_else(|_| HeaderValue::from_static("\"\""))
 }
 
 pub(crate) fn not_modified(headers: &HeaderMap, etag: &HeaderValue) -> bool {
@@ -103,28 +97,15 @@ mod tests {
         }
         assert_eq!(span("bytes=0-", 0), None);
 
-        let plain = headers(&[("range", "bytes=2-5")]);
-        assert_eq!(requested_span(&Method::GET, &plain, &etag, 10), Some(2..6));
-        assert_eq!(requested_span(&Method::HEAD, &plain, &etag, 10), None);
-        assert_eq!(requested_span(&Method::GET, &HeaderMap::new(), &etag, 10), None);
-        assert_eq!(
-            requested_span(
-                &Method::GET,
-                &headers(&[("range", "bytes=2-5"), ("if-range", "\"0a1b2c3d\"")]),
-                &etag,
-                10
-            ),
-            Some(2..6)
-        );
-        assert_eq!(
-            requested_span(
-                &Method::GET,
-                &headers(&[("range", "bytes=2-5"), ("if-range", "\"ffffffff\"")]),
-                &etag,
-                10
-            ),
-            None
-        );
+        for (method, lines, expected) in [
+            (Method::GET, &[("range", "bytes=2-5")][..], Some(2..6)),
+            (Method::HEAD, &[("range", "bytes=2-5")], None),
+            (Method::GET, &[], None),
+            (Method::GET, &[("range", "bytes=2-5"), ("if-range", "\"0a1b2c3d\"")], Some(2..6)),
+            (Method::GET, &[("range", "bytes=2-5"), ("if-range", "\"ffffffff\"")], None),
+        ] {
+            assert_eq!(requested_span(&method, &headers(lines), &etag, 10), expected, "{lines:?}");
+        }
 
         assert!(!not_modified(&HeaderMap::new(), &etag));
         for (val, expected) in [

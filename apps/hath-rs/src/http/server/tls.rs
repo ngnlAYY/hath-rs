@@ -13,7 +13,7 @@ use rustls::crypto::aws_lc_rs::cipher_suite::{
 use rustls::server::{
     Acceptor, NoServerSessionStorage, ResolvesServerCert, ServerSessionMemoryCache,
 };
-use rustls::{CipherSuite, ServerConfig, SupportedCipherSuite};
+use rustls::{CipherSuite, ServerConfig, SupportedCipherSuite, SupportedProtocolVersion};
 use tokio::net::TcpStream;
 use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -65,17 +65,27 @@ fn provider(cipher_suites: Vec<SupportedCipherSuite>) -> CryptoProvider {
     CryptoProvider { cipher_suites, ..rustls::crypto::aws_lc_rs::default_provider() }
 }
 
+/// TCP 与 QUIC 共用的服务端配置骨架。
+fn base(
+    cipher_suites: Vec<SupportedCipherSuite>,
+    versions: &[&'static SupportedProtocolVersion],
+    identity: Arc<dyn ResolvesServerCert>,
+) -> io::Result<ServerConfig> {
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider(cipher_suites)))
+        .with_protocol_versions(versions)
+        .map_err(io::Error::other)?
+        .with_no_client_auth()
+        .with_cert_resolver(identity);
+    config.ignore_client_order = true;
+    Ok(config)
+}
+
 pub(super) fn quic(
     identity: Arc<dyn ResolvesServerCert>,
     hardware_aes: bool,
 ) -> io::Result<ServerConfig> {
     let cipher_suites = if hardware_aes { aes_first() } else { chacha_first() };
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider(cipher_suites)))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io::Error::other)?
-        .with_no_client_auth()
-        .with_cert_resolver(identity);
-    config.ignore_client_order = true;
+    let mut config = base(cipher_suites, &[&rustls::version::TLS13], identity)?;
     config.session_storage = ServerSessionMemoryCache::new(QUIC_SESSIONS);
     config.send_tls13_tickets = 1;
     config.max_early_data_size = u32::MAX;
@@ -96,12 +106,7 @@ impl Tls {
     ) -> io::Result<Self> {
         let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(io::Error::other)?;
         let config = |cipher_suites| -> io::Result<Arc<ServerConfig>> {
-            let mut config = ServerConfig::builder_with_provider(Arc::new(provider(cipher_suites)))
-                .with_safe_default_protocol_versions()
-                .map_err(io::Error::other)?
-                .with_no_client_auth()
-                .with_cert_resolver(identity.clone());
-            config.ignore_client_order = true;
+            let mut config = base(cipher_suites, rustls::DEFAULT_VERSIONS, identity.clone())?;
             config.ticketer = ticketer.clone();
             config.session_storage = Arc::new(NoServerSessionStorage {});
             config.send_tls13_tickets = 1;
@@ -209,78 +214,31 @@ mod tests {
 
     #[test]
     fn cipher_suite_selection_and_grease() {
-        let hw = tls(true);
-        for (offered, expected) in [
-            (
-                &[
-                    TLS13_AES_256_GCM_SHA384,
-                    TLS13_CHACHA20_POLY1305_SHA256,
-                    TLS13_AES_128_GCM_SHA256,
-                ][..],
-                CipherSuite::TLS13_AES_128_GCM_SHA256,
-            ),
-            (
-                &[
-                    TLS13_CHACHA20_POLY1305_SHA256,
-                    TLS13_AES_256_GCM_SHA384,
-                    TLS13_AES_128_GCM_SHA256,
-                ],
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-            ),
-            (
-                &[
-                    TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                ],
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            ),
-            (
-                &[
-                    TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                    TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                ],
-                CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-            ),
+        let [software, hardware] = [tls(false), tls(true)];
+        let (aes128, aes256, chacha) =
+            (TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256);
+        let (ec_aes128, ec_aes256, ec_chacha) = (
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        );
+        for (tls, offered, expected) in [
+            (&hardware, [aes256, chacha, aes128].as_slice(), aes128),
+            (&hardware, &[chacha, aes256, aes128], chacha),
+            (&hardware, &[ec_aes256, ec_chacha, ec_aes128], ec_aes128),
+            (&hardware, &[ec_chacha, ec_aes128], ec_chacha),
+            (&software, &[aes128, aes256, chacha], chacha),
+            (&software, &[aes256, aes128], aes128),
         ] {
-            assert_eq!(agreed(&hw, offered), expected);
+            assert_eq!(agreed(tls, offered), expected.suite());
         }
 
-        let sw = tls(false);
-        assert_eq!(
-            agreed(
-                &sw,
-                &[
-                    TLS13_AES_128_GCM_SHA256,
-                    TLS13_AES_256_GCM_SHA384,
-                    TLS13_CHACHA20_POLY1305_SHA256
-                ]
-            ),
-            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-        );
-        assert_eq!(
-            agreed(&sw, &[TLS13_AES_256_GCM_SHA384, TLS13_AES_128_GCM_SHA256]),
-            CipherSuite::TLS13_AES_128_GCM_SHA256
-        );
-
         let grease = CipherSuite::Unknown(0x0a0a);
-        assert!(Arc::ptr_eq(
-            hw.config_for(&[
-                grease,
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
-                CipherSuite::TLS13_AES_128_GCM_SHA256
-            ]),
-            &hw.chacha_first
-        ));
-        assert!(Arc::ptr_eq(
-            hw.config_for(&[
-                grease,
-                CipherSuite::TLS13_AES_128_GCM_SHA256,
-                CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-            ]),
-            &hw.usual
-        ));
-        assert!(Arc::ptr_eq(hw.config_for(&[grease]), &hw.usual));
+        let (chacha, aes) =
+            (CipherSuite::TLS13_CHACHA20_POLY1305_SHA256, CipherSuite::TLS13_AES_128_GCM_SHA256);
+        assert!(Arc::ptr_eq(hardware.config_for(&[grease, chacha, aes]), &hardware.chacha_first));
+        assert!(Arc::ptr_eq(hardware.config_for(&[grease, aes, chacha]), &hardware.usual));
+        assert!(Arc::ptr_eq(hardware.config_for(&[grease]), &hardware.usual));
     }
 
     #[test]

@@ -127,9 +127,9 @@ fn launch(
         }
         let job = Job::new(&shared, file, &fileindex, &xres).await;
         match job.open().await {
-            Ok((incoming, index, relayed, temp, transfer)) => {
+            Ok((incoming, index, relayed, transfer)) => {
                 stage.send_replace(Stage::Flowing(relayed));
-                job.download(incoming, index, temp, transfer).await;
+                job.download(incoming, index, transfer).await;
             }
             Err(status) => {
                 stage.send_replace(Stage::Refused(status));
@@ -170,9 +170,7 @@ impl Job {
         }
     }
 
-    async fn open(
-        &self,
-    ) -> Result<(Incoming, usize, Relayed, NamedTempFile, Transfer), StatusCode> {
+    async fn open(&self) -> Result<(Incoming, usize, Relayed, Transfer), StatusCode> {
         let file = self.file;
         let mut status = if self.sources.is_empty() {
             StatusCode::NOT_FOUND
@@ -182,11 +180,11 @@ impl Job {
         for index in 0..self.sources.len() {
             match self.request(index, true).await {
                 Ok(incoming) => {
-                    let (relayed, temp, transfer) = self.begin().await.map_err(|error| {
+                    let (relayed, transfer) = self.begin().await.map_err(|error| {
                         warn!("Could not create a temporary file for {file}: {error}");
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
-                    return Ok((incoming, index, relayed, temp, transfer));
+                    return Ok((incoming, index, relayed, transfer));
                 }
                 Err(failure) => {
                     warn!("Could not fetch {file} from upstream: {failure}");
@@ -213,7 +211,7 @@ impl Job {
         Ok(incoming)
     }
 
-    async fn begin(&self) -> io::Result<(Relayed, NamedTempFile, Transfer)> {
+    async fn begin(&self) -> io::Result<(Relayed, Transfer)> {
         let dir = self.shared.temp_dir.clone();
         let (temp, writer, reader) = blocking(move || {
             let mut builder = tempfile::Builder::new();
@@ -228,20 +226,15 @@ impl Job {
         let (progress, watching) = watch::channel(0);
         let transfer = Transfer {
             writer: tokio::fs::File::from_std(writer),
+            temp,
             digest: Context::new(&SHA1_FOR_LEGACY_USE_ONLY),
             written: 0,
             progress,
         };
-        Ok((Relayed { handle: Arc::new(reader), progress: watching }, temp, transfer))
+        Ok((Relayed { handle: Arc::new(reader), progress: watching }, transfer))
     }
 
-    async fn download(
-        &self,
-        first: Incoming,
-        first_index: usize,
-        temp: NamedTempFile,
-        mut transfer: Transfer,
-    ) {
+    async fn download(&self, first: Incoming, first_index: usize, mut transfer: Transfer) {
         let file = self.file;
         if tokio::time::timeout(DOWNLOAD_LIMIT, self.fetch(first, first_index, &mut transfer))
             .await
@@ -249,7 +242,7 @@ impl Job {
         {
             warn!("The download time limit has expired while fetching {file} from upstream.");
         }
-        let (written, digest) = transfer.finish();
+        let (written, digest, temp) = transfer.finish();
         let took = self.started.elapsed();
         if written != u64::from(file.size()) {
             debug!(
@@ -299,6 +292,7 @@ impl Job {
 }
 
 struct Transfer {
+    temp: NamedTempFile,
     writer: tokio::fs::File,
     digest: Context,
     written: u64,
@@ -338,6 +332,11 @@ impl Transfer {
         self.write(&mut batch, metrics).await
     }
 
+    /// 丢下写入端和进度发送端，让等进度的读者知道不会再有新数据。
+    fn finish(self) -> (u64, Context, NamedTempFile) {
+        (self.written, self.digest, self.temp)
+    }
+
     async fn write(&mut self, batch: &mut Vec<u8>, metrics: &Metrics) -> Result<(), Failure> {
         if batch.is_empty() {
             return Ok(());
@@ -351,10 +350,6 @@ impl Transfer {
         self.progress.send_replace(self.written);
         batch.clear();
         Ok(())
-    }
-
-    fn finish(self) -> (u64, Context) {
-        (self.written, self.digest)
     }
 }
 
