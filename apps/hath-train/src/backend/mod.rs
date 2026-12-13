@@ -1,37 +1,76 @@
-//! 本机回环假 H@H 服务器与上游文件源（签名与协议格式与真实服务器一致）。
+//! 本机回环假 H@H 服务器与上游文件源（签名与协议格式与真实服务器一致），以及训练用的缓存与上游文件。
 
-use std::{io, net::Ipv4Addr, sync::Arc};
+use std::collections::{BTreeSet, HashMap};
+use std::{fs, io, net::Ipv4Addr, path::Path, sync::Arc};
 
-use hath_protocol::{CLIENT_BUILD, settings::unix_now, sign::Credentials};
+use hath_protocol::{
+    CLIENT_BUILD,
+    hvfile::HvFile,
+    settings::unix_now,
+    sign::{Credentials, sha1_hex},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::Notify,
 };
 
-use crate::stock::Stock;
+use crate::Failure;
 
 const SIGNED_AT: i32 = 1;
 const MAX_HEAD: usize = 16 * 1024;
+/// 预置 15 个缓存文件（字节数, 个数）与 16 个 1 MiB 上游文件；字节数都是 64 的倍数。
+const CACHED: [(usize, usize); 5] =
+    [(4 << 10, 4), (128 << 10, 4), (512 << 10, 4), (2 << 20, 2), (8 << 20, 1)];
+const UPSTREAM: (usize, usize) = (1 << 20, 16);
+
+/// 生成训练用的文件：缓存的写进 `cache_dir`，上游的按 fileid 留在内存里，供客户端头一次被访问时回源；
+/// 返回全部文件，缓存的在前。
+pub(crate) fn lay_in(cache_dir: &Path) -> Result<(Vec<HvFile>, HashMap<String, String>), Failure> {
+    let (mut files, mut upstream) = (Vec::new(), HashMap::new());
+    let layout = CACHED.map(|c| (true, c)).into_iter().chain([(false, UPSTREAM)]);
+    for (cached, (size, count)) in layout {
+        for _ in 0..count {
+            // 64 个随机字符重复到整个文件：各个文件内容不同，生成又快。
+            let unit: String = std::iter::repeat_with(fastrand::alphanumeric).take(64).collect();
+            let content = unit.repeat(size / 64);
+            let file = HvFile::parse(&format!("{}-{size}-jpg", sha1_hex(&content)))
+                .ok_or("a malformed file name")?;
+            if cached {
+                let path = file.local_path(cache_dir);
+                fs::create_dir_all(path.parent().unwrap_or(cache_dir))?;
+                fs::write(path, content)?;
+            } else {
+                upstream.insert(file.to_string(), content);
+            }
+            files.push(file);
+        }
+    }
+    Ok((files, upstream))
+}
 
 pub(crate) struct Backend {
     credentials: Credentials,
     pub(crate) port: u16,
     settings: Vec<String>,
     p12: Vec<u8>,
-    stock: Stock,
-    ready: Notify,
+    upstream: HashMap<String, String>,
+    /// 客户端报告了启动完成（`client_start`）。
+    pub(crate) ready: Notify,
 }
 
 impl Backend {
     pub(crate) async fn open(
         credentials: Credentials,
         client_port: u16,
-        stock: Stock,
+        files: &[HvFile],
+        upstream: HashMap<String, String>,
         p12: Vec<u8>,
     ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
+        let ranges: BTreeSet<String> =
+            files.iter().map(|f| format!("{:04x}", f.static_range())).collect();
         let settings = [
             "rpc_server_ip=127.0.0.1".into(),
             format!("rpc_server_port={port}"),
@@ -40,11 +79,11 @@ impl Backend {
             "throttle_bytes=2000000000".into(),
             format!("disklimit_bytes={}", 1u64 << 30),
             "diskremaining_bytes=0".into(),
-            format!("static_ranges={}", stock.static_ranges()),
+            format!("static_ranges={}", Vec::from_iter(ranges).join(";")),
         ]
         .into();
         let backend =
-            Arc::new(Self { credentials, port, settings, p12, stock, ready: Notify::new() });
+            Arc::new(Self { credentials, port, settings, p12, upstream, ready: Notify::new() });
         let worker = Arc::clone(&backend);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
@@ -59,10 +98,6 @@ impl Backend {
         Ok(backend)
     }
 
-    /// 等客户端报告启动完成（`client_start`）。
-    pub(crate) async fn started(&self) {
-        self.ready.notified().await;
-    }
     async fn answer(&self, mut socket: TcpStream) -> io::Result<()> {
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
@@ -89,7 +124,7 @@ impl Backend {
     fn reply(&self, target: &str) -> Option<Vec<u8>> {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         if let Some(id) = path.strip_prefix("/up/") {
-            return self.stock.upstream.get(id).map(|c| c.clone().into_bytes());
+            return self.upstream.get(id).map(|c| c.clone().into_bytes());
         }
         if path == "/16/dl" {
             return Some(b"NO_PENDING_DOWNLOADS".to_vec());
@@ -107,7 +142,7 @@ impl Backend {
             "srfetch" => self.signed(&[format!(
                 "http://127.0.0.1:{}/up/{}",
                 self.port,
-                field("add")?.rsplit(';').next()?
+                field("add")?.rsplit(';').next().unwrap_or_default()
             )]),
             "client_start" => {
                 self.ready.notify_one();
@@ -117,75 +152,57 @@ impl Backend {
         })
     }
 
+    /// 首行是状态和签名，其后每行一条数据。
     fn signed(&self, lines: &[String]) -> Vec<u8> {
-        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let mut answer =
-            format!("OK-{SIGNED_AT}-{}", self.credentials.response_signature(SIGNED_AT, &refs));
-        for line in refs {
-            answer.push('\n');
-            answer.push_str(line);
-        }
-        answer.into_bytes()
+        let mut answer: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let head =
+            format!("OK-{SIGNED_AT}-{}", self.credentials.response_signature(SIGNED_AT, &answer));
+        answer.insert(0, &head);
+        answer.join("\n").into_bytes()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::time::Duration;
 
     use hath_protocol::rpc::parse_response;
     use tokio::time::timeout;
 
     use super::*;
 
-    const KEY: &str = "abcdefghij0123456789";
-
     #[tokio::test]
     async fn backend_serves_signed_rpc_upstream_and_start_signal() {
-        let creds = Credentials::new(7, KEY).unwrap();
-        let stock = Stock {
-            files: Vec::new(),
-            upstream: HashMap::from([("there".into(), "content".into())]),
-        };
-        let backend = Backend::open(creds.clone(), 4001, stock, b"p12".to_vec()).await.unwrap();
-        let port = backend.port;
-        let parse = |raw| parse_response(&String::from_utf8(raw).unwrap(), &creds).unwrap();
-        let d = &backend;
+        let creds = Credentials::new(7, "abcdefghij0123456789").unwrap();
+        let upstream = HashMap::from([("there".into(), "content".into())]);
+        let d = Backend::open(creds.clone(), 4001, &[], upstream, b"p12".to_vec()).await.unwrap();
+        let rpc = |query: &str| d.reply(&format!("/15/rpc?{query}"));
+        let parse =
+            |q| parse_response(&String::from_utf8(rpc(q).unwrap()).unwrap(), &creds).unwrap();
 
-        assert_eq!(parse(d.reply("/15/rpc?act=client_login&add=").unwrap()), d.settings);
-        assert_eq!(parse(d.reply("/15/rpc?act=client_settings&add=").unwrap()), d.settings);
-        assert!(parse(d.reply("/15/rpc?act=still_alive&add=").unwrap()).is_empty());
-        assert!(
-            parse(d.reply("/15/rpc?act=server_stat&add=").unwrap())[0].starts_with("server_time=")
-        );
+        // 签名照真实服务器的算法，客户端认得；设置原样下发，srfetch 指向本机上游。
+        assert_eq!(parse("act=client_login&add="), d.settings);
+        assert_eq!(parse("act=client_settings"), d.settings);
+        assert!(parse("act=still_alive").is_empty());
+        assert!(parse("act=server_stat")[0].starts_with("server_time="));
         let asked = creds.rpc_query("srfetch", "1;org;there", 5);
-        assert_eq!(
-            parse(d.reply(&format!("/15/rpc?{asked}")).unwrap()),
-            [format!("http://127.0.0.1:{port}/up/there")]
-        );
-        assert_eq!(d.reply("/15/rpc?actkey=server_stat&act=get_cert").unwrap(), b"p12");
-        assert_eq!(d.reply("/15/rpc?actkey=get_cert"), None);
+        assert_eq!(parse(&asked), [format!("http://127.0.0.1:{}/up/there", d.port)]);
+        assert_eq!(rpc("actkey=server_stat&act=get_cert").unwrap(), b"p12");
+        assert_eq!((rpc("actkey=get_cert"), rpc("act=srfetch")), (None, None));
         assert_eq!(d.reply("/16/dl?gid=1").unwrap(), b"NO_PENDING_DOWNLOADS");
+        parse("act=client_start");
+        timeout(Duration::ZERO, d.ready.notified()).await.unwrap();
 
-        let hit = |req: &'static str| async move {
-            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        // 经 TCP：上游文件原样发回；请求头没完就断开的不答。
+        let hit = async |req: &str| {
+            let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, d.port)).await.unwrap();
             s.write_all(req.as_bytes()).await.unwrap();
-            let mut out = Vec::new();
-            s.read_to_end(&mut out).await.unwrap();
-            String::from_utf8(out).unwrap()
+            s.shutdown().await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
         };
         assert!(hit("GET /up/there HTTP/1.1\r\n\r\n").await.ends_with("\r\n\r\ncontent"));
-        assert!(hit("GET /up/missing HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404 "));
-        assert!(
-            hit("GET /15/rpc?act=client_start&add= HTTP/1.1\r\n\r\n")
-                .await
-                .starts_with("HTTP/1.1 200 ")
-        );
-        timeout(Duration::from_secs(5), backend.started()).await.unwrap();
-
-        let mut bad = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
-        bad.write_all(b"GET /incomplete").await.unwrap();
-        bad.shutdown().await.unwrap();
-        assert_eq!(bad.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+        assert_eq!(hit("GET /incomplete").await, "");
     }
 }

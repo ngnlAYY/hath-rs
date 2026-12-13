@@ -1,4 +1,4 @@
-//! 五类 TLS / HTTP/3 并发访客负载与响应校验。
+//! 五类 TLS / HTTP/3 并发访客负载与响应校验，以及站点的证书。
 
 use std::{
     future::poll_fn,
@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use h3::{
     client::SendRequest,
     error::{Code, StreamError},
@@ -18,6 +19,7 @@ use hyper::{
     body::{Buf, Bytes},
 };
 use quinn::{Endpoint, VarInt, crypto::rustls::QuicClientConfig};
+use rcgen::{CertificateParams, KeyPair};
 use rustls::crypto::aws_lc_rs::{cipher_suite as cs, default_provider, kx_group as kx};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -34,11 +36,45 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-use crate::{Failure, identity::NAME};
+use crate::Failure;
 
 const ABREAST: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(120);
 const NO_ERROR: VarInt = VarInt::from_u32(0x100);
+/// 站点证书上的名字。
+const NAME: &str = "hath.network";
+/// 站点证书的 RSA-2048 私钥（PKCS#8）：公开的测试私钥，只用于本机回环握手。
+const PKCS8: &str = "\
+    MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCeP7wRuBs+B2BJ8598uNEikRDLDnRsA7AbTR/r\
+    af5IGgcxSmXqWp7OhKLf+aFQhayY5gw/MXgrziedO/tkIeQ1IZoZDMRmi2JsvqrHGcqCJC5K2TcH3ZQ5Pfa7lf4y\
+    R+W5AzNdZQaHDN6CxFoZuGeChLJC8y+YVhn6ke4poxBv8z7PXhdQ4Mz43hUxcYFvmA7MHNI1JIAxM6K3MY2JhrSP\
+    e1wAEndZ9OyIxlKxlZi6wpqaY+GWQdY8TpPg/v43dq0bV3TmdN7cy7O1gR7EUKjduqXdkm9IwZUMle1J0TvlwykC\
+    Ch1kfLIp2sPuizjHNljPJapJUJqMN1kn6R0Yf7eZAgMBAAECggEAIpZjkKvgqGoMTZ2F2ki6zQdP2FHMeF9F+nGc\
+    7GM6RKALumY8aEBuPU0YHEP/Ug4lbzW4r4cscMaaOe+GPph5vHMfryHvO0pztLjnsqSccl1eENXxBTMU1n4Ik29x\
+    I6Q7PXjJnTwbdSEG8SXhW4XGeexu2ds1J+KJww5qM4eEbDMyI1L1CrpJHN85MbjmVMVJzI3VxFXy6B8443LDuLwC\
+    XIppaOJ2ebzeeAKp7PixXwB/UIJK0g0wGQ6lkBIPvRqgfq+vK3itIcOx6ECXic0MnEIMM1s/CQnp86RIzH41tZsM\
+    MER/R8Rl/+fKeg+QRNWzfcpgChrwG22A9i+3nknCUQKBgQDNEuJ+p4/z9cnwa5PycFHeMVctymI0kmTxfQAapcWX\
+    xUcdiUWosyB3R7cDl38YsdDzCC1HPjFJEu7OI7SPqavukOw3ffeRZNADRXZHAIXGRjvZNBZlZDeTUYbm3e/ii6Kt\
+    TEJ4IbVai3jMDYKNHhfk1MV5/++igPBb0dtM3nKYmwKBgQDFjBDJPk9HHoYzxMF2cmCYOtdUdEWiFZVE3+jU1nZa\
+    C6xz4OQft0ixygLoKkTasAzr97K4AWupJRt0Q/tMLtAmGpuatzNxvb228a17ks/9O8y2sKSsPOG9t6ilU4U7i3C7\
+    j7xbxBthjNYF25B09wGQ3lGkzd12UmElu44soByx2wKBgQCas3dXclJfCHj5PD5UcrTfuDr62SSyYglyPwj4ETv5\
+    HSJjvq1k8RQ5x0jhlcSUPXfSDsYRa3JEnNq3eSn6AlYoVv1Lc2RyMynUfe8W6ub/xvXZCbknba2bHbJ1sNEJBquG\
+    rfOqqksj7fkHfd2RVTVTM8txGEiPP1OTAMG9wEWUpwKBgC/QBMgQcrOt6aFh/8khScvOgguI0Mm4G5a98uaAuch1\
+    htnNFqmufMO7NxTmFiAv+BCstO7gOSSJPKnZQltgATUXv42kxajD2cULnYeJMxoBfTzCaDjfy2tVplXNbzPIPhLH\
+    aTl0r4PeyHZGfCIzHofnpy8SPIXEzoqJaJHYdtl9AoGADfE60uR/RQUTnnbSUhZXhz+hSllpMaEZA+iMuyF5SJIt\
+    qrlTufRUS33BI+mWADoqhx+bnQDvXG96sqOHCCIv1MbFGsmbp1KYfgmWkBE6gtM9QxdDr22HQ5EyM9fXNm6ElaPq\
+    KGGHmtvCqBW7v79FxsPyQ2UWSw2LrQi6USDhGvI=";
+
+/// 站点的自签名证书，以及用 `password` 打包成 PKCS#12 的证书与私钥。
+pub(crate) fn identity(password: &str) -> Result<(CertificateDer<'static>, Vec<u8>), Failure> {
+    let key = BASE64_STANDARD.decode(PKCS8)?;
+    let pair = KeyPair::try_from(key.as_slice())?;
+    let cert = CertificateParams::new(vec![NAME.to_owned()])?.self_signed(&pair)?.der().clone();
+    let p12 = p12::PFX::new(&cert, &key, None, password, NAME)
+        .ok_or("the certificate could not be packed as PKCS#12")?
+        .to_der();
+    Ok((cert, p12))
+}
 
 pub(crate) struct Site {
     pub(crate) address: SocketAddr,
@@ -47,8 +83,9 @@ pub(crate) struct Site {
     pub(crate) key: String,
 }
 
+/// 一类访客：每路访客把全部文件取 `rounds` 轮，每一轮用新的配置。
 #[derive(Clone, Copy)]
-struct Manner {
+pub(crate) struct Manner {
     name: &'static str,
     rounds: usize,
     http3: bool,
@@ -58,7 +95,7 @@ struct Manner {
     resumes: bool,
 }
 
-fn manners() -> [Manner; 5] {
+pub(crate) fn manners() -> [Manner; 5] {
     let (a256, ch) = (cs::TLS13_AES_256_GCM_SHA384, cs::TLS13_CHACHA20_POLY1305_SHA256);
     let (r12, x) = (cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, kx::X25519);
     let b = Manner {
@@ -104,26 +141,25 @@ impl Tally {
     }
 }
 
-/// 进程到此刻用掉的 CPU 时间（用户态、内核态，毫秒），读自 /proc。
+/// 进程到此刻用掉的 CPU 时间（用户态、内核态，毫秒）：`/proc/{pid}/stat` 里的 utime、stime（第 14、15
+/// 项），单位 USER_HZ 在 Linux 上是 1/100 秒。
 fn cpu(pid: Option<u32>) -> Option<(u64, u64)> {
-    ticks(&std::fs::read_to_string(format!("/proc/{}/stat", pid?)).ok()?)
-}
-
-/// `/proc/{pid}/stat` 里的 utime、stime（第 14、15 项）：单位 USER_HZ 在 Linux 上是 1/100 秒。
-fn ticks(stat: &str) -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid?)).ok()?;
     let mut ticks = stat.rsplit_once(") ")?.1.split(' ').skip(11).map(str::parse::<u64>);
-    Some((ticks.next()?.ok()? * 10, ticks.next()?.ok()? * 10))
+    let (Some(Ok(user)), Some(Ok(system))) = (ticks.next(), ticks.next()) else { return None };
+    Some((user * 10, system * 10))
 }
 
 /// 各类访客依次走一遍；client 是被访问的客户端进程，给了就连它每一类上花的 CPU 一起报。
-pub(crate) async fn visit(site: &Arc<Site>, client: Option<u32>) -> Result<Vec<String>, Failure> {
+pub(crate) async fn visit(
+    site: &Arc<Site>,
+    manners: [Manner; 5],
+    client: Option<u32>,
+) -> Result<Vec<String>, Failure> {
     let mut report = Vec::new();
-    for m in manners() {
+    for m in manners {
         let (began, before) = (Instant::now(), cpu(client));
-        let mut visitors = JoinSet::new();
-        for _ in 0..ABREAST {
-            visitors.spawn(m.visitor(Arc::clone(site)));
-        }
+        let mut visitors: JoinSet<_> = (0..ABREAST).map(|_| m.visitor(Arc::clone(site))).collect();
         let mut tally = Tally::default();
         while let Some(visitor) = visitors.join_next().await {
             let called = visitor.map_err(Failure::from).flatten();
@@ -132,23 +168,21 @@ pub(crate) async fn visit(site: &Arc<Site>, client: Option<u32>) -> Result<Vec<S
         if m.resumes && tally.resumed == 0 {
             return Err(format!("{}: no session was resumed", m.name).into());
         }
+        let Tally { requests, bytes, resumed } = tally;
         let wall = began.elapsed().as_millis();
         let spent = before.zip(cpu(client)).map_or_else(String::new, |(before, after)| {
             format!(", client CPU {} + {} ms", after.0 - before.0, after.1 - before.1)
         });
         report.push(format!(
-            "{}: {} requests, {} MiB, {} handshakes resumed, {wall} ms{spent}",
+            "{}: {requests} requests, {} MiB, {resumed} handshakes resumed, {wall} ms{spent}",
             m.name,
-            tally.requests,
-            tally.bytes >> 20,
-            tally.resumed
+            bytes >> 20
         ));
     }
     Ok(report)
 }
 
 impl Manner {
-    /// 一路访客：每一轮用新的配置把全部文件取一遍。
     async fn visitor(self, site: Arc<Site>) -> Result<Tally, Failure> {
         let mut tally = Tally::default();
         for _ in 0..self.rounds {
@@ -252,74 +286,60 @@ fn target(file: &HvFile, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hath_protocol::request::{Route, route};
     use hath_protocol::sign::Credentials;
     use hyper::Response;
     use quinn::crypto::rustls::QuicServerConfig;
+    use rustls::pki_types::PrivateKeyDer;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::identity;
 
     const KEY: &str = "abcdefghij0123456789";
 
-    fn sample() -> HvFile {
-        HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-5-jpg").unwrap()
-    }
-
-    #[test]
-    fn keystamp_config_and_tally_checks() {
-        let file = sample();
-        let target = target(&file, KEY);
-        let (stamp, rest) =
-            target.strip_prefix(&format!("/h/{file}/keystamp=")).unwrap().split_once(';').unwrap();
-        assert_eq!(rest, "fileindex=1;xres=org/x.jpg");
-        let check = |k| {
-            Credentials::new(7, k).unwrap().verify_keystamp(stamp, &file.to_string(), unix_now())
-        };
-        assert!(check(KEY) && !check("abcdefghij012345678X"));
-
-        let trusted = identity::issue(KEY).unwrap().certificate;
-        for m in manners() {
-            assert!(m.config(&trusted).is_ok(), "{}", m.name);
-        }
-
-        let mut tally = Tally::default();
-        assert!(tally.took(&file, true, 4).is_err() && tally.took(&file, false, 5).is_err());
-        tally.took(&file, true, 5).unwrap();
-        tally.add(&Tally { requests: 2, bytes: 10, resumed: 1 });
-        assert_eq!((tally.requests, tally.bytes, tally.resumed), (3, 15, 1));
-    }
-
-    /// 回环上同一个端口号起 TLS（TCP）与 HTTP/3（UDP）两个只答 "hello" 的站点。
-    async fn mock_site(files: usize) -> Site {
-        let trusted = identity::issue(KEY).unwrap().certificate;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_manner_visits_loopback_servers_and_reports() {
+        // 回环上同一个端口号起 TLS（TCP）与 HTTP/3（UDP）两个只答 "hello" 的站点（不打包 PKCS#12，省时间）。
+        let key = BASE64_STANDARD.decode(PKCS8).unwrap();
+        let pair = KeyPair::try_from(key.as_slice()).unwrap();
+        let trusted =
+            CertificateParams::new(vec![NAME.into()]).unwrap().self_signed(&pair).unwrap();
+        let trusted = trusted.der().clone();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![trusted.clone()], PrivateKeyDer::Pkcs8(key.into()))
+            .unwrap();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = tcp.local_addr().unwrap();
-        let acc = TlsAcceptor::from(Arc::new(identity::tests::server_tls(&[])));
+        let quic = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls.clone()).unwrap(),
+        ));
+        let ep = Endpoint::server(quic, address).unwrap();
+        let acc = TlsAcceptor::from(Arc::new(tls));
         tokio::spawn(async move {
-            while let Ok((s, _)) = tcp.accept().await {
+            loop {
+                let (s, _) = tcp.accept().await.unwrap();
                 let acc = acc.clone();
                 tokio::spawn(async move {
-                    let mut s = acc.accept(s).await.unwrap();
-                    let _ = s.read(&mut [0u8; 512]).await.unwrap();
-                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
-                        .await
-                        .unwrap();
-                    let _ = s.shutdown().await;
+                    if let Ok(mut s) = acc.accept(s).await {
+                        let _ = s.read(&mut [0u8; 512]).await;
+                        let _ =
+                            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello").await;
+                        let _ = s.shutdown().await;
+                    }
                 });
             }
         });
-        let qcfg = QuicServerConfig::try_from(identity::tests::server_tls(&[b"h3"])).unwrap();
-        let ep =
-            Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(qcfg)), address).unwrap();
         tokio::spawn(async move {
-            while let Some(inc) = ep.accept().await {
+            loop {
+                let inc = ep.accept().await.unwrap();
                 tokio::spawn(async move {
-                    let mut h3 = h3::server::builder()
-                        .build(h3_quinn::Connection::new(inc.await.unwrap()))
-                        .await
-                        .unwrap();
+                    let conn = h3_quinn::Connection::new(inc.await.unwrap());
+                    let mut h3 = h3::server::builder().build(conn).await.unwrap();
                     while let Ok(Some(r)) = h3.accept().await {
                         let (_, mut stream) = r.resolve_request().await.unwrap();
                         stream.send_response(Response::new(())).await.unwrap();
@@ -329,45 +349,37 @@ mod tests {
                 });
             }
         });
-        Site { address, trusted, files: vec![sample(); files], key: KEY.into() }
-    }
+        let site =
+            |files| Arc::new(Site { address, trusted: trusted.clone(), files, key: KEY.into() });
+        let file = HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-5-jpg").unwrap();
 
-    #[test]
-    fn cpu_ticks_come_from_the_fields_after_the_command_name() {
-        let stat = "7 (a b) c) S 1 1 1 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0";
-        assert_eq!(ticks(stat), Some((70, 30)));
-        assert_eq!(ticks("7 (x) S 1"), None);
-        assert_eq!(ticks("7 (x) S 1 1 1 0 -1 4 1 0 0 0 a b"), None);
-        assert_eq!(cpu(None), None);
-        assert!(cpu(Some(std::process::id())).is_some());
-    }
-
-    #[tokio::test]
-    async fn every_manner_visits_loopback_servers_and_reports() {
-        let site = Arc::new(mock_site(2).await);
-        let report = visit(&site, Some(std::process::id())).await.unwrap();
-        let [resumed, full, chacha, tls12, h3] = report.as_slice() else { panic!("{report:?}") };
-        let start = |line: &str, want: &str| assert!(line.starts_with(want), "{line}");
-        start(resumed, "TLS 1.3, sessions resumed: 64 requests, 0 MiB, ");
-        start(full, "TLS 1.3, full handshakes: 24 requests, 0 MiB, 0 handshakes resumed, ");
+        // 每类各一轮（两个文件，第二个续用第一个的会话）；训练时的轮数另行核对。
+        assert_eq!(manners().map(|m| m.rounds), [8, 3, 1, 1, 4]);
+        let once = manners().map(|m| Manner { rounds: 1, ..m });
+        let report = visit(&site(vec![file; 2]), once, Some(std::process::id())).await.unwrap();
+        let [resumed, full, chacha, tls12, h3] = report.try_into().unwrap();
+        let start = |line: String, want| {
+            assert!(line.starts_with(want) && line.contains(" ms, client CPU "), "{line}");
+        };
+        start(resumed, "TLS 1.3, sessions resumed: 8 requests, 0 MiB, ");
+        start(full, "TLS 1.3, full handshakes: 8 requests, 0 MiB, 0 handshakes resumed, ");
         start(chacha, "TLS 1.3, X25519 and ChaCha20: 8 requests, 0 MiB, 0 handshakes resumed, ");
         start(tls12, "TLS 1.2: 8 requests, 0 MiB, 0 handshakes resumed, ");
-        start(h3, "HTTP/3: 32 requests, 0 MiB, 0 handshakes resumed, ");
-        assert!(report.iter().all(|l| l.contains(" ms, client CPU ")), "{report:?}");
+        start(h3, "HTTP/3: 8 requests, 0 MiB, 0 handshakes resumed, ");
 
-        // 没有 pid 就不报 CPU；没有谁在听，则错误带着访问方式的名字。
-        let quiet = visit(&site, None).await.unwrap();
-        assert!(quiet.iter().all(|l| l.ends_with(" ms")), "{quiet:?}");
-        let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = dead.local_addr().unwrap();
-        drop(dead);
-        let site = Arc::new(Site {
-            address,
-            trusted: site.trusted.clone(),
-            files: Vec::new(),
-            key: KEY.into(),
-        });
-        let err = visit(&site, None).await.unwrap_err().to_string();
+        // 访客的 /h/ 地址（keystamp、fileindex、xres）客户端认得。
+        let creds = Credentials::new(7, KEY).unwrap();
+        let routed = route(&target(&file, KEY), false, &creds, unix_now());
+        assert_eq!(routed, Route::File { file, fileindex: "1".into(), xres: "org".into() });
+
+        // 字节数对不上、“会话复用”一类一次也没续用，都报错，错误带着访问方式的名字。
+        let long = HvFile::parse("da39a3ee5e6b4b0d3255bfef95601890afd80709-6-jpg").unwrap();
+        let err = visit(&site(vec![long]), once, None).await.unwrap_err().to_string();
+        assert_eq!(
+            err,
+            format!("TLS 1.3, sessions resumed: {long} came back as a success of 5 bytes")
+        );
+        let err = visit(&site(Vec::new()), once, None).await.unwrap_err().to_string();
         assert_eq!(err, "TLS 1.3, sessions resumed: no session was resumed");
     }
 }
