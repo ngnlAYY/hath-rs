@@ -83,7 +83,8 @@ async fn drill(client: &Path, home: &Path) -> Result<(), Failure> {
         s = timeout(TIMEOUT, backend.started()) => { s.map_err(|_| "client start timed out")?; }
         g = child.wait() => return Err(format!("client exited early: {}", g?).into()),
     }
-    let visits = visitor::visit(&site).await?;
+    let mut visits = visitor::visit(&site, child.id()).await?;
+    visits.extend(child.id().and_then(peak_memory));
     stop(&child)?;
     let status = timeout(TIMEOUT, child.wait()).await.map_err(|_| "client stop timed out")??;
     if !status.success() {
@@ -91,6 +92,12 @@ async fn drill(client: &Path, home: &Path) -> Result<(), Failure> {
     }
     visits.iter().for_each(|line| println!("hath-train: {line}"));
     Ok(())
+}
+
+fn peak_memory(pid: u32) -> Option<String> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"))?;
+    Some(format!("client peak memory: {}", peak.trim()))
 }
 
 #[cfg(unix)]

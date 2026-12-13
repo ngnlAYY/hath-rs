@@ -4,7 +4,7 @@ use std::{
     future::poll_fn,
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use h3::{
@@ -104,9 +104,18 @@ impl Tally {
     }
 }
 
-pub(crate) async fn visit(site: &Arc<Site>) -> Result<Vec<String>, Failure> {
+/// 进程到此刻用掉的 CPU 时间（用户态、内核态，毫秒），读自 /proc：那里的单位 USER_HZ 在 Linux 上是 1/100 秒。
+fn cpu(pid: Option<u32>) -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid?)).ok()?;
+    let mut ticks = stat.rsplit_once(") ")?.1.split(' ').skip(11).map(str::parse::<u64>);
+    Some((ticks.next()?.ok()? * 10, ticks.next()?.ok()? * 10))
+}
+
+/// 各类访客依次走一遍；client 是被访问的客户端进程，给了就连它每一类上花的 CPU 一起报。
+pub(crate) async fn visit(site: &Arc<Site>, client: Option<u32>) -> Result<Vec<String>, Failure> {
     let mut report = Vec::new();
     for m in manners() {
+        let (began, before) = (Instant::now(), cpu(client));
         let mut visitors = JoinSet::new();
         for _ in 0..ABREAST {
             let site = Arc::clone(site);
@@ -126,8 +135,12 @@ pub(crate) async fn visit(site: &Arc<Site>) -> Result<Vec<String>, Failure> {
         if m.resumes && tally.resumed == 0 {
             return Err(format!("{}: no session was resumed", m.name).into());
         }
+        let wall = began.elapsed().as_millis();
+        let spent = before.zip(cpu(client)).map_or_else(String::new, |(before, after)| {
+            format!(", client CPU {} + {} ms", after.0 - before.0, after.1 - before.1)
+        });
         report.push(format!(
-            "{}: {} requests, {} MiB, {} handshakes resumed",
+            "{}: {} requests, {} MiB, {} handshakes resumed, {wall} ms{spent}",
             m.name,
             tally.requests,
             tally.bytes >> 20,
@@ -338,10 +351,11 @@ mod tests {
         let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let dead_addr = dead.local_addr().unwrap();
         drop(dead);
-        let err = visit(&Arc::new(Site { address: dead_addr, trusted, files, key: KEY.into() }))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err =
+            visit(&Arc::new(Site { address: dead_addr, trusted, files, key: KEY.into() }), None)
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(err.starts_with("TLS 1.3, sessions resumed:"), "{err}");
     }
 }
