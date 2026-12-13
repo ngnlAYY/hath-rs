@@ -97,6 +97,10 @@ impl hyper::body::Body for Accounted {
 
 impl Drop for Accounted {
     fn drop(&mut self) {
+        // 连接拿够了长度就不再来取、直接放掉正文：最后那一块不是没人收，之后不该再算停滞
+        if let Body::Stream(_, session) = &self.body {
+            session.wait(false);
+        }
         self.metrics.response_finished(self.sent, self.since.elapsed());
     }
 }
@@ -196,6 +200,13 @@ pub(super) mod tests {
         let (taken, stalled_at) = tokio::join!(taking, stalled(&session, start));
         assert!(taken.is_some());
         assert_eq!(stalled_at, Duration::from_secs(7) + STALL_TIMEOUT);
+
+        // HTTP/1 的连接拿够了长度就放掉正文，不会再来取：之后慢慢往外写不算停滞
+        let session = Arc::new(Session::default());
+        let mut body = endless(Vec::new(), &session);
+        assert!(body.next().await.is_some());
+        drop(body);
+        assert!(timeout(STALL_TIMEOUT * 2, session.stalled()).await.is_err());
 
         // 限速下排不上也一样：从开始等算起
         let session = Arc::new(Session::default());

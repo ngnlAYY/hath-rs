@@ -178,7 +178,7 @@ struct FloodControl {
 struct FloodEntry {
     count: u32,
     last_connect: Instant,
-    blocked_until: Instant,
+    blocked_until: Option<Instant>,
 }
 
 impl FloodControl {
@@ -187,9 +187,9 @@ impl FloodControl {
             self.last_sweep = Some(now);
             self.entries.retain(|_, entry| now.duration_since(entry.last_connect) < FLOOD_BLOCK);
         }
-        let fresh = FloodEntry { count: 0, last_connect: now, blocked_until: now };
+        let fresh = FloodEntry { count: 0, last_connect: now, blocked_until: None };
         let entry = self.entries.entry(ip).or_insert(fresh);
-        if now < entry.blocked_until {
+        if entry.blocked_until.is_some_and(|until| now < until) {
             return false;
         }
         let forgiven =
@@ -198,14 +198,16 @@ impl FloodControl {
         entry.last_connect = now;
         if entry.count > FLOOD_LIMIT {
             warn!("Flood control activated for {ip} (blocking for 60 seconds)");
-            entry.blocked_until = now + FLOOD_BLOCK;
+            entry.blocked_until = Some(now + FLOOD_BLOCK);
             return false;
         }
         true
     }
 
     fn blocks(&self, ip: IpAddr, now: Instant) -> bool {
-        self.entries.get(&ip).is_some_and(|entry| now < entry.blocked_until)
+        self.entries
+            .get(&ip)
+            .is_some_and(|entry| entry.blocked_until.is_some_and(|until| now < until))
     }
 }
 
@@ -309,5 +311,10 @@ mod tests {
         assert_eq!(gate.flood.lock().entries.len(), 2);
         assert!(!gate.shuts_out(visitor, &settings, later(60)));
         assert!(gate.admit(visitor, &settings, later(60)).is_ok());
+        // 先取了时刻、后拿到锁的那一个：比表项还早的时刻不在封锁期里
+        let late = stranger("203.0.113.11");
+        assert!(gate.admit(late, &settings, later(61)).is_ok());
+        assert!(gate.admit(late, &settings, later(60)).is_ok());
+        assert!(!gate.shuts_out(late, &settings, later(60)));
     }
 }

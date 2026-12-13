@@ -89,15 +89,12 @@ fi
 
 [tasks.cross-test]
 description = "交叉编译测试并经 QEMU 运行：mise run cross-test <目标三元组>"
-# QEMU 用户态模拟下 getsockopt(SO_BINDTODEVICE) 返回 EINVAL，跳过依赖回读绑定网卡的四项测试。
+# QEMU 用户态模拟下 getsockopt(SO_BINDTODEVICE) 返回 EINVAL，跳过回读绑定网卡的那一项测试。
 usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
 run = [
     'rustup target add "$usage_target"',
     '''
 CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static" cargo test --locked --workspace --target "$usage_target" -- \
-    --skip fetch::dial::tests::the_connection_is_tied_to_the_interface_it_was_given \
-    --skip nat::origin::tests::sockets_leave_from_the_address_and_the_interface_they_were_given \
-    --skip nat::shared_port::tests::everything_is_tied_to_the_interface_it_was_given \
-    --skip bootstrap::listener::tests::an_interface_ties_both_ports_and_what_is_let_in_down_to_it
+    --skip bootstrap::listener::tests::the_sockets_carry_the_dscp_mark_and_stay_on_the_address_and_interface
 ''',
 ]

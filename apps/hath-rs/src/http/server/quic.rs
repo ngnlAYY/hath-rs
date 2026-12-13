@@ -189,7 +189,10 @@ async fn send(
 ) -> Result<(), StreamError> {
     let (mut head, mut body) = response::respond(shared, peer, session, request).await.into_parts();
     head.headers.extend(shared.date_header().map(|date| (DATE, date)));
+    // 响应头也可能发不出去（对端不给流控额度）：和等对端收正文一样算停滞
+    session.wait(true);
     stream.send_response(Response::from_parts(head, ())).await?;
+    session.wait(false);
     while let Some(data) = body.next().await {
         stream.send_data(data).await?;
     }

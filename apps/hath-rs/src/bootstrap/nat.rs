@@ -227,7 +227,8 @@ mod tests {
             local_address: Ipv4Addr::LOCALHOST,
             stun_servers: stun,
             keepalive_host: keepalive.to_string(),
-            keepalive_interval: Duration::from_millis(1),
+            // 复查公网地址要在下一拍之前做完：留够在模拟器里跑两趟 STUN 的时间
+            keepalive_interval: Duration::from_millis(200),
             ..HoleConfig::default()
         };
         let missing = Path::new("/no/such/notify-command");

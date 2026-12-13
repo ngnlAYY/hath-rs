@@ -9,12 +9,15 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use hath_protocol::settings::Settings;
+use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use super::{Cache, LRU_SLOTS, Tally};
 
 const MAGIC: &[u8; 16] = b"hath-rs cache 1\n";
 const DIGEST_LENGTH: usize = 20;
+/// 存盘一次只让一个来：定时的那次没写完、退出时的那次又开始，两边会互相截断同一个临时文件。
+static SAVING: Mutex<()> = Mutex::new(());
 /// 每个 static range 一条：range、文件数、字节数、最旧修改时间的秒数和纳秒数。
 const RECORD_LENGTH: usize = 2 + 8 + 8 + 8 + 4;
 
@@ -40,6 +43,7 @@ impl Cache {
 
     /// 把当前缓存清单及未清点目录的旧清单存进 state_file；先写临时文件并落盘再改名，防止中途断电损坏旧清单。
     pub(crate) fn save(&self, state_file: &Path) -> io::Result<()> {
+        let _saving = SAVING.lock();
         let partial = state_file.with_extension("part");
         let mut file = File::create(&partial)?;
         let mut bytes = MAGIC.to_vec();
