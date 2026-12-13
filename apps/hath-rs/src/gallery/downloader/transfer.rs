@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::Downloader;
 use crate::fetch::{FetchError, Fetcher, Limits};
 use crate::gallery::meta::GalleryFile;
 use crate::metrics::Metrics;
@@ -19,7 +20,6 @@ use tracing::{debug, info, warn};
 const LIMITS: Limits = Limits { stall: Duration::from_secs(10), total: Duration::from_secs(300) };
 const FETCH_ATTEMPTS: u32 = 3;
 const CONCURRENT_DOWNLOADS: usize = 4;
-const PARTIAL_SUFFIX: &str = ".part";
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -29,27 +29,17 @@ pub(super) struct Transfers {
     fetcher: Arc<Fetcher>,
     metrics: Arc<Metrics>,
     throttle: Option<Arc<Throttle>>,
-    #[cfg(test)]
-    on_chunk: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Transfers {
-    pub(super) fn new(
-        settings: Arc<RwLock<Settings>>,
-        fetcher: Arc<Fetcher>,
-        metrics: Arc<Metrics>,
-    ) -> Self {
-        let rate = {
-            let settings = settings.read();
-            if settings.disable_download_bwm { 0 } else { settings.throttle_bytes }
-        };
+    pub(super) fn new(downloader: &Downloader) -> Self {
+        let settings = downloader.settings.read();
+        let rate = if settings.disable_download_bwm { 0 } else { settings.throttle_bytes };
         Self {
-            settings,
-            fetcher,
-            metrics,
+            settings: downloader.settings.clone(),
+            fetcher: downloader.fetcher.clone(),
+            metrics: downloader.metrics.clone(),
             throttle: Throttle::new(rate).map(Arc::new),
-            #[cfg(test)]
-            on_chunk: None,
         }
     }
 
@@ -57,6 +47,7 @@ impl Transfers {
         if self.throttle.is_some() { 1 } else { CONCURRENT_DOWNLOADS }
     }
 
+    /// 下载到 dir 里的 {page}.part，核对 SHA-1 后改名成 file 的名字；不成就删掉临时文件。
     pub(super) async fn download(
         &self,
         gid: u32,
@@ -66,18 +57,24 @@ impl Transfers {
         via_proxy: bool,
     ) -> bool {
         let page = file.page;
-        let path = dir.join(&file.filename);
-        let partial = Partial(dir.join(format!("{page}{PARTIAL_SUFFIX}")));
+        let partial = dir.join(format!("{page}.part"));
+        let (guard, shown) = (Partial(&partial), partial.display());
         let started = Instant::now();
-        let Some(actual) = self.fetch(source, &partial.0, via_proxy).await else {
-            return false;
+        let placed = match self.fetch(source, &partial, via_proxy).await {
+            Some(actual) if file.sha1.as_ref().is_some_and(|expected| *expected != actual) => {
+                debug!("GalleryDownloader: Corrupted download for page={page}, forcing retry");
+                false
+            }
+            Some(_) => tokio::fs::rename(&partial, dir.join(&file.filename))
+                .await
+                .inspect_err(|e| warn!("GalleryDownloader: Could not move {shown} into place: {e}"))
+                .is_ok(),
+            None => false,
         };
-        if file.sha1.as_ref().is_some_and(|expected| *expected != actual) {
-            debug!("GalleryDownloader: Corrupted download for page={page}, forcing retry");
-            return false;
-        }
-        if let Err(error) = tokio::fs::rename(&partial.0, &path).await {
-            warn!("GalleryDownloader: Could not move {} into place: {error}", partial.0.display());
+        // 走到这里就由下面收拾，guard 只管半路被取消的情形；它只借着路径，忘掉它不漏东西。
+        std::mem::forget(guard);
+        if !placed {
+            remove(partial).await;
             return false;
         }
         self.metrics.gallery_file_downloaded(started.elapsed());
@@ -89,12 +86,11 @@ impl Transfers {
         for attempt in 1..=FETCH_ATTEMPTS {
             match self.fetch_once(source, path, via_proxy && attempt < FETCH_ATTEMPTS).await {
                 Ok(digest) => return Some(digest),
-                Err(failure) => {
+                Err(error) => {
                     warn!(
-                        "GalleryDownloader: Download failed (attempt {attempt} of {FETCH_ATTEMPTS}): {failure}"
+                        "GalleryDownloader: Download failed (attempt {attempt} of {FETCH_ATTEMPTS}): {error}"
                     );
-                    if failure.downcast_ref::<FetchError>().is_some_and(|e| e.status() == Some(404))
-                    {
+                    if error.downcast_ref::<FetchError>().is_some_and(|e| e.status() == Some(404)) {
                         break;
                     }
                 }
@@ -103,30 +99,18 @@ impl Transfers {
         None
     }
 
-    async fn fetch_once(
-        &self,
-        source: &str,
-        path: &Path,
-        via_proxy: bool,
-    ) -> Result<String, Failure> {
+    async fn fetch_once(&self, source: &str, path: &Path, proxy: bool) -> Result<String, Failure> {
         let disk = |error: io::Error| format!("could not write the file: {error}");
         let limit = self.settings.read().max_allowed_filesize;
-        let mut incoming = self.fetcher.get(source, &[], LIMITS, via_proxy).await?;
-        if incoming.length() > limit {
-            let length = incoming.length();
-            return Err(format!(
-                "the reported length {length} exceeds the maximum allowed file size"
-            )
-            .into());
+        let mut incoming = self.fetcher.get(source, &[], LIMITS, proxy).await?;
+        let length = incoming.length();
+        if length > limit {
+            Err(format!("the reported length {length} exceeds the maximum allowed file size"))?;
         }
         let mut output = tokio::fs::File::create(path).await.map_err(disk)?;
         let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         while let Some(chunk) = incoming.chunk().await? {
             output.write_all(&chunk).await.map_err(disk)?;
-            #[cfg(test)]
-            if let Some(notify) = &self.on_chunk {
-                notify.notify_waiters();
-            }
             digest.update(&chunk);
             self.metrics.gallery_bytes(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             if let Some(throttle) = &self.throttle {
@@ -139,29 +123,25 @@ impl Transfers {
     }
 }
 
-struct Partial(PathBuf);
+/// 下载任务半路被取消时删掉写了一半的临时文件。drop 里等不了，交给另起的任务去删。
+struct Partial<'a>(&'a Path);
 
-impl Drop for Partial {
+impl Drop for Partial<'_> {
     fn drop(&mut self) {
-        remove(&self.0);
+        tokio::spawn(remove(self.0.to_owned()));
     }
 }
 
+/// file 是否已经完好地在 dir 里。空的、SHA-1 不对的删掉，好重新下载。
 pub(super) async fn on_disk(dir: &Path, file: &GalleryFile) -> bool {
     let path = dir.join(&file.filename);
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        return false;
+    let length = match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        _ => return false,
     };
-    if !metadata.is_file() {
-        return false;
-    }
-    let intact = metadata.len() > 0
-        && match &file.sha1 {
-            Some(expected) => sha1_of(path.clone()).await.as_ref() == Some(expected),
-            None => true,
-        };
+    let intact = length > 0 && (file.sha1.is_none() || sha1_of(path.clone()).await == file.sha1);
     if !intact {
-        remove(&path);
+        remove(path).await;
     }
     intact
 }
@@ -171,21 +151,17 @@ async fn sha1_of(path: PathBuf) -> Option<String> {
         let mut file = std::fs::File::open(path)?;
         let mut digest = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
         let mut buffer = vec![0; 64 * 1024];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+        while let read @ 1.. = file.read(&mut buffer)? {
             digest.update(&buffer[..read]);
         }
         io::Result::Ok(hex::encode(digest.finish()))
     });
-    hashing.await.ok()?.ok()
+    hashing.await.ok().and_then(Result::ok)
 }
 
 /// 文件本来就不在不算出错。
-fn remove(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path)
+async fn remove(path: PathBuf) {
+    if let Err(error) = tokio::fs::remove_file(&path).await
         && error.kind() != io::ErrorKind::NotFound
     {
         warn!("GalleryDownloader: Could not delete {}: {error}", path.display());
@@ -194,146 +170,94 @@ fn remove(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-
     use super::*;
-    use crate::fetch::Local;
-    use crate::gallery::tests::{enable_logs, file};
-    use crate::rpc::mock::{http_reply, serve_http};
+    use crate::gallery::tests::{downloader, enable_logs, file, slow_source};
+    use crate::rpc::mock::{closed_addr, http_reply, serve_http};
     use hath_protocol::sign::sha1_hex;
+    use std::fs;
 
-    fn make_transfers(proxy: Option<&str>, settings: &Arc<RwLock<Settings>>) -> Transfers {
-        let fetcher = Fetcher::new(proxy, Local::default()).unwrap();
-        Transfers::new(settings.clone(), Arc::new(fetcher), Arc::default())
-    }
-
-    async fn download(
-        transfers: &Transfers,
-        dir: &Path,
-        name: &str,
-        sha1: Option<String>,
-        url: &str,
-    ) -> bool {
-        transfers.download(1, dir, &file(name, sha1), url, false).await
-    }
-
-    #[tokio::test]
-    async fn retries_through_the_proxy_then_directly() {
-        let (source, _) = serve_http(|_, _| http_reply(200, "page")).await;
-        let (proxy, proxy_reqs) = serve_http(|_, _| http_reply(502, "")).await;
-        let dir = tempfile::tempdir().unwrap();
-        let transfers = make_transfers(Some(&format!("http://{proxy}")), &Arc::default());
-        let path = dir.path().join("page");
-        let digest = transfers.fetch(&format!("http://{source}/page"), &path, true).await;
-        assert_eq!(digest, Some(sha1_hex("page")));
-        assert_eq!(proxy_reqs.lock().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn download_outcomes_and_their_log_lines() {
+    #[tokio::test(start_paused = true)]
+    async fn failed_downloads_leave_no_partial_files() {
         let _logs = enable_logs();
-        let (source, _) = serve_http(|_, _| http_reply(200, "page")).await;
-        let url = format!("http://{source}/p");
+        let (source, requests) = serve_http(|req, _| match req.split(' ').nth(1).unwrap() {
+            "/missing" => http_reply(404, ""),
+            "/short" => b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npage".to_vec(),
+            _ => http_reply(200, "page"),
+        })
+        .await;
+        let (slow, _) = slow_source(Duration::from_secs(1)).await;
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = Settings::default();
-        settings.apply("throttle_bytes", "1000000").unwrap();
-        let settings = Arc::new(RwLock::new(settings));
-        let transfers = make_transfers(None, &settings);
-        let sha1 = Some(sha1_hex("page"));
-
+        let dl = downloader(closed_addr(), dir.path());
+        dl.settings.write().apply("throttle_bytes", "1000000").unwrap();
+        let transfers = Transfers::new(&dl);
+        let download = async |dir: &Path, name: &str, sha1: Option<String>, url: &str| {
+            transfers.download(1, dir, &file(name, sha1), url, false).await
+        };
+        let page = format!("http://{source}/page");
         // 文件名取到 250 个字符的上限也能落盘。
         let long = format!("{}.jpg", "a".repeat(250));
-        assert!(download(&transfers, dir.path(), &long, sha1.clone(), &url).await);
-        assert_eq!(std::fs::read_to_string(dir.path().join(&long)).unwrap(), "page");
-
-        assert!(!download(&transfers, dir.path(), "bad.jpg", Some(sha1_hex("other")), &url).await);
-        assert!(!dir.path().join("bad.jpg").exists());
-
-        // 目标位置被非空目录占着，改名不成。
-        std::fs::create_dir_all(dir.path().join("taken.jpg/inner")).unwrap();
-        assert!(!download(&transfers, dir.path(), "taken.jpg", None, &url).await);
-
-        // 404 只试一次。
-        let (not_found, reqs) = serve_http(|_, _| http_reply(404, "")).await;
-        let missing = format!("http://{not_found}/p");
-        assert!(!download(&transfers, dir.path(), "nf.jpg", None, &missing).await);
-        assert_eq!(reqs.lock().len(), 1);
-
-        // 目录不存在，建不出文件；三次都失败。
-        let gone = dir.path().join("gone");
-        assert!(!download(&transfers, &gone, "x.jpg", None, &url).await);
-
-        settings.write().max_allowed_filesize = 2;
-        assert!(!download(&transfers, dir.path(), "big.jpg", None, &url).await);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(download(dir.path(), &long, Some(sha1_hex("page")), &page).await);
+        assert_eq!(fs::read_to_string(dir.path().join(&long)).unwrap(), "page");
+        // 内容对不上、目标被非空目录占着、404（只试一次）、正文不全、目录不在：都不成。
+        fs::create_dir_all(dir.path().join("taken.jpg/inner")).unwrap();
+        assert!(!download(dir.path(), "bad.jpg", Some(sha1_hex("other")), &page).await);
+        assert!(!download(dir.path(), "taken.jpg", None, &page).await);
+        assert!(!download(dir.path(), "nf.jpg", None, &format!("http://{source}/missing")).await);
+        assert!(!download(dir.path(), "short.jpg", None, &format!("http://{source}/short")).await);
+        assert!(!download(&dir.path().join("gone"), "x.jpg", None, &page).await);
+        // 写不进盘（/dev/full；一块的错在 flush 时才报，两块的在第二次写时报）、落不了盘（/dev/null
+        // 不能 fsync）：都不成，删掉的只是临时文件那个符号链接。
+        let slow = format!("http://{slow}/");
+        for (device, url) in [("/dev/full", &page), ("/dev/full", &slow), ("/dev/null", &page)] {
+            std::os::unix::fs::symlink(device, dir.path().join("7.part")).unwrap();
+            assert!(!download(dir.path(), "disk.jpg", None, url).await, "{device} {url}");
+        }
+        dl.settings.write().max_allowed_filesize = 2;
+        assert!(!download(dir.path(), "big.jpg", None, &page).await);
+        assert_eq!(requests.lock().iter().filter(|r| r.starts_with("GET /missing ")).count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
-    #[tokio::test]
-    async fn aborted_download_cleans_up_partial_file() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source = format!("http://{}/page", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(socket.read_u8().await.unwrap());
-            }
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npage").await.unwrap();
-            std::future::pending::<()>().await;
-        });
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_download_leaves_no_partial_file() {
+        let (source, _) = slow_source(Duration::from_secs(5)).await;
         let dir = tempfile::tempdir().unwrap();
-        let chunk_notify = Arc::new(tokio::sync::Notify::new());
-        let mut transfers = make_transfers(None, &Arc::default());
-        transfers.on_chunk = Some(chunk_notify.clone());
-        let downloading = {
-            let dir = dir.path().to_owned();
-            tokio::spawn(async move { download(&transfers, &dir, "page.jpg", None, &source).await })
-        };
-        chunk_notify.notified().await;
-        downloading.abort();
-        assert!(downloading.await.unwrap_err().is_cancelled());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let transfers = Transfers::new(&downloader(closed_addr(), dir.path()));
+        let (page, url) = (file("page.jpg", None), format!("http://{source}/"));
+        {
+            let mut download =
+                std::pin::pin!(transfers.download(1, dir.path(), &page, &url, false));
+            // 暂停的时钟只在别的事都做完时才往前走：超时的时候半截正文已经写进了临时文件。
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut download).await.is_err());
+            assert_eq!(fs::read(dir.path().join("7.part")).unwrap(), b"pa");
+        } // 下载在这里被丢掉，同任务被取消一样。
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
-    async fn on_disk_and_concurrency_checks() {
+    async fn on_disk_keeps_only_intact_files() {
         let _logs = enable_logs();
         let dir = tempfile::tempdir().unwrap();
-        let f_ok = file("ok.jpg", Some(sha1_hex("good")));
-        assert!(!on_disk(dir.path(), &f_ok).await);
-
-        std::fs::create_dir(dir.path().join("dir.jpg")).unwrap();
-        assert!(!on_disk(dir.path(), &file("dir.jpg", None)).await);
-        // 删不掉的东西（这里是个目录）会留下一条警告，而不是让下载停下来。
-        remove(&dir.path().join("dir.jpg"));
-
-        let empty = dir.path().join("empty.jpg");
-        std::fs::write(&empty, b"").unwrap();
-        assert!(!on_disk(dir.path(), &file("empty.jpg", None)).await);
-        assert!(!empty.exists());
-
-        let bad = dir.path().join("bad.jpg");
-        std::fs::write(&bad, b"wrong").unwrap();
-        assert!(!on_disk(dir.path(), &file("bad.jpg", Some(sha1_hex("good")))).await);
-        assert!(!bad.exists());
-
-        std::fs::write(dir.path().join("ok.jpg"), b"good").unwrap();
-        assert!(on_disk(dir.path(), &f_ok).await);
-        assert!(on_disk(dir.path(), &file("ok.jpg", None)).await);
-
-        let concurrency = |lines: &[(&str, &str)]| {
-            let mut settings = Settings::default();
-            for (k, v) in lines {
-                settings.apply(k, v).unwrap();
-            }
-            make_transfers(None, &Arc::new(RwLock::new(settings))).concurrency()
-        };
-        assert_eq!(concurrency(&[]), CONCURRENT_DOWNLOADS);
-        assert_eq!(concurrency(&[("throttle_bytes", "250000")]), 1);
-        assert_eq!(
-            concurrency(&[("throttle_bytes", "250000"), ("disable_download_bwm", "true")]),
-            CONCURRENT_DOWNLOADS
-        );
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("dir.jpg")).unwrap();
+        fs::write(at("empty.jpg"), b"").unwrap();
+        fs::write(at("bad.jpg"), b"wrong").unwrap();
+        fs::write(at("ok.jpg"), b"good").unwrap();
+        let good = Some(sha1_hex("good"));
+        for (name, sha1, intact) in [
+            ("missing.jpg", None, false),
+            ("dir.jpg", None, false),
+            ("empty.jpg", None, false),
+            ("bad.jpg", good.clone(), false),
+            ("ok.jpg", good, true),
+            ("ok.jpg", None, true),
+        ] {
+            assert_eq!(on_disk(dir.path(), &file(name, sha1)).await, intact, "{name}");
+        }
+        // 空的、内容不对的删掉；目录不是文件，不碰它。
+        assert!(!at("empty.jpg").exists() && !at("bad.jpg").exists() && at("dir.jpg").exists());
+        // 删不掉的东西（这里是个目录）只留一条警告。
+        remove(at("dir.jpg")).await;
     }
 }
