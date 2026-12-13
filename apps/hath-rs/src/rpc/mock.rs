@@ -29,28 +29,22 @@ pub(crate) fn http_reply(status: u16, body: impl AsRef<[u8]>) -> Vec<u8> {
     response
 }
 
+/// 本机上的假 HTTP 服务器：每个请求（含正文）记下来，用 `respond` 的结果作答。
 pub(crate) async fn serve_http(
     respond: impl Fn(&str, SocketAddr) -> Vec<u8> + Send + 'static,
 ) -> (SocketAddr, Requests) {
-    serve_http_at(SocketAddr::from(([127, 0, 0, 1], 0)), respond).await
-}
-
-pub(crate) async fn serve_http_at(
-    address: SocketAddr,
-    respond: impl Fn(&str, SocketAddr) -> Vec<u8> + Send + 'static,
-) -> (SocketAddr, Requests) {
-    let listener = TcpListener::bind(address).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Requests::default();
     let seen = requests.clone();
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let Some(request) = read_request(&mut socket).await else {
-                continue;
-            };
-            let reply = respond(&request, address);
-            seen.lock().push(request);
-            let _ = socket.write_all(&reply).await;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if let Some(request) = read_request(&mut socket).await {
+                let reply = respond(&request, address);
+                seen.lock().push(request);
+                let _ = socket.write_all(&reply).await;
+            }
         }
     });
     (address, requests)
@@ -59,24 +53,21 @@ pub(crate) async fn serve_http_at(
 /// 读到请求头结束并读满 `Content-Length` 的正文；头没读全就断开则为 `None`。
 async fn read_request(socket: &mut TcpStream) -> Option<String> {
     let mut raw = Vec::new();
-    let mut wanted = None;
-    while wanted.is_none_or(|wanted| raw.len() < wanted) {
-        if wanted.is_none()
-            && let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|at| at + 4)
-        {
-            let head = String::from_utf8_lossy(&raw[..end]);
-            let length = head.lines().find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
-            });
-            wanted = Some(end + length.unwrap_or(0));
-            continue;
-        }
-        if socket.read_buf(&mut raw).await.unwrap_or(0) == 0 {
-            break;
-        }
+    while !complete(&raw) {
+        socket.read_buf(&mut raw).await.ok().filter(|&read| read > 0)?;
     }
-    wanted.map(|_| String::from_utf8(raw).unwrap())
+    Some(String::from_utf8(raw).unwrap())
+}
+
+/// 请求头已到齐，正文也够 `Content-Length` 了。
+fn complete(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw).to_ascii_lowercase();
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head.split_once("\r\ncontent-length:").map_or("", |(_, rest)| rest);
+    let digits: String = length.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    body.len() >= digits.parse().unwrap_or(0)
 }
 
 pub(crate) fn rpc_client(server: SocketAddr) -> (RpcClient, Arc<RwLock<Settings>>) {
