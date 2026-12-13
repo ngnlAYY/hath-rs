@@ -15,16 +15,12 @@ const SIGNED_AT: i32 = 1;
 const MAX_HEAD: usize = 16 * 1024;
 
 pub(crate) struct Backend {
-    desk: Arc<Desk>,
-}
-
-struct Desk {
     credentials: Credentials,
-    port: u16,
+    pub(crate) port: u16,
     settings: Vec<String>,
     p12: Vec<u8>,
     stock: Stock,
-    started: Notify,
+    ready: Notify,
 }
 
 impl Backend {
@@ -33,7 +29,7 @@ impl Backend {
         client_port: u16,
         stock: Stock,
         p12: Vec<u8>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<Arc<Self>> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let settings = [
@@ -47,31 +43,26 @@ impl Backend {
             format!("static_ranges={}", stock.static_ranges()),
         ]
         .into();
-        let desk =
-            Arc::new(Desk { credentials, port, settings, p12, stock, started: Notify::new() });
-        let worker = Arc::clone(&desk);
+        let backend =
+            Arc::new(Self { credentials, port, settings, p12, stock, ready: Notify::new() });
+        let worker = Arc::clone(&backend);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let desk = Arc::clone(&worker);
+                let backend = Arc::clone(&worker);
                 tokio::spawn(async move {
-                    if let Err(err) = desk.answer(socket).await {
+                    if let Err(err) = backend.answer(socket).await {
                         eprintln!("hath-train: the backend could not answer a request: {err}");
                     }
                 });
             }
         });
-        Ok(Self { desk })
+        Ok(backend)
     }
 
-    pub(crate) fn port(&self) -> u16 {
-        self.desk.port
-    }
+    /// 等客户端报告启动完成（`client_start`）。
     pub(crate) async fn started(&self) {
-        self.desk.started.notified().await;
+        self.ready.notified().await;
     }
-}
-
-impl Desk {
     async fn answer(&self, mut socket: TcpStream) -> io::Result<()> {
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
@@ -119,7 +110,7 @@ impl Desk {
                 field("add")?.rsplit(';').next()?
             )]),
             "client_start" => {
-                self.started.notify_one();
+                self.ready.notify_one();
                 self.signed(&[])
             }
             _ => self.signed(&[]),
@@ -157,9 +148,9 @@ mod tests {
             upstream: HashMap::from([("there".into(), "content".into())]),
         };
         let backend = Backend::open(creds.clone(), 4001, stock, b"p12".to_vec()).await.unwrap();
-        let port = backend.port();
+        let port = backend.port;
         let parse = |raw| parse_response(&String::from_utf8(raw).unwrap(), &creds).unwrap();
-        let d = &backend.desk;
+        let d = &backend;
 
         assert_eq!(parse(d.reply("/15/rpc?act=client_login&add=").unwrap()), d.settings);
         assert_eq!(parse(d.reply("/15/rpc?act=client_settings&add=").unwrap()), d.settings);

@@ -104,9 +104,13 @@ impl Tally {
     }
 }
 
-/// 进程到此刻用掉的 CPU 时间（用户态、内核态，毫秒），读自 /proc：那里的单位 USER_HZ 在 Linux 上是 1/100 秒。
+/// 进程到此刻用掉的 CPU 时间（用户态、内核态，毫秒），读自 /proc。
 fn cpu(pid: Option<u32>) -> Option<(u64, u64)> {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid?)).ok()?;
+    ticks(&std::fs::read_to_string(format!("/proc/{}/stat", pid?)).ok()?)
+}
+
+/// `/proc/{pid}/stat` 里的 utime、stime（第 14、15 项）：单位 USER_HZ 在 Linux 上是 1/100 秒。
+fn ticks(stat: &str) -> Option<(u64, u64)> {
     let mut ticks = stat.rsplit_once(") ")?.1.split(' ').skip(11).map(str::parse::<u64>);
     Some((ticks.next()?.ok()? * 10, ticks.next()?.ok()? * 10))
 }
@@ -118,14 +122,7 @@ pub(crate) async fn visit(site: &Arc<Site>, client: Option<u32>) -> Result<Vec<S
         let (began, before) = (Instant::now(), cpu(client));
         let mut visitors = JoinSet::new();
         for _ in 0..ABREAST {
-            let site = Arc::clone(site);
-            visitors.spawn(async move {
-                let mut tally = Tally::default();
-                for _ in 0..m.rounds {
-                    tally.add(&timeout(PATIENCE, m.call(&site)).await??);
-                }
-                Ok::<_, Failure>(tally)
-            });
+            visitors.spawn(m.visitor(Arc::clone(site)));
         }
         let mut tally = Tally::default();
         while let Some(visitor) = visitors.join_next().await {
@@ -151,9 +148,17 @@ pub(crate) async fn visit(site: &Arc<Site>, client: Option<u32>) -> Result<Vec<S
 }
 
 impl Manner {
-    async fn call(&self, site: &Site) -> Result<Tally, Failure> {
-        let cfg = self.config(&site.trusted)?;
-        if self.http3 { over_quic(cfg, site).await } else { over_tls(cfg, site).await }
+    /// 一路访客：每一轮用新的配置把全部文件取一遍。
+    async fn visitor(self, site: Arc<Site>) -> Result<Tally, Failure> {
+        let mut tally = Tally::default();
+        for _ in 0..self.rounds {
+            let cfg = self.config(&site.trusted)?;
+            let round = async {
+                if self.http3 { over_quic(cfg, &site).await } else { over_tls(cfg, &site).await }
+            };
+            tally.add(&timeout(PATIENCE, round).await??);
+        }
+        Ok(tally)
     }
 
     fn config(&self, trusted: &CertificateDer<'static>) -> Result<ClientConfig, Failure> {
@@ -286,14 +291,12 @@ mod tests {
         assert_eq!((tally.requests, tally.bytes, tally.resumed), (3, 15, 1));
     }
 
-    #[tokio::test]
-    async fn tls_and_quic_visitors_fetch_against_loopback_servers() {
+    /// 回环上同一个端口号起 TLS（TCP）与 HTTP/3（UDP）两个只答 "hello" 的站点。
+    async fn mock_site(files: usize) -> Site {
         let trusted = identity::issue(KEY).unwrap().certificate;
-        let files = vec![sample(), sample()];
-
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let tls_addr = tcp.local_addr().unwrap();
-        let acc = TlsAcceptor::from(Arc::new(identity::server_tls(&[])));
+        let address = tcp.local_addr().unwrap();
+        let acc = TlsAcceptor::from(Arc::new(identity::tests::server_tls(&[])));
         tokio::spawn(async move {
             while let Ok((s, _)) = tcp.accept().await {
                 let acc = acc.clone();
@@ -307,22 +310,9 @@ mod tests {
                 });
             }
         });
-        let tls_site = Site {
-            address: tls_addr,
-            trusted: trusted.clone(),
-            files: files.clone(),
-            key: KEY.into(),
-        };
-        let res = over_tls(manners()[0].config(&trusted).unwrap(), &tls_site).await.unwrap();
-        assert!((res.requests, res.bytes) == (2, 10) && res.resumed >= 1);
-
-        let qcfg = QuicServerConfig::try_from(identity::server_tls(&[b"h3"])).unwrap();
-        let ep = Endpoint::server(
-            quinn::ServerConfig::with_crypto(Arc::new(qcfg)),
-            (Ipv4Addr::LOCALHOST, 0).into(),
-        )
-        .unwrap();
-        let quic_addr = ep.local_addr().unwrap();
+        let qcfg = QuicServerConfig::try_from(identity::tests::server_tls(&[b"h3"])).unwrap();
+        let ep =
+            Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(qcfg)), address).unwrap();
         tokio::spawn(async move {
             while let Some(inc) = ep.accept().await {
                 tokio::spawn(async move {
@@ -339,23 +329,45 @@ mod tests {
                 });
             }
         });
-        let quic_site = Site {
-            address: quic_addr,
-            trusted: trusted.clone(),
-            files: files.clone(),
-            key: KEY.into(),
-        };
-        let res = over_quic(manners()[4].config(&trusted).unwrap(), &quic_site).await.unwrap();
-        assert_eq!((res.requests, res.bytes), (2, 10));
+        Site { address, trusted, files: vec![sample(); files], key: KEY.into() }
+    }
 
+    #[test]
+    fn cpu_ticks_come_from_the_fields_after_the_command_name() {
+        let stat = "7 (a b) c) S 1 1 1 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0";
+        assert_eq!(ticks(stat), Some((70, 30)));
+        assert_eq!(ticks("7 (x) S 1"), None);
+        assert_eq!(ticks("7 (x) S 1 1 1 0 -1 4 1 0 0 0 a b"), None);
+        assert_eq!(cpu(None), None);
+        assert!(cpu(Some(std::process::id())).is_some());
+    }
+
+    #[tokio::test]
+    async fn every_manner_visits_loopback_servers_and_reports() {
+        let site = Arc::new(mock_site(2).await);
+        let report = visit(&site, Some(std::process::id())).await.unwrap();
+        let [resumed, full, chacha, tls12, h3] = report.as_slice() else { panic!("{report:?}") };
+        let start = |line: &str, want: &str| assert!(line.starts_with(want), "{line}");
+        start(resumed, "TLS 1.3, sessions resumed: 64 requests, 0 MiB, ");
+        start(full, "TLS 1.3, full handshakes: 24 requests, 0 MiB, 0 handshakes resumed, ");
+        start(chacha, "TLS 1.3, X25519 and ChaCha20: 8 requests, 0 MiB, 0 handshakes resumed, ");
+        start(tls12, "TLS 1.2: 8 requests, 0 MiB, 0 handshakes resumed, ");
+        start(h3, "HTTP/3: 32 requests, 0 MiB, 0 handshakes resumed, ");
+        assert!(report.iter().all(|l| l.contains(" ms, client CPU ")), "{report:?}");
+
+        // 没有 pid 就不报 CPU；没有谁在听，则错误带着访问方式的名字。
+        let quiet = visit(&site, None).await.unwrap();
+        assert!(quiet.iter().all(|l| l.ends_with(" ms")), "{quiet:?}");
         let dead = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let dead_addr = dead.local_addr().unwrap();
+        let address = dead.local_addr().unwrap();
         drop(dead);
-        let err =
-            visit(&Arc::new(Site { address: dead_addr, trusted, files, key: KEY.into() }), None)
-                .await
-                .unwrap_err()
-                .to_string();
-        assert!(err.starts_with("TLS 1.3, sessions resumed:"), "{err}");
+        let site = Arc::new(Site {
+            address,
+            trusted: site.trusted.clone(),
+            files: Vec::new(),
+            key: KEY.into(),
+        });
+        let err = visit(&site, None).await.unwrap_err().to_string();
+        assert_eq!(err, "TLS 1.3, sessions resumed: no session was resumed");
     }
 }

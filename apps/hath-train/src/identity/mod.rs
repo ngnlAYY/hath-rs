@@ -44,27 +44,28 @@ pub(crate) fn issue(password: &str) -> Result<Identity, Failure> {
 }
 
 #[cfg(test)]
-pub(crate) fn server_tls(alpn: &[&[u8]]) -> rustls::ServerConfig {
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-    let cert = issue("t").unwrap().certificate;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(BASE64_STANDARD.decode(KEY).unwrap()));
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    cfg
-}
-
-#[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{SignatureAlgorithm, crypto::aws_lc_rs::sign::any_supported_type};
 
     use super::*;
+
+    /// 供各处测试用的假站点 TLS 配置（与训练用的是同一张证书）。
+    pub(crate) fn server_tls(alpn: &[&[u8]]) -> rustls::ServerConfig {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        let cert = issue("t").unwrap().certificate;
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(BASE64_STANDARD.decode(KEY).unwrap()));
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        cfg
+    }
 
     #[test]
     fn packed_certificate_opens_and_holds_rsa_key() {
