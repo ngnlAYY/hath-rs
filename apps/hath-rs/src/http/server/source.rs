@@ -19,6 +19,8 @@ use crate::http::throttle::MAX_CHUNK;
 
 const RELAY_STALL: Duration = Duration::from_secs(30);
 const PREFETCH: u64 = 2 * 1024 * 1024;
+/// 到阻塞线程上读一趟，最多读出几块来。
+const BATCH: usize = 4;
 
 fn next_length(remaining: u64, chunk_size: usize) -> usize {
     usize::try_from(remaining).map_or(chunk_size, |remaining| remaining.min(chunk_size))
@@ -35,58 +37,77 @@ fn noise_block() -> &'static Bytes {
 
 pub(crate) async fn send_file(
     sink: Sink,
-    mut handle: File,
+    handle: File,
     file: HvFile,
     span: Range<u64>,
     verify: bool,
     cache: Arc<Cache>,
 ) {
+    let handle = Arc::new(handle);
     let mut digest = verify.then(|| Context::new(&SHA1_FOR_LEGACY_USE_ONLY));
-    let mut remaining = span.end - span.start;
+    let (mut remaining, mut prefetched, mut read) = (span.end - span.start, 0, Bytes::new());
     while remaining > 0 {
         let length = next_length(remaining, sink.chunk_size());
-        let Some(turn) = sink.turn(length).await else {
-            return;
-        };
-        let chunk = match read_chunk(handle, span.end - remaining, length, remaining).await {
-            Ok((returned, chunk)) => {
-                handle = returned;
-                chunk
-            }
-            Err(error) => {
-                warn!("Could not read {file} from the cache: {error}");
-                return;
-            }
-        };
+        sink.turn(length).await;
+        if read.is_empty() {
+            let reading =
+                read_some(&handle, span.end - remaining, length, remaining, &mut prefetched);
+            read = match reading.await {
+                Ok(read) => read.into(),
+                Err(error) => {
+                    warn!("Could not read {file} from the cache: {error}");
+                    return;
+                }
+            };
+        }
+        let chunk = read.split_to(length.min(read.len()));
         if let Some(digest) = &mut digest {
             digest.update(&chunk);
         }
         remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
-        turn.send(chunk.into());
-    }
-    if digest.is_some_and(|digest| digest.finish().as_ref() != file.hash()) {
-        warn!(
-            "{file} turned out to be corrupt while it was being sent; deleting it from the cache."
-        );
-        if let Err(error) = blocking(move || cache.delete(&file)).await {
-            warn!("Could not delete the corrupt file {file}: {error}");
+        // 连接拿到最后一块就不再来要了，校验得赶在交出最后一块之前做完
+        if remaining == 0
+            && digest.take().is_some_and(|digest| digest.finish().as_ref() != file.hash())
+        {
+            discard(cache.clone(), file).await;
         }
+        sink.send(chunk).await;
     }
 }
 
-async fn read_chunk(
-    handle: File,
+/// 发的时候算出来的散列和文件名对不上：从缓存里删掉。
+pub(super) async fn discard(cache: Arc<Cache>, file: HvFile) {
+    warn!("{file} turned out to be corrupt while it was being sent; deleting it from the cache.");
+    if let Err(error) = blocking(move || cache.delete(&file)).await {
+        warn!("Could not delete the corrupt file {file}: {error}");
+    }
+}
+
+/// 从 offset 起读出 length 字节。页缓存里现成的直接取；不然到阻塞线程上读，这一趟不便宜，
+/// 所以在 available 之内一次读出 BATCH 块来，并请内核把此后 PREFETCH 这么长先读进来。
+/// prefetched 记着已经请到了哪里，一段只请一次。
+async fn read_some(
+    handle: &Arc<File>,
     offset: u64,
     length: usize,
-    ahead: u64,
-) -> io::Result<(File, Vec<u8>)> {
-    if let Some(chunk) = read_cached(&handle, offset, length) {
-        return Ok((handle, chunk));
+    available: u64,
+    prefetched: &mut u64,
+) -> io::Result<Vec<u8>> {
+    if let Some(chunk) = read_once(handle, offset, length, false) {
+        return Ok(chunk);
     }
+    let length = next_length(available, length.saturating_mul(BATCH));
+    let ahead = offset >= *prefetched;
+    if ahead {
+        *prefetched = offset.saturating_add(PREFETCH);
+    }
+    let handle = handle.clone();
     blocking(move || {
-        prefetch(&handle, offset, ahead.min(PREFETCH));
-        let chunk = read_at(&handle, offset, length)?;
-        Ok((handle, chunk))
+        if ahead {
+            prefetch(&handle, offset, PREFETCH);
+        }
+        read_once(&handle, offset, length, true)
+            .map_or_else(|| read_at(&handle, offset, length), Ok)
     })
     .await
 }
@@ -111,18 +132,18 @@ fn prefetch(handle: &File, offset: u64, length: u64) {
 #[cfg(not(target_os = "linux"))]
 fn prefetch(_handle: &File, _offset: u64, _length: u64) {}
 
-/// 若从 offset 起的 length 字节已完整位于页缓存中，则无阻塞直接读出；否则返回 None。
+/// 一次系统调用把 offset 起的 length 字节读进一块没清零的新内存，没读满就返回 None。
+/// wait 为假时只取页缓存里现成的，绝不等磁盘。
 #[cfg(target_os = "linux")]
-pub(super) fn read_cached(handle: &File, offset: u64, length: usize) -> Option<Vec<u8>> {
+pub(super) fn read_once(handle: &File, offset: u64, length: usize, wait: bool) -> Option<Vec<u8>> {
     use std::os::fd::AsRawFd;
 
     let mut chunk = Vec::<u8>::with_capacity(length);
     let target = libc::iovec { iov_base: chunk.as_mut_ptr().cast(), iov_len: length };
     let offset = libc::off_t::try_from(offset).ok()?;
+    let flags = if wait { 0 } else { libc::RWF_NOWAIT };
     // SAFETY: target 指向 chunk 的已分配未初始化容量，调用期间独占；内核只写不读。
-    let read = unsafe {
-        libc::preadv2(handle.as_raw_fd(), &raw const target, 1, offset, libc::RWF_NOWAIT)
-    };
+    let read = unsafe { libc::preadv2(handle.as_raw_fd(), &raw const target, 1, offset, flags) };
     if usize::try_from(read).ok()? != length {
         return None;
     }
@@ -132,7 +153,7 @@ pub(super) fn read_cached(handle: &File, offset: u64, length: usize) -> Option<V
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn read_cached(_handle: &File, _offset: u64, _length: usize) -> Option<Vec<u8>> {
+pub(super) fn read_once(_: &File, _offset: u64, _length: usize, _wait: bool) -> Option<Vec<u8>> {
     None
 }
 
@@ -176,7 +197,8 @@ fn read_at(mut handle: &File, offset: u64, length: usize) -> io::Result<Vec<u8>>
 
 pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
     let Relayed { handle, mut progress } = relayed;
-    let mut sent = 0;
+    // 刚写出来的数据就在页缓存里，用不着请内核预读
+    let (mut sent, mut prefetched, mut read) = (0, u64::MAX, Bytes::new());
     while sent < length {
         let news = progress.wait_for(|&written| written > sent);
         let available = match tokio::time::timeout(RELAY_STALL, news).await {
@@ -185,30 +207,24 @@ pub(crate) async fn send_relay(sink: Sink, relayed: Relayed, length: u64) {
         };
         while sent < available {
             let size = next_length(available - sent, sink.chunk_size());
-            let Some(turn) = sink.turn(size).await else {
-                return;
-            };
-            let chunk = match read_shared(&handle, sent, size).await {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    warn!(
-                        "Could not read back a file that is being fetched from upstream: {error}"
-                    );
-                    return;
-                }
-            };
+            sink.turn(size).await;
+            if read.is_empty() {
+                let reading = read_some(&handle, sent, size, available - sent, &mut prefetched);
+                read = match reading.await {
+                    Ok(read) => read.into(),
+                    Err(error) => {
+                        warn!(
+                            "Could not read back a file that is being fetched from upstream: {error}"
+                        );
+                        return;
+                    }
+                };
+            }
+            let chunk = read.split_to(size.min(read.len()));
             sent += u64::try_from(chunk.len()).unwrap_or(length);
-            turn.send(chunk.into());
+            sink.send(chunk).await;
         }
     }
-}
-
-async fn read_shared(handle: &Arc<File>, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-    if let Some(chunk) = read_cached(handle, offset, length) {
-        return Ok(chunk);
-    }
-    let handle = handle.clone();
-    blocking(move || read_at(&handle, offset, length)).await
 }
 
 pub(crate) async fn send_random(sink: Sink, length: u64) {
@@ -216,11 +232,9 @@ pub(crate) async fn send_random(sink: Sink, length: u64) {
     let mut remaining = length;
     while remaining > 0 {
         let chunk = noise.slice(..next_length(remaining, sink.chunk_size()));
-        let Some(turn) = sink.turn(chunk.len()).await else {
-            return;
-        };
+        sink.turn(chunk.len()).await;
         remaining -= u64::try_from(chunk.len()).unwrap_or(remaining);
-        turn.send(chunk);
+        sink.send(chunk).await;
     }
 }
 
@@ -235,8 +249,8 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::http::server::body::CHANNEL_CAPACITY;
-    use crate::http::server::{Session, body};
+    use crate::http::server::body::Body;
+    use crate::http::server::body::tests::next;
 
     fn cache_with(claimed: &str, actual: &str) -> (TempDir, Arc<Cache>, HvFile) {
         let dir = tempfile::tempdir().unwrap();
@@ -252,20 +266,28 @@ mod tests {
         (dir, cache, file)
     }
 
-    async fn deliver(cache: &Arc<Cache>, file: HvFile, verify: bool, limit: usize) -> Vec<u8> {
+    fn sending(cache: &Arc<Cache>, file: HvFile, verify: bool) -> Body {
         let (handle, _) = cache.open_file(&file).unwrap().unwrap();
-        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
-        let span = 0..u64::from(file.size());
-        let sending = tokio::spawn(send_file(sink, handle, file, span, verify, cache.clone()));
+        let (span, cache) = (0..u64::from(file.size()), cache.clone());
+        Body::stream(Vec::new(), &Arc::default(), |sink| {
+            send_file(sink, handle, file, span, verify, cache)
+        })
+    }
+
+    fn relaying(handle: &Arc<File>, progress: watch::Receiver<u64>) -> Body {
+        let relayed = Relayed { handle: handle.clone(), progress };
+        Body::stream(Vec::new(), &Arc::default(), |sink| send_relay(sink, relayed, 10))
+    }
+
+    /// 像连接那样把正文取到头，或者取满 limit 块就不再要了。
+    async fn collect(mut body: Body, limit: usize) -> Vec<u8> {
         let mut received = Vec::new();
         for _ in 0..limit {
-            let Some(chunk) = receiver.recv().await else {
+            let Some(chunk) = next(&mut body).await else {
                 break;
             };
             received.extend_from_slice(&chunk);
         }
-        drop(receiver);
-        sending.await.unwrap();
         received
     }
 
@@ -275,144 +297,132 @@ mod tests {
             .unwrap_or_else(|_| tempfile::tempdir().unwrap());
         let path = dir.path().join("file");
         fs::write(&path, "0123456789").unwrap();
-        let handle = File::open(&path).unwrap();
+        let handle = Arc::new(File::open(&path).unwrap());
 
         assert_eq!(read_at(&handle, 3, 4).unwrap(), b"3456");
         assert_eq!(read_at(&handle, 0, 10).unwrap(), b"0123456789");
         assert_eq!(read_at(&handle, 10, 0).unwrap(), b"");
         assert_eq!(read_at(&handle, 8, 4).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 
-        if let Some(chunk) = read_cached(&handle, 3, 4) {
-            assert_eq!(chunk, b"3456");
+        for wait in [false, true] {
+            if let Some(chunk) = read_once(&handle, 3, 4, wait) {
+                assert_eq!(chunk, b"3456");
+            }
+            assert_eq!(read_once(&handle, 8, 4, wait), None);
         }
-        assert_eq!(read_cached(&handle, 8, 4), None);
 
-        let (handle, chunk) = read_chunk(handle, 3, 4, 4).await.unwrap();
-        assert_eq!(chunk, b"3456");
-        assert_eq!(
-            read_chunk(handle, 8, 4, 4).await.unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        // 页缓存里现成的只取要的那一块；取不到才到阻塞线程上多读几块，但不越过 available
+        let mut prefetched = u64::MAX;
+        let read = read_some(&handle, 3, 2, 7, &mut prefetched).await.unwrap();
+        assert!(read == b"34" || read == b"3456789", "{read:?}");
+        let read = read_some(&handle, 3, 2, 4, &mut prefetched).await.unwrap();
+        assert!(read == b"34" || read == b"3456", "{read:?}");
 
-        let shared = Arc::new(File::open(&path).unwrap());
+        // 这时才请内核预读，同一段里不再请第二次
+        let mut prefetched = 0;
+        let beyond = read_some(&handle, 8, 4, 4, &mut prefetched).await;
+        assert_eq!(beyond.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(prefetched, 8 + PREFETCH);
+        assert!(read_some(&handle, 9, 4, 4, &mut prefetched).await.is_err());
+        assert_eq!(prefetched, 8 + PREFETCH);
+
         let reads: Vec<_> = (0..8u8)
             .map(|offset| {
-                let shared = shared.clone();
-                tokio::spawn(async move { (offset, read_shared(&shared, offset.into(), 2).await) })
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    (offset, read_some(&handle, offset.into(), 2, 2, &mut { u64::MAX }).await)
+                })
             })
             .collect();
         for read in reads {
             let (offset, chunk) = read.await.unwrap();
             assert_eq!(chunk.unwrap(), [b'0' + offset, b'1' + offset]);
         }
-        assert_eq!(
-            read_shared(&shared, 8, 4).await.unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
     }
 
     #[tokio::test]
     async fn send_file_verification_and_error_paths() {
+        // 连接拿到最后一块就不再来要：损坏的文件这时已经删掉了
         let (dir, cache, file) = cache_with("0123456789", "0123456780");
-        assert_eq!(deliver(&cache, file, true, usize::MAX).await, b"0123456780");
+        assert_eq!(collect(sending(&cache, file, true), 1).await, b"0123456780");
         assert!(!file.local_path(dir.path()).exists());
         assert_eq!(cache.count(), 0);
 
         let (dir, cache, file) = cache_with("0123456789", "0123456789");
-        assert_eq!(deliver(&cache, file, true, usize::MAX).await, b"0123456789");
+        assert_eq!(collect(sending(&cache, file, true), usize::MAX).await, b"0123456789");
         assert!(file.local_path(dir.path()).exists());
 
         let (dir, cache, file) = cache_with("0123456789", "0123456780");
-        assert_eq!(deliver(&cache, file, false, usize::MAX).await, b"0123456780");
+        assert_eq!(collect(sending(&cache, file, false), usize::MAX).await, b"0123456780");
         assert!(file.local_path(dir.path()).exists());
 
-        let total_chunks = CHANNEL_CAPACITY + 2;
-        let (claimed, actual) =
-            ("a".repeat(total_chunks * MAX_CHUNK), "b".repeat(total_chunks * MAX_CHUNK));
+        // 没发完就断开的，散列没算全，不删
+        let chunks = BATCH + 2;
+        let (claimed, actual) = ("a".repeat(chunks * MAX_CHUNK), "b".repeat(chunks * MAX_CHUNK));
         let (dir, cache, file) = cache_with(&claimed, &actual);
-        assert_eq!(deliver(&cache, file, true, 1).await.len(), MAX_CHUNK);
+        let got = collect(sending(&cache, file, true), chunks - 1).await;
+        assert_eq!(got.len(), (chunks - 1) * MAX_CHUNK);
         assert!(file.local_path(dir.path()).exists());
 
         // 缓存文件被截断时，读出错并中止发送
         let (dir, cache, file) = cache_with("0123456789", "0123456789");
-        let (handle, _) = cache.open_file(&file).unwrap().unwrap();
+        let body = sending(&cache, file, false);
         fs::write(file.local_path(dir.path()), "0123").unwrap();
-        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
-        send_file(sink, handle, file, 0..10, false, cache.clone()).await;
-        assert!(receiver.recv().await.is_none());
+        assert_eq!(collect(body, usize::MAX).await, b"");
         assert!(file.local_path(dir.path()).exists());
     }
 
     #[tokio::test]
-    async fn a_chunk_is_not_read_before_its_turn_has_come() {
-        let total_chunks = CHANNEL_CAPACITY + 1;
-        let content = "a".repeat(total_chunks * MAX_CHUNK);
+    async fn no_more_than_a_batch_is_read_before_it_is_asked_for() {
+        let content = "a".repeat((BATCH + 2) * MAX_CHUNK);
         let (dir, cache, file) = cache_with(&content, &content);
-        let (handle, _) = cache.open_file(&file).unwrap().unwrap();
-        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
-        let span = 0..u64::from(file.size());
-        let sending = tokio::spawn(send_file(sink, handle, file, span, false, cache.clone()));
+        let mut body = sending(&cache, file, false);
+        let mut received = next(&mut body).await.unwrap().to_vec();
 
-        while receiver.len() < CHANNEL_CAPACITY {
-            tokio::task::yield_now().await;
-        }
-        // send_file 在读下一块前须等 sink.turn()，此刻第 total_chunks 块尚未读出
-        tokio::task::yield_now().await;
+        // 取走第一块时，最多读到了第 BATCH 块为止：此后那一块这时改掉，发出去的就是改过的
         let mut on_disk =
             fs::OpenOptions::new().write(true).open(file.local_path(dir.path())).unwrap();
-        on_disk
-            .seek(SeekFrom::Start(u64::try_from(CHANNEL_CAPACITY * MAX_CHUNK).unwrap()))
-            .unwrap();
+        on_disk.seek(SeekFrom::Start(u64::try_from(BATCH * MAX_CHUNK).unwrap())).unwrap();
         on_disk.write_all("b".repeat(MAX_CHUNK).as_bytes()).unwrap();
 
-        let mut received = Vec::new();
-        while let Some(chunk) = receiver.recv().await {
-            received.extend_from_slice(&chunk);
-        }
-        sending.await.unwrap();
-        let mut expected = "a".repeat(CHANNEL_CAPACITY * MAX_CHUNK);
-        expected.push_str(&"b".repeat(MAX_CHUNK));
-        assert_eq!(received, expected.as_bytes());
+        received.extend(collect(body, usize::MAX).await);
+        let expected =
+            ["a".repeat(BATCH * MAX_CHUNK), "b".repeat(MAX_CHUNK), "a".repeat(MAX_CHUNK)];
+        assert_eq!(received, expected.concat().as_bytes());
     }
 
     #[tokio::test]
     async fn send_relay_and_send_random_handle_completion_and_drop() {
-        let (sink, mut receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
         let length = 2 * MAX_CHUNK + 5;
-        tokio::spawn(send_random(sink, u64::try_from(length).unwrap()));
+        let mut random = Body::stream(Vec::new(), &Arc::default(), |sink| {
+            send_random(sink, u64::try_from(length).unwrap())
+        });
         let mut lengths = Vec::new();
-        while let Some(chunk) = receiver.recv().await {
+        while let Some(chunk) = next(&mut random).await {
             lengths.push(chunk.len());
         }
         assert_eq!(lengths, [MAX_CHUNK, MAX_CHUNK, 5]);
 
-        // 对端提前断开时 send_random 立即结束
-        let (sink, receiver) = body::channel(Vec::new(), Arc::new(Session::default()));
-        drop(receiver);
-        send_random(sink, 100).await;
-
-        // 上游失败（progress 关闭）、对端断开、以及文件读错时 send_relay 正常退出
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relay");
         fs::write(&path, "0123").unwrap();
         let handle = Arc::new(File::open(&path).unwrap());
 
+        // 上游还没写出什么就失败了（progress 关闭）：正文就此结束
         let (progress, watching) = watch::channel(0u64);
-        let (sink, mut rx) = body::channel(Vec::new(), Arc::new(Session::default()));
         drop(progress);
-        send_relay(sink, Relayed { handle: handle.clone(), progress: watching }, 10).await;
-        assert!(rx.recv().await.is_none());
+        assert_eq!(collect(relaying(&handle, watching), usize::MAX).await, b"");
 
+        // 写出一段之后失败：已经写出的照发，然后结束
         let (progress, watching) = watch::channel(4u64);
-        let (sink, rx) = body::channel(Vec::new(), Arc::new(Session::default()));
-        drop(rx);
-        send_relay(sink, Relayed { handle: handle.clone(), progress: watching }, 10).await;
+        let mut body = relaying(&handle, watching);
+        assert_eq!(next(&mut body).await.unwrap(), "0123");
         drop(progress);
+        assert_eq!(next(&mut body).await, None);
 
+        // 说是写出了 10 字节，文件里却只有 4 字节：读出错，结束
         let (progress, watching) = watch::channel(10u64);
-        let (sink, mut rx) = body::channel(Vec::new(), Arc::new(Session::default()));
-        send_relay(sink, Relayed { handle, progress: watching }, 10).await;
-        assert!(rx.recv().await.is_none());
+        assert_eq!(collect(relaying(&handle, watching), usize::MAX).await, b"");
         drop(progress);
     }
 }

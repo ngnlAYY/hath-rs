@@ -1,25 +1,23 @@
-//! 响应正文：整块（Full）或流式（Stream）发送，以及字节数和耗时统计。
+//! 响应正文：整块（Full）或边产出边发（Stream），以及字节数和耗时统计。
 
 use std::convert::Infallible;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::metrics::Metrics;
 use crate::throttle::Throttle;
 use hyper::body::{Bytes, Frame, SizeHint};
-use tokio::sync::mpsc;
 
-use super::Session;
+use super::{Flow, Session};
 use crate::http::throttle::{self, MAX_CHUNK};
-
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const CHANNEL_CAPACITY: usize = 4;
 
 pub(crate) enum Body {
     Full(Option<Bytes>),
-    Stream(mpsc::Receiver<Bytes>),
+    /// 一段产出数据块的异步代码，和连接在同一个任务里：连接每来要一块，它才往下跑到交出下一块。
+    Stream(Option<Pin<Box<dyn Future<Output = ()> + Send>>>, Arc<Session>),
 }
 
 impl Body {
@@ -29,6 +27,18 @@ impl Body {
 
     pub(crate) fn full(content: impl Into<Bytes>) -> Self {
         Self::Full(Some(content.into()))
+    }
+
+    pub(crate) fn stream<F>(
+        throttles: Vec<Arc<Throttle>>,
+        session: &Arc<Session>,
+        source: impl FnOnce(Sink) -> F,
+    ) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let sink = Sink { throttles, session: session.clone() };
+        Self::Stream(Some(Box::pin(source(sink))), session.clone())
     }
 }
 
@@ -40,14 +50,19 @@ impl hyper::body::Body for Body {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        match self.get_mut() {
-            Self::Full(content) => {
-                Poll::Ready(content.take().map(|content| Ok(Frame::data(content))))
+        let chunk = match self.get_mut() {
+            Self::Full(content) => content.take(),
+            Self::Stream(source, session) => {
+                if source.as_mut().is_some_and(|source| source.as_mut().poll(cx).is_ready()) {
+                    *source = None;
+                }
+                match session.flow.lock().chunk.take() {
+                    None if source.is_some() => return Poll::Pending,
+                    chunk => chunk,
+                }
             }
-            Self::Stream(chunks) => {
-                chunks.poll_recv(cx).map(|chunk| chunk.map(|chunk| Ok(Frame::data(chunk))))
-            }
-        }
+        };
+        Poll::Ready(chunk.map(|chunk| Ok(Frame::data(chunk))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -60,7 +75,7 @@ impl hyper::body::Body for Body {
                 let length = content.as_ref().map_or(0, Bytes::len);
                 SizeHint::with_exact(u64::try_from(length).unwrap_or(u64::MAX))
             }
-            Self::Stream(_) => SizeHint::default(),
+            Self::Stream(..) => SizeHint::default(),
         }
     }
 }
@@ -111,8 +126,8 @@ impl Drop for Accounted {
     }
 }
 
+/// 流式正文交出数据块的那一头。
 pub(crate) struct Sink {
-    chunks: mpsc::Sender<Bytes>,
     throttles: Vec<Arc<Throttle>>,
     session: Arc<Session>,
 }
@@ -122,39 +137,58 @@ impl Sink {
         self.throttles.iter().map(|t| throttle::chunk_size(t)).min().unwrap_or(MAX_CHUNK)
     }
 
-    pub(crate) async fn turn(&self, length: usize) -> Option<mpsc::Permit<'_, Bytes>> {
-        let waiting = async {
-            // 先等连接腾出位置，再占限速额度
-            let turn = self.chunks.reserve().await.ok()?;
-            for throttle in &self.throttles {
-                throttle.acquire(length).await;
-            }
-            Some(turn)
-        };
-        match tokio::time::timeout(STALL_TIMEOUT, waiting).await {
-            Ok(turn) => turn,
-            Err(_) => {
-                self.session.stalled.notify_one();
-                None
-            }
+    /// 等限速放行 length 字节。连接来要数据了才会走到这里，所以停着不收的对端占不到限速的额度。
+    pub(crate) async fn turn(&self, length: usize) {
+        if throttle::unlimited(&self.throttles) {
+            return;
         }
+        self.session.wait(true);
+        for throttle in &self.throttles {
+            throttle.acquire(length).await;
+        }
+        self.session.wait(false);
+    }
+
+    /// 交出一块，等连接来要下一块时才返回。
+    pub(crate) async fn send(&self, chunk: Bytes) {
+        *self.session.flow.lock() =
+            Flow { chunk: Some(chunk), waiting: Some(tokio::time::Instant::now()) };
+        let mut handed = false;
+        poll_fn(
+            |_| if std::mem::replace(&mut handed, true) { Poll::Ready(()) } else { Poll::Pending },
+        )
+        .await;
+        self.session.wait(false);
     }
 }
 
-pub(crate) fn channel(
-    throttles: Vec<Arc<Throttle>>,
-    session: Arc<Session>,
-) -> (Sink, mpsc::Receiver<Bytes>) {
-    let (chunks, receiver) = mpsc::channel(CHANNEL_CAPACITY);
-    (Sink { chunks, throttles, session }, receiver)
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::time::Duration;
+
     use hyper::body::Body as _;
     use tokio::time::Instant;
 
     use super::*;
+    use crate::http::server::STALL_TIMEOUT;
+
+    /// 像连接那样向正文要下一块。
+    pub(crate) async fn next(
+        body: &mut (impl hyper::body::Body<Data = Bytes> + Unpin),
+    ) -> Option<Bytes> {
+        let frame = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await?;
+        frame.ok()?.into_data().ok()
+    }
+
+    /// 每块 2000 字节、一直产出的正文。
+    fn endless(throttles: Vec<Arc<Throttle>>, session: &Arc<Session>) -> Body {
+        Body::stream(throttles, session, |sink| async move {
+            loop {
+                sink.turn(2000).await;
+                sink.send(Bytes::from(vec![0; 2000])).await;
+            }
+        })
+    }
 
     fn reading(metrics: &Metrics, name: &str) -> String {
         let readings = crate::metrics::Readings {
@@ -174,22 +208,22 @@ mod tests {
             .to_owned()
     }
 
-    fn drain(mut receiver: mpsc::Receiver<Bytes>) {
-        tokio::spawn(async move { while receiver.recv().await.is_some() {} });
-    }
-
     #[tokio::test]
     async fn what_was_sent_is_reported_when_the_body_is_done_with() {
         let metrics = Arc::new(Metrics::new());
-        let (sink, chunks) = channel(Vec::new(), Arc::new(Session::default()));
-        let mut body =
-            Accounted::new(Body::Stream(chunks), std::time::Instant::now(), metrics.clone());
+        let stream = Body::stream(Vec::new(), &Arc::new(Session::default()), |sink| async move {
+            for chunk in ["first", "second"] {
+                sink.send(Bytes::from_static(chunk.as_bytes())).await;
+            }
+        });
+        assert!(!stream.is_end_stream());
+        assert_eq!(stream.size_hint().exact(), None);
+        let mut body = Accounted::new(stream, std::time::Instant::now(), metrics.clone());
 
-        for chunk in ["first", "second"] {
-            sink.turn(chunk.len()).await.unwrap().send(Bytes::from_static(chunk.as_bytes()));
-            let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
-            assert_eq!(frame.unwrap().unwrap().into_data().unwrap(), chunk);
-        }
+        assert_eq!(next(&mut body).await.unwrap(), "first");
+        assert_eq!(next(&mut body).await.unwrap(), "second");
+        assert_eq!(next(&mut body).await, None);
+        assert_eq!(next(&mut body).await, None);
         drop(body);
 
         assert_eq!(reading(&metrics, "hath_cache_sent_size_bytes_total"), "11");
@@ -197,22 +231,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn stall_and_close_detection() {
+    async fn a_body_stalls_when_nobody_comes_for_the_next_chunk() {
+        // 一直有人来取，哪怕每块都拖到快到时限，也不算停滞；正文发完之后更不算
         let session = Arc::new(Session::default());
-        let (sink, _unread) = channel(Vec::new(), session.clone());
-        let start = Instant::now();
-        for _ in 0..CHANNEL_CAPACITY {
-            sink.turn(8).await.unwrap().send(Bytes::from_static(b"buffered"));
+        let mut body = Body::stream(Vec::new(), &session, |sink| async move {
+            for _ in 0..4 {
+                sink.send(Bytes::from_static(b"chunk")).await;
+            }
+        });
+        let taking = async {
+            while next(&mut body).await.is_some() {
+                tokio::time::sleep(STALL_TIMEOUT - Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(STALL_TIMEOUT * 3).await;
+        };
+        tokio::select! {
+            () = taking => {}
+            () = session.stalled() => panic!("a body that was being taken counted as stalled"),
         }
-        assert!(sink.turn(5).await.is_none());
-        assert_eq!(start.elapsed(), STALL_TIMEOUT);
-        session.stalled.notified().await;
 
-        let (sink, receiver) = channel(Vec::new(), Arc::new(Session::default()));
-        drop(receiver);
+        // 取走一块之后不再来：从交出那一块算起，到时限就算停滞
+        let session = Arc::new(Session::default());
+        let mut body = endless(Vec::new(), &session);
+        let taking = async {
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            assert!(next(&mut body).await.is_some());
+            std::future::pending::<()>().await;
+        };
         let start = Instant::now();
-        assert!(sink.turn(4).await.is_none());
-        assert_eq!(start.elapsed(), Duration::ZERO);
+        tokio::select! {
+            () = taking => {}
+            () = session.stalled() => {
+                assert_eq!(start.elapsed(), Duration::from_secs(7) + STALL_TIMEOUT);
+            }
+        }
+
+        // 限速下排不上也一样：从开始等算起
+        let session = Arc::new(Session::default());
+        let throttle = Arc::new(Throttle::new(10).unwrap());
+        let mut body = endless(vec![throttle], &session);
+        assert!(next(&mut body).await.is_some());
+        let start = Instant::now();
+        tokio::select! {
+            _ = next(&mut body) => panic!("2000 bytes got through a 10 B/s limit"),
+            () = session.stalled() => assert_eq!(start.elapsed(), STALL_TIMEOUT),
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -220,53 +283,52 @@ mod tests {
         let limit = |rate| Arc::new(Throttle::new(rate).unwrap());
         let shared = limit(100_000);
 
-        let (single, rx) = channel(vec![limit(100_000)], Arc::new(Session::default()));
-        assert_eq!(single.chunk_size(), 2000);
-        drain(rx);
+        let mut single = endless(vec![limit(100_000)], &Arc::default());
         let start = Instant::now();
-        single.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
-        assert_eq!(start.elapsed(), Duration::ZERO);
-        single.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
-        assert_eq!(start.elapsed(), Duration::from_millis(20));
+        for chunk in 0..2 {
+            assert_eq!(next(&mut single).await.unwrap().len(), 2000);
+            assert_eq!(start.elapsed(), Duration::from_millis(20 * chunk));
+        }
 
-        let sinks = [200_000, 400_000].map(|own| {
-            let (sink, rx) =
-                channel(vec![limit(own), shared.clone()], Arc::new(Session::default()));
-            drain(rx);
-            sink
-        });
-        assert_eq!(sinks[0].chunk_size(), 2000);
+        let mut bodies = [200_000, 400_000]
+            .map(|own| endless(vec![limit(own), shared.clone()], &Arc::default()));
         tokio::time::sleep(Duration::from_secs(1)).await;
         let start = Instant::now();
         for round in 0..3 {
-            for (place, sink) in sinks.iter().enumerate() {
-                sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+            for (place, body) in bodies.iter_mut().enumerate() {
+                next(body).await.unwrap();
                 let chunks_before = u64::try_from(round * 2 + place).unwrap();
                 assert_eq!(start.elapsed(), Duration::from_millis(20 * chunks_before));
             }
         }
 
-        let (alone, rx) = channel(vec![limit(50_000), shared], Arc::new(Session::default()));
-        drain(rx);
-        assert_eq!(alone.chunk_size(), 1460);
+        let mut alone = endless(vec![limit(50_000), shared], &Arc::default());
         tokio::time::sleep(Duration::from_secs(1)).await;
         let resumed = Instant::now();
         for chunk in 0..3 {
-            alone.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
+            next(&mut alone).await.unwrap();
             assert_eq!(resumed.elapsed(), Duration::from_millis(40 * chunk));
         }
 
+        // 停着不收的对端只占它已经取走的那一块的额度
         let throttle = limit(100_000);
-        let (stuck, _unread) = channel(vec![throttle.clone()], Arc::new(Session::default()));
-        let (sink, rx) = channel(vec![throttle], Arc::new(Session::default()));
-        drain(rx);
-        for _ in 0..CHANNEL_CAPACITY {
-            stuck.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
-        }
+        let mut stuck = endless(vec![throttle.clone()], &Arc::default());
+        let mut moving = endless(vec![throttle], &Arc::default());
+        next(&mut stuck).await.unwrap();
         let start = Instant::now();
-        tokio::spawn(async move { stuck.turn(2000).await.is_none() });
-        tokio::task::yield_now().await;
-        sink.turn(2000).await.unwrap().send(Bytes::from(vec![0; 2000]));
-        assert_eq!(start.elapsed(), Duration::from_millis(20));
+        for chunk in 1..4 {
+            next(&mut moving).await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_millis(20 * chunk));
+        }
+    }
+
+    #[test]
+    fn chunks_are_sized_by_the_tightest_limit() {
+        let limit = |rate| Arc::new(Throttle::new(rate).unwrap());
+        let sized = |throttles| Sink { throttles, session: Arc::default() }.chunk_size();
+        assert_eq!(sized(Vec::new()), MAX_CHUNK);
+        assert_eq!(sized(vec![limit(100_000)]), 2000);
+        assert_eq!(sized(vec![limit(200_000), limit(100_000)]), 2000);
+        assert_eq!(sized(vec![limit(50_000), limit(100_000)]), 1460);
     }
 }

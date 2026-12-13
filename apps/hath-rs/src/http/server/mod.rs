@@ -26,6 +26,7 @@ use crate::rpc::RpcClient;
 use hath_protocol::CLIENT_VERSION;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
+use hyper::body::Bytes;
 use hyper::header::{ALT_SVC, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -48,6 +49,7 @@ use crate::http::limits::LocalLimits;
 use crate::http::throttle::{Cooldown, Pacing};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_LIMIT: Duration = Duration::from_secs(180);
 const COMMAND_LIMIT: Duration = Duration::from_secs(1800);
 const CONNECTION_BUFFER: usize = 16 * 1024;
@@ -280,10 +282,36 @@ impl Shared {
 #[derive(Default)]
 struct Session {
     command: AtomicBool,
-    stalled: Notify,
+    flow: Mutex<Flow>,
+}
+
+/// 流式正文和连接交接的地方。
+#[derive(Default)]
+struct Flow {
+    /// 正文刚产出、连接还没取走的一块。
+    chunk: Option<Bytes>,
+    /// 正文从什么时候起在等：等连接取走交出去的那一块，或者等限速放行。
+    waiting: Option<tokio::time::Instant>,
 }
 
 impl Session {
+    fn wait(&self, waiting: bool) {
+        self.flow.lock().waiting = waiting.then(tokio::time::Instant::now);
+    }
+
+    /// 正文一次等满了 STALL_TIMEOUT 时返回：对端不收，或者限速下排不上。
+    async fn stalled(&self) {
+        let mut since = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep_until(since + STALL_TIMEOUT).await;
+            since = match self.flow.lock().waiting {
+                Some(waiting) if waiting.elapsed() >= STALL_TIMEOUT => return,
+                Some(waiting) => waiting,
+                None => tokio::time::Instant::now(),
+            };
+        }
+    }
+
     async fn expired(&self) {
         tokio::time::sleep(SESSION_LIMIT).await;
         if self.command.load(Ordering::Relaxed) {
@@ -363,7 +391,7 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
                 debug!("Connection from {} ended early: {error}", peer.ip);
             }
         }
-        () = session.stalled.notified() => {
+        () = session.stalled() => {
             debug!("Connection from {} stalled; closing it", peer.ip);
         }
         () = session.expired() => {

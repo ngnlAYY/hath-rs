@@ -167,7 +167,7 @@ async fn answer(shared: Arc<Shared>, connection: Connection, resolver: Resolver)
     let session = Arc::new(Session::default());
     let sent = tokio::select! {
         sent = send(&shared, peer, &session, request, &mut stream) => sent,
-        () = session.stalled.notified() => {
+        () = session.stalled() => {
             debug!("A request from {} over HTTP/3 stalled; dropping it", peer.ip);
             return stream.stop_stream(Code::H3_REQUEST_CANCELLED);
         }

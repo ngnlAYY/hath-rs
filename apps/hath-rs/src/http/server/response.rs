@@ -19,7 +19,7 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use tracing::{info, warn};
 
-use super::body::{self, Accounted, Body};
+use super::body::{Accounted, Body};
 use super::relay::{self, Relayed};
 use super::{Session, Shared, blocking, conditional, proxy_test, source};
 use crate::http::admission::Peer;
@@ -156,45 +156,33 @@ impl Content {
     }
 
     fn into_body(self, shared: &Arc<Shared>, peer: Peer, session: &Arc<Session>) -> Body {
-        let stream = |throttles| body::channel(throttles, session.clone());
         match self {
             Self::Bytes(bytes) => Body::full(bytes),
             Self::File { handle, file, span, verify } => {
                 let throttles = shared.pacing.for_peer(peer);
-                let length = span.end - span.start;
+                let cache = shared.cache.clone();
                 if throttle::unlimited(&throttles)
-                    && let Ok(len) = usize::try_from(length)
-                    && len <= MAX_CHUNK
-                    && let Some(chunk) = source::read_cached(&handle, span.start, len)
+                    && let Ok(length) = usize::try_from(span.end - span.start)
+                    && length <= MAX_CHUNK
+                    && let Some(chunk) = source::read_once(&handle, span.start, length, false)
                 {
                     if verify && digest(&SHA1_FOR_LEGACY_USE_ONLY, &chunk).as_ref() != file.hash() {
-                        warn!(
-                            "{file} turned out to be corrupt while it was being sent; deleting it from the cache."
-                        );
-                        let cache = shared.cache.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = blocking(move || cache.delete(&file)).await {
-                                warn!("Could not delete the corrupt file {file}: {error}");
-                            }
-                        });
+                        tokio::spawn(source::discard(cache, file));
                     }
                     return Body::full(chunk);
                 }
-                let (sink, chunks) = stream(throttles);
-                let cache = shared.cache.clone();
-                tokio::spawn(source::send_file(sink, handle, file, span, verify, cache));
-                Body::Stream(chunks)
+                Body::stream(throttles, session, |sink| {
+                    source::send_file(sink, handle, file, span, verify, cache)
+                })
             }
             Self::Relay { relayed, file } => {
-                let (sink, chunks) = stream(shared.pacing.for_peer(peer));
-                tokio::spawn(source::send_relay(sink, relayed, u64::from(file.size())));
-                Body::Stream(chunks)
+                Body::stream(shared.pacing.for_peer(peer), session, |sink| {
+                    source::send_relay(sink, relayed, u64::from(file.size()))
+                })
             }
-            Self::Random(length) => {
-                let (sink, chunks) = stream(shared.pacing.for_peer(peer));
-                tokio::spawn(source::send_random(sink, length));
-                Body::Stream(chunks)
-            }
+            Self::Random(length) => Body::stream(shared.pacing.for_peer(peer), session, |sink| {
+                source::send_random(sink, length)
+            }),
         }
     }
 }
