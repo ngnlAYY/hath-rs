@@ -207,8 +207,70 @@ impl UdpPoller for Writable {
 mod tests {
     use std::future::poll_fn;
 
+    use quinn::udp::EcnCodepoint;
+
     use super::*;
     use crate::http::tests::Logs;
+
+    /// 收一个包：长度、来处和 IP 头里的 TOS 字节。
+    async fn receive(socket: &UdpSocket) -> (usize, Ipv4Addr, u8) {
+        let mut packet = [0u8; 2048];
+        let mut contents =
+            libc::iovec { iov_base: packet.as_mut_ptr().cast(), iov_len: packet.len() };
+        let mut control = Control([0; CONTROL_LEN]);
+        // SAFETY: 这两个结构体全零都是合法的初值。
+        let (mut from, mut message): (libc::sockaddr_in, libc::msghdr) =
+            unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        message.msg_name = (&raw mut from).cast();
+        message.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        message.msg_iov = &raw mut contents;
+        message.msg_iovlen = 1;
+        message.msg_control = control.0.as_mut_ptr().cast();
+        message.msg_controllen = CONTROL_LEN as _;
+        let receiving = socket.async_io(Interest::READABLE, || {
+            // SAFETY: message 和它指着的缓冲在 recvmsg 期间一直有效。
+            let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+            usize::try_from(length).map_err(|_| io::Error::last_os_error())
+        });
+        let length = receiving.await.unwrap();
+        // SAFETY: 开了 IP_RECVTOS，内核写进来的第一条控制消息就是 TOS 字节。
+        let tos = unsafe { *libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&raw const message)) };
+        (length, from.sin_addr.s_addr.to_ne_bytes().into(), tos)
+    }
+
+    #[tokio::test]
+    async fn packets_carry_the_mark_the_ecn_bits_the_asked_source_and_are_segmented() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let on: libc::c_int = 1;
+        // SAFETY: on 在 setsockopt 调用期间有效。
+        let set = unsafe {
+            libc::setsockopt(
+                receiver.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_RECVTOS,
+                (&raw const on).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        let sender = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        sender.set_tos_v4(10 << 2).unwrap();
+        let marked = Marked::new(sender).unwrap();
+        marked.io.writable().await.unwrap();
+        // 访客问的是 127.0.0.2，就从 127.0.0.2 答；三段合在一次 sendmsg 里交给内核去分
+        let asked_at = Ipv4Addr::new(127, 0, 0, 2);
+        let transmit = Transmit {
+            destination: receiver.local_addr().unwrap(),
+            ecn: Some(EcnCodepoint::Ect0),
+            contents: &[1; 2 * 1200 + 100],
+            segment_size: Some(1200),
+            src_ip: Some(asked_at.into()),
+        };
+        marked.try_send(&transmit).unwrap();
+        for length in [1200, 1200, 100] {
+            assert_eq!(receive(&receiver).await, (length, asked_at, 10 << 2 | 0b10));
+        }
+    }
 
     #[tokio::test]
     async fn unsendable_packets_are_logged_and_dropped_and_gso_falls_back() {

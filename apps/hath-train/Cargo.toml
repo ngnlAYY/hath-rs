@@ -17,13 +17,11 @@ hyper.workspace = true
 p12.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
+rustix.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
 tokio-rustls.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
 
 [lints]
 workspace = true

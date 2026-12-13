@@ -46,6 +46,29 @@ async fn server_stat_signs_the_request_and_applies_the_reply() {
 }
 
 #[tokio::test]
+async fn a_call_moves_on_from_a_server_that_does_not_answer() {
+    let (server, requests) = serve_http(|_, _| http_reply(200, signed_ok(&[]))).await;
+    let (rpc, settings) = rpc_client(server);
+    // 127.0.0.2 的同一个端口上没有人在听
+    let (alive, dead) = (Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2));
+    settings.write().rpc_servers = vec![dead, alive];
+    rpc.servers.lock().current = Some(dead);
+    assert_eq!(rpc.server_stat().await, Ok(()));
+    assert_eq!(requests.lock().len(), 1);
+
+    // 出过错的那台此后不挑，除非只剩它；原谅之后重新挑
+    let mut pick = std::mem::take(&mut *rpc.servers.lock());
+    assert_eq!((pick.current, pick.last_failed), (Some(alive), Some(dead)));
+    pick.mark_failed(None);
+    assert_eq!(pick.pick(&[dead, alive]), Some(alive));
+    pick.mark_failed(Some(alive));
+    assert_eq!(pick.pick(&[dead, alive]), Some(dead));
+    assert_eq!(pick.pick(&[alive]), Some(alive));
+    pick.forgive();
+    assert_eq!((pick.current, pick.last_failed, pick.pick(&[])), (None, None, None));
+}
+
+#[tokio::test]
 async fn login_and_key_expired_retry_work() {
     let server_time = unix_now() + 7000;
     let logins = AtomicUsize::new(0);
