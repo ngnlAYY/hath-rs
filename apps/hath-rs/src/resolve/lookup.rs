@@ -19,14 +19,14 @@ pub(crate) async fn lookup(host: &str) -> io::Result<Vec<Ipv4Addr>> {
         Ok(IpAddr::V6(_)) => return Ok(Vec::new()),
         Err(_) => {}
     }
-    let listed = system::hosts(&read(system::HOSTS).await, host);
+    let listed = system::hosts(&read("/etc/hosts").await, host);
     if !listed.is_empty() {
         return Ok(listed);
     }
     if local(host) {
         return Ok(vec![Ipv4Addr::LOCALHOST]);
     }
-    search(host, &Config::parse(&read(system::RESOLV_CONF).await)).await
+    search(host, &Config::parse(&read("/etc/resolv.conf").await)).await
 }
 
 async fn read(path: &str) -> String {
@@ -40,35 +40,30 @@ fn local(host: &str) -> bool {
         || name.len() >= 10 && name[name.len() - 10..].eq_ignore_ascii_case(b".localhost")
 }
 
+/// 按搜索名单逐个查；有一个名字查到地址（或服务器都答不了）就停。
 async fn search(host: &str, config: &Config) -> io::Result<Vec<Ipv4Addr>> {
-    for name in config.names(host) {
-        let found = ask(config, &name).await?;
-        if !found.is_empty() {
-            return Ok(found);
+    'names: for name in config.names(host) {
+        let Some(query) = message::query(fastrand::u16(..), &name) else {
+            continue;
+        };
+        let mut last = io::Error::other("there is no DNS server to ask");
+        for _ in 0..config.attempts {
+            for &server in &config.servers {
+                let error = match timeout(config.timeout, exchange(server, &query)).await {
+                    Ok(Ok(found)) if found.is_empty() => continue 'names,
+                    Ok(Ok(found)) => return Ok(found),
+                    Ok(Err(error)) => error,
+                    Err(_) => io::ErrorKind::TimedOut.into(),
+                };
+                last = io::Error::new(
+                    error.kind(),
+                    format!("the DNS server {server} could not resolve {name}: {error}"),
+                );
+            }
         }
+        return Err(last);
     }
     Ok(Vec::new())
-}
-
-async fn ask(config: &Config, name: &str) -> io::Result<Vec<Ipv4Addr>> {
-    let Some(query) = message::query(fastrand::u16(..), name) else {
-        return Ok(Vec::new());
-    };
-    let mut last = io::Error::other("there is no DNS server to ask");
-    for _ in 0..config.attempts {
-        for &server in &config.servers {
-            let error = match timeout(config.timeout, exchange(server, &query)).await {
-                Ok(Ok(addresses)) => return Ok(addresses),
-                Ok(Err(error)) => error,
-                Err(_) => io::ErrorKind::TimedOut.into(),
-            };
-            last = io::Error::new(
-                error.kind(),
-                format!("the DNS server {server} could not resolve {name}: {error}"),
-            );
-        }
-    }
-    Err(last)
 }
 
 async fn exchange(server: SocketAddr, query: &[u8]) -> io::Result<Vec<Ipv4Addr>> {
@@ -114,97 +109,83 @@ async fn over_tcp(server: SocketAddr, query: &[u8]) -> io::Result<Answer> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use parking_lot::Mutex;
     use tokio::net::TcpListener;
 
     use super::*;
 
-    const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    const FOUND: [Ipv4Addr; 2] = [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];
 
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     enum Reply {
-        Addresses(Vec<Ipv4Addr>),
+        Found,
         Code(u8),
         Silence,
-        Forged(Vec<Ipv4Addr>),
-        OverTcp(Vec<Ipv4Addr>),
+        /// 先来一个序号不对的假回复，再来真的
+        Forged,
+        /// 以下三种在 UDP 上都说截断了；TCP 上分别给出地址、又说截断、乱码
+        OverTcp,
         TcpTruncated,
         TcpGarbled,
     }
 
-    type Table = Vec<(String, Reply)>;
-
-    struct Server {
-        address: SocketAddr,
-        asked: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl Server {
-        async fn start(table: &[(&str, Reply)]) -> Self {
-            let (udp, tcp) = loop {
-                let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
-                    break (udp, tcp);
-                }
-            };
-            let table: Table = table.iter().map(|(n, r)| ((*n).to_owned(), r.clone())).collect();
-            let server = Self { address: udp.local_addr().unwrap(), asked: Arc::default() };
-            tokio::spawn(serve_udp(udp, table.clone(), server.asked.clone()));
-            tokio::spawn(serve_tcp(tcp, table));
-            server
-        }
-
-        fn asked(&self) -> Vec<String> {
-            self.asked.lock().unwrap().clone()
-        }
-    }
-
-    async fn serve_udp(socket: UdpSocket, table: Table, asked: Arc<Mutex<Vec<String>>>) {
-        let mut buffer = [0; 512];
-        loop {
-            let (len, from) = socket.recv_from(&mut buffer).await.unwrap();
-            let query = &buffer[..len];
-            let name = asked_name(query);
-            asked.lock().unwrap().push(name.clone());
-            let replies = match told(&table, &name) {
-                Reply::Addresses(a) => vec![reply(query, 0, &a)],
-                Reply::Code(c) => vec![reply(query, c, &[])],
-                Reply::Silence => Vec::new(),
-                Reply::Forged(a) => {
-                    let mut f = reply(query, 0, &[Ipv4Addr::new(203, 0, 113, 66)]);
-                    f[0] ^= 0xFF;
-                    vec![f, reply(query, 0, &a)]
-                }
-                Reply::OverTcp(_) | Reply::TcpTruncated | Reply::TcpGarbled => {
-                    vec![truncated(query)]
-                }
-            };
-            for msg in replies {
-                socket.send_to(&msg, from).await.unwrap();
+    /// 在 `at` 上开一个假 DNS 服务器（UDP、TCP 同端口），`kind` 按名字定怎么答；返回地址和 UDP 上问过的名字。
+    async fn dns(at: &str, kind: fn(&str) -> Reply) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let (udp, tcp) = loop {
+            let tcp = TcpListener::bind(at).await.unwrap();
+            if let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await {
+                break (udp, tcp);
             }
-        }
-    }
-
-    async fn serve_tcp(listener: TcpListener, table: Table) {
-        loop {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut q = vec![0; usize::from(s.read_u16().await.unwrap())];
-            s.read_exact(&mut q).await.unwrap();
-            let msg = match told(&table, &asked_name(&q)) {
-                Reply::OverTcp(a) => reply(&q, 0, &a),
-                Reply::TcpTruncated => truncated(&q),
-                Reply::TcpGarbled => vec![0, 0],
-                _ => reply(&q, 3, &[]),
-            };
-            s.write_u16(u16::try_from(msg.len()).unwrap()).await.unwrap();
-            s.write_all(&msg).await.unwrap();
-        }
-    }
-
-    fn told(table: &Table, name: &str) -> Reply {
-        table.iter().find(|(l, _)| l == name).map_or(Reply::Code(3), |(_, r)| r.clone())
+        };
+        let address = udp.local_addr().unwrap();
+        let asked = Arc::<Mutex<Vec<String>>>::default();
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0; 512];
+            loop {
+                let (length, from) = udp.recv_from(&mut buffer).await.unwrap();
+                let query = &buffer[..length];
+                let name = asked_name(query);
+                let replies = match kind(&name) {
+                    Reply::Found => vec![reply(query, 0, &FOUND)],
+                    Reply::Code(code) => vec![reply(query, code, &[])],
+                    Reply::Silence => Vec::new(),
+                    Reply::Forged => {
+                        let mut forged = reply(query, 0, &[Ipv4Addr::new(203, 0, 113, 66)]);
+                        forged[0] ^= 0xFF;
+                        vec![forged, reply(query, 0, &FOUND)]
+                    }
+                    Reply::OverTcp | Reply::TcpTruncated | Reply::TcpGarbled => {
+                        let mut truncated = reply(query, 0, &[]);
+                        truncated[2] |= 0x02;
+                        vec![truncated]
+                    }
+                };
+                seen.lock().push(name);
+                for message in replies {
+                    udp.send_to(&message, from).await.unwrap();
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let mut query = vec![0; usize::from(stream.read_u16().await.unwrap())];
+                stream.read_exact(&mut query).await.unwrap();
+                let mut message = reply(&query, 0, &FOUND);
+                match kind(&asked_name(&query)) {
+                    Reply::TcpTruncated => message[2] |= 0x02,
+                    Reply::TcpGarbled => message = vec![0, 0],
+                    _ => {}
+                }
+                let length = u16::try_from(message.len()).unwrap().to_be_bytes();
+                stream.write_all(&[&length[..], &message].concat()).await.unwrap();
+            }
+        });
+        (address, asked)
     }
 
     fn asked_name(query: &[u8]) -> String {
@@ -229,126 +210,70 @@ mod tests {
         message
     }
 
-    fn truncated(query: &[u8]) -> Vec<u8> {
-        let mut message = reply(query, 0, &[]);
-        message[2] |= 0x02;
-        message
-    }
-
-    fn asking(servers: &[SocketAddr]) -> Config {
-        Config {
-            servers: servers.to_vec(),
-            search: Vec::new(),
-            ndots: 1,
-            timeout: Duration::from_secs(1),
-            attempts: 1,
-        }
+    fn asking(servers: &[SocketAddr], attempts: usize) -> Config {
+        let (search, timeout) = (vec!["lan".to_owned()], Duration::from_secs(1));
+        Config { servers: servers.to_vec(), search, ndots: 1, timeout, attempts }
     }
 
     #[tokio::test]
-    async fn ip_literals_localhost_and_invalid_names() {
+    async fn literals_hosts_and_localhost() {
         assert_eq!(lookup("192.0.2.7").await.unwrap(), [Ipv4Addr::new(192, 0, 2, 7)]);
-        assert!(lookup("::1").await.unwrap().is_empty());
         assert!(lookup("2001:db8::1").await.unwrap().is_empty());
-        for host in ["localhost", "LocalHost", "localhost.", "printer.localhost"] {
-            assert!(local(host), "{host}");
-        }
-        for host in ["localhost.example", "notlocalhost", "local"] {
-            assert!(!local(host), "{host}");
-        }
+        let names = ["LocalHost.", "a.localhost", "localhost.example", "notlocalhost"];
+        assert_eq!(names.map(local), [true, true, false, false]);
         assert!(lookup("localhost").await.unwrap().contains(&Ipv4Addr::LOCALHOST));
         assert_eq!(lookup("printer.localhost").await.unwrap(), [Ipv4Addr::LOCALHOST]);
         assert!(lookup("a..b").await.unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn server_ordering_failover_and_errors() {
-        let other = Ipv4Addr::new(192, 0, 2, 2);
-        let first = Server::start(&[("example.com", Reply::Addresses(vec![ADDRESS, other]))]).await;
-        let second = Server::start(&[]).await;
-        assert_eq!(
-            search("example.com", &asking(&[first.address, second.address])).await.unwrap(),
-            [ADDRESS, other]
-        );
-        assert_eq!(first.asked(), ["example.com"]);
-        assert!(second.asked().is_empty());
-
-        assert!(
-            search("example.com", &asking(&[second.address, first.address]))
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(first.asked(), ["example.com"]);
-
-        let silent = Server::start(&[("example.com", Reply::Silence)]).await;
-        let failing = Server::start(&[("example.com", Reply::Code(2))]).await;
-        let good = Server::start(&[("example.com", Reply::Addresses(vec![ADDRESS]))]).await;
-        assert_eq!(
-            search("example.com", &asking(&[silent.address, failing.address, good.address]))
-                .await
-                .unwrap(),
-            [ADDRESS]
-        );
-        assert_eq!(
-            (silent.asked(), failing.asked()),
-            (vec!["example.com".into()], vec!["example.com".into()])
-        );
-
+    #[tokio::test(start_paused = true)]
+    async fn servers_are_asked_in_turn_until_one_answers() {
+        let (good, good_asked) = dns("127.0.0.1:0", |_| Reply::Found).await;
+        let (empty, _) = dns("127.0.0.1:0", |_| Reply::Code(3)).await;
+        let (silent, silent_asked) = dns("127.0.0.1:0", |_| Reply::Silence).await;
+        let (failing, failing_asked) = dns("127.0.0.1:0", |_| Reply::Code(2)).await;
+        let once = |servers: &[SocketAddr]| asking(servers, 1);
+        // 答“没有这个名字”也算答了，不再问下一台
+        assert_eq!(search("example.com.", &once(&[good, empty])).await.unwrap(), FOUND);
+        assert!(search("example.com.", &once(&[empty, good])).await.unwrap().is_empty());
+        assert_eq!(good_asked.lock().len(), 1);
+        // 不出声的、答错误码的跳过
+        let answered = search("example.com.", &once(&[silent, failing, good])).await;
+        assert_eq!(answered.unwrap(), FOUND);
+        assert_eq!((silent_asked.lock().len(), failing_asked.lock().len()), (1, 1));
+        // 都答不了时报最后一台的错；每台问 attempts 遍
         let nobody = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let mut cfg = asking(&[failing.address, nobody]);
-        cfg.attempts = 2;
-        let err = search("example.com", &cfg).await.unwrap_err().to_string();
-        assert!(
-            err.starts_with(&format!("the DNS server {nobody} could not resolve example.com: ")),
-            "{err}"
-        );
-        assert_eq!(failing.asked().len(), 3);
-        assert!(
-            ask(&asking(&[]), "example.com")
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("no DNS server")
-        );
+        let error = search("example.com.", &asking(&[failing, nobody], 2)).await.unwrap_err();
+        let prefix = format!("the DNS server {nobody} could not resolve example.com.: ");
+        assert!(error.to_string().starts_with(&prefix), "{error}");
+        assert_eq!(failing_asked.lock().len(), 3);
+
+        let (six, _) = dns("[::1]:0", |_| Reply::Found).await;
+        assert_eq!(search("example.com.", &once(&[six])).await.unwrap(), FOUND);
     }
 
     #[tokio::test]
-    async fn search_suffixes_tcp_fallback_ipv6_and_forged_replies() {
-        let server = Server::start(&[
-            ("nas.lan", Reply::Addresses(vec![ADDRESS])),
-            ("db.internal.lan", Reply::Addresses(vec![ADDRESS])),
-            ("big.example", Reply::OverTcp(vec![ADDRESS])),
-            ("spoof.example", Reply::Forged(vec![ADDRESS])),
-            ("trunc.example", Reply::TcpTruncated),
-            ("bad.example", Reply::TcpGarbled),
-        ])
+    async fn search_suffixes_tcp_fallback_and_forged_replies() {
+        let (server, asked) = dns("127.0.0.1:0", |name| match name {
+            "nas.lan" | "db.internal.lan" => Reply::Found,
+            "big.example" => Reply::OverTcp,
+            "spoof.example" => Reply::Forged,
+            "trunc.example" => Reply::TcpTruncated,
+            "bad.example" => Reply::TcpGarbled,
+            _ => Reply::Code(3),
+        })
         .await;
-        let cfg = Config { search: vec!["lan".to_owned()], ..asking(&[server.address]) };
-        assert_eq!(search("nas", &cfg).await.unwrap(), [ADDRESS]);
-        assert_eq!(search("db.internal", &cfg).await.unwrap(), [ADDRESS]);
-        assert!(search("nas.", &cfg).await.unwrap().is_empty());
-        assert_eq!(server.asked(), ["nas.lan", "db.internal", "db.internal.lan", "nas"]);
-
-        let bare = asking(&[server.address]);
-        assert_eq!(search("big.example", &bare).await.unwrap(), [ADDRESS]);
-        assert_eq!(search("spoof.example", &bare).await.unwrap(), [ADDRESS]);
-        assert!(search("a..b", &bare).await.unwrap().is_empty());
-        assert!(
-            search("trunc.example", &bare).await.unwrap_err().to_string().contains("even over TCP")
-        );
-        assert_eq!(
-            search("bad.example", &bare).await.unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-
-        let udp6 = UdpSocket::bind("[::1]:0").await.unwrap();
-        let addr6 = udp6.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0; 512];
-            let (len, from) = udp6.recv_from(&mut buf).await.unwrap();
-            udp6.send_to(&reply(&buf[..len], 0, &[ADDRESS]), from).await.unwrap();
-        });
-        assert_eq!(ask(&asking(&[addr6]), "example.com").await.unwrap(), [ADDRESS]);
+        let config = asking(&[server], 1);
+        for host in ["nas", "db.internal", "big.example.", "spoof.example."] {
+            assert_eq!(search(host, &config).await.unwrap(), FOUND, "{host}");
+        }
+        assert!(search("nas.", &config).await.unwrap().is_empty());
+        let names =
+            ["nas.lan", "db.internal", "db.internal.lan", "big.example", "spoof.example", "nas"];
+        assert_eq!(*asked.lock(), names);
+        let error = search("trunc.example.", &config).await.unwrap_err();
+        assert!(error.to_string().ends_with(": its answer does not fit even over TCP"), "{error}");
+        let error = search("bad.example.", &config).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }

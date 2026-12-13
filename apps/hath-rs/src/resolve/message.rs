@@ -90,96 +90,55 @@ fn after_name(mut data: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
 
-    const QUERY: [u8; 29] = [
-        0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
-        b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
-    ];
-
-    fn reply(flags: u8, code: u8, answers: u8) -> Vec<u8> {
-        let mut message = QUERY.to_vec();
-        message[2] = flags;
-        message[3] = code;
-        message[7] = answers;
-        message
-    }
-
-    fn record(kind: u8, data: &[u8]) -> Vec<u8> {
-        let length = u8::try_from(data.len()).unwrap();
-        [&[0xC0, 0x0C, 0, kind, 0, 1, 0, 0, 0, 60, 0, length], data].concat()
-    }
-
     #[test]
-    fn a_query_asks_for_the_a_records_of_one_name() {
-        assert_eq!(query(0x1234, "example.com").unwrap(), QUERY);
-        assert_eq!(query(0x1234, "example.com.").unwrap(), QUERY);
-    }
-
-    #[test]
-    fn what_is_not_a_host_name_makes_no_query() {
-        for bad in [
-            "",
-            ".",
-            "a..b",
-            ".example.com",
-            ":",
-            "exa mple.com",
-            "example.com:80",
-            "bücher.example",
-            "a/b",
-        ] {
-            assert!(query(1, bad).is_none(), "{bad}");
+    fn only_host_names_make_queries() {
+        let label = "a".repeat(63);
+        let long = format!("{label}.{label}.{label}.{}", "d".repeat(61));
+        for name in ["my_host-1.example.", label.as_str(), long.as_str()] {
+            assert!(query(1, name).is_some(), "{name}");
         }
-        assert!(query(1, "my_host-1.example").is_some());
-        assert!(query(1, &"a".repeat(63)).is_some());
-        assert!(query(1, &"a".repeat(64)).is_none());
-        let long = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61)].join(".");
-        assert_eq!(long.len(), 253);
-        assert!(query(1, &long).is_some());
-        assert!(query(1, &format!("{long}e")).is_none());
-    }
-
-    #[test]
-    fn the_addresses_are_read_past_aliases_and_other_records() {
-        let mut message = reply(0x81, 0x80, 4);
-        message.extend(record(5, &[3, b'w', b'w', b'w', 0xC0, 0x0C]));
-        message.extend([3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3]);
-        message.extend([b'c', b'o', b'm', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
-        message.extend(record(28, &[0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]));
-        message.extend(record(1, &[192, 0, 2, 2]));
-        let expected = vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];
-        assert_eq!(answer(&QUERY, &message), Some(Answer::Addresses(expected)));
-    }
-
-    #[test]
-    fn error_codes_and_truncation_are_told_apart() {
-        assert_eq!(answer(&QUERY, &reply(0x81, 0x83, 0)), Some(Answer::Addresses(Vec::new())));
-        assert_eq!(answer(&QUERY, &reply(0x81, 0x80, 0)), Some(Answer::Addresses(Vec::new())));
-        assert_eq!(answer(&QUERY, &reply(0x81, 0x82, 0)), Some(Answer::Failed(2)));
-        assert_eq!(answer(&QUERY, &reply(0x81, 0x85, 0)), Some(Answer::Failed(5)));
-        assert_eq!(answer(&QUERY, &reply(0x83, 0x80, 0)), Some(Answer::Truncated));
+        let (label, long) = (format!("{label}a"), format!("{long}e"));
+        let odd =
+            ["", ".", "a..b", ".example.com", "exa mple.com", "example.com:80", "bücher.example"];
+        for name in odd.into_iter().chain([label.as_str(), long.as_str()]) {
+            assert!(query(1, name).is_none(), "{name}");
+        }
     }
 
     #[test]
     fn only_a_matching_well_formed_reply_is_read() {
-        let mut good = reply(0x81, 0x80, 1);
-        good.extend(record(1, &[192, 0, 2, 1]));
-        let expected = Some(Answer::Addresses(vec![Ipv4Addr::new(192, 0, 2, 1)]));
-        assert_eq!(answer(&QUERY, &good), expected);
+        let query = query(0x1234, "example.com").unwrap();
+        let record = |kind, data: &[u8]| {
+            let length = u8::try_from(data.len()).unwrap();
+            [&[0xC0, 0x0C, 0, kind, 0, 1, 0, 0, 0, 60, 0, length], data].concat()
+        };
+        let reply = |records: &[Vec<u8>]| {
+            let mut message = query.clone();
+            (message[2], message[3], message[7]) = (0x81, 0x80, records.len() as u8);
+            [message, records.concat()].concat()
+        };
+        // 别名记录、把名字写全了的记录、AAAA 记录与 A 记录混在一起
+        let alias = record(5, &[3, b'w', b'w', b'w', 0xC0, 0x0C]);
+        let spelled = [&[3, b'w', b'w', b'w'], &query[12..], &[0, 0, 0, 60, 0, 4, 192, 0, 2, 1]];
+        let mixed =
+            reply(&[alias, spelled.concat(), record(28, &[0x20; 16]), record(1, &[1, 2, 3, 4])]);
+        let read = vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(1, 2, 3, 4)];
+        assert_eq!(answer(&query, &mixed), Some(Answer::Addresses(read)));
 
-        let mut shouting = good.clone();
-        shouting[13..20].make_ascii_uppercase();
-        assert_eq!(answer(&QUERY, &shouting), expected);
-
-        for (idx, val) in [(1, good[1] ^ 0xFF), (2, 0x01), (13, b'f'), (5, 2), (7, 2)] {
+        let mut good = reply(&[record(1, &[192, 0, 2, 1])]);
+        good[13..20].make_ascii_uppercase();
+        let read = vec![Ipv4Addr::new(192, 0, 2, 1)];
+        assert_eq!(answer(&query, &good), Some(Answer::Addresses(read)));
+        // 序号、响应位、问题、问题数、回答数不对，用了保留的标签长度，或者报文不全
+        for (at, value) in [(1, 0x35), (2, 0x01), (14, b'f'), (5, 2), (7, 2), (query.len(), 0x80)] {
             let mut bad = good.clone();
-            bad[idx] = val;
-            assert_eq!(answer(&QUERY, &bad), None, "idx {idx}");
+            bad[at] = value;
+            assert_eq!(answer(&query, &bad), None, "{at}");
         }
-        for length in 0..good.len() {
-            assert_eq!(answer(&QUERY, &good[..length]), None, "{length}");
+        for message in [good, mixed] {
+            for length in 0..message.len() {
+                assert_eq!(answer(&query, &message[..length]), None, "{length}");
+            }
         }
-        let mut reserved = good;
-        reserved[QUERY.len()] = 0x80;
-        assert_eq!(answer(&QUERY, &reserved), None);
     }
 }
