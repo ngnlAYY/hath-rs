@@ -330,7 +330,7 @@ mod tests {
     use super::*;
     use crate::http::server::MetricsAccess;
     use crate::http::server::relay::Stage;
-    use crate::http::tests::{Logs, Setup, bind_with, eventually, rpc_elsewhere, store};
+    use crate::http::tests::{Logs, Setup, answering_with, bind_with, eventually, store};
 
     #[tokio::test]
     async fn metrics_for_own_network_relay_handoff_and_inline_corrupt_files() {
@@ -340,7 +340,7 @@ mod tests {
         let file = store(dir.path(), "0123456789");
         fs::remove_file(file.local_path(dir.path())).unwrap();
         let setup = Setup { metrics_access: Some(MetricsAccess::OwnNetwork), ..Setup::default() };
-        let fixture = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+        let fixture = bind_with(dir.path(), &[file], answering_with(1, b"").await.0, setup).await;
         let (shared, none, session) =
             (&fixture.server.shared, HeaderMap::new(), Session::default());
         let peer = |address: &str| Peer::classify(address.parse().unwrap(), &Settings::default());
@@ -360,7 +360,7 @@ mod tests {
         for name in ["/%E5%9B%BE.jpg", "/a\"b.jpg", "/", ""] {
             assert_eq!(disposition(&format!("/h/x/y{name}?z")), "inline", "{name}");
         }
-        // RPC 服务器不应：指令照样答复，只记一笔
+        // RPC 服务器每回都只答一半就断：指令照样答复，只记一笔
         command_reply(shared, Command::RefreshSettings).await;
         command_reply(shared, Command::RefreshCerts).await;
         assert!(logs.has("Could not refresh the settings from the server"));

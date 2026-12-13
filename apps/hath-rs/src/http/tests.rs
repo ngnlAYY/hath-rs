@@ -33,7 +33,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 const ID: u32 = 12345;
-const KEY: &str = "abcdefghij0123456789";
+pub(crate) const KEY: &str = "abcdefghij0123456789";
 
 /// 收下本线程里发出的日志（含 debug）；守卫放掉就不收了。
 #[derive(Clone, Default)]
@@ -52,15 +52,15 @@ impl io::Write for Logs {
 
 impl Logs {
     pub(crate) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        // tracing 只登记着一个分发器时，按头一个碰到调用点的线程算兴趣并缓存：那个线程没装订阅者，
+        // 这里要收的日志就一直收不到了。常驻一个同样收 debug、收了就扔的分发器，不让它走这条捷径
+        static KEEPER: OnceLock<tracing::Dispatch> = OnceLock::new();
+        let fmt =
+            || tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).with_ansi(false);
+        KEEPER.get_or_init(|| fmt().with_writer(io::sink).finish().into());
         let logs = Self::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer({
-                let sink = logs.clone();
-                move || sink.clone()
-            })
-            .finish();
+        let sink = logs.clone();
+        let subscriber = fmt().with_writer(move || sink.clone()).finish();
         (logs, tracing::subscriber::set_default(subscriber))
     }
 
@@ -130,7 +130,7 @@ where
 }
 
 /// 每回都说要发 declared 字节、实际发出 body 就断开的上游。
-async fn answering_with(declared: usize, body: &[u8]) -> (SocketAddr, Arc<AtomicUsize>) {
+pub(crate) async fn answering_with(declared: usize, body: &[u8]) -> (SocketAddr, Arc<AtomicUsize>) {
     let reply = response(declared, body);
     upstream(move |mut socket, _| {
         let reply = reply.clone();
@@ -159,7 +159,7 @@ fn signed(lines: &[&str]) -> Vec<u8> {
 
 pub(crate) struct Fixture {
     pub(crate) server: Server,
-    certificate: CertificateDer<'static>,
+    pub(crate) certificate: CertificateDer<'static>,
     temp: TempDir,
     start_downloader: Arc<Notify>,
     http3: Option<SocketAddr>,
@@ -176,8 +176,6 @@ pub(crate) struct Setup {
     pub(crate) max_filesize: Option<u64>,
     /// 换掉发给服务的证书包。
     pub(crate) p12: Option<Vec<u8>>,
-    /// 停在启动阶段：只让 RPC 服务器连进来。
-    pub(crate) pending: bool,
 }
 
 pub(crate) async fn try_bind(
@@ -223,9 +221,6 @@ pub(crate) async fn try_bind(
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = Server::start(listener, &setup.p12.unwrap_or(p12), context)?;
-    if !setup.pending {
-        server.allow_normal_connections();
-    }
     Ok(Fixture { server, certificate, temp, start_downloader, http3 })
 }
 
@@ -238,8 +233,16 @@ pub(crate) async fn bind_with(
     try_bind(cache_dir, files, rpc, setup).await.unwrap()
 }
 
-async fn start(cache_dir: &Path, files: &[HvFile], rpc: SocketAddr) -> Fixture {
-    bind_with(cache_dir, files, rpc, Setup::default()).await
+/// 绑好就放行所有访客的服务（bind_with 绑好的还停在启动阶段，只让 RPC 服务器连进来）。
+pub(crate) async fn start(
+    cache_dir: &Path,
+    files: &[HvFile],
+    rpc: SocketAddr,
+    setup: Setup,
+) -> Fixture {
+    let fixture = bind_with(cache_dir, files, rpc, setup).await;
+    fixture.server.allow_normal_connections();
+    fixture
 }
 
 /// 缓存里没有 content 这个文件、要到 origin 去取的服务；它的 RPC 服务器就在访客那里。
@@ -248,7 +251,7 @@ async fn relaying(content: &str, origin: SocketAddr, setup: Setup) -> (TempDir, 
     let file = store(dir.path(), content);
     fs::remove_file(file.local_path(dir.path())).unwrap();
     let rpc = answering(&signed(&[&format!("http://{origin}/whatever")])).await;
-    let fixture = bind_with(dir.path(), &[file], rpc, setup).await;
+    let fixture = start(dir.path(), &[file], rpc, setup).await;
     (dir, file, fixture)
 }
 
@@ -357,8 +360,7 @@ pub(crate) async fn eventually(what: &str, settled: impl Fn() -> bool) {
 }
 
 async fn downloads_settled(fixture: &Fixture) {
-    eventually("downloads settled", || fs::read_dir(fixture.temp.path()).unwrap().next().is_none())
-        .await;
+    eventually("temp empty", || fs::read_dir(fixture.temp.path()).unwrap().next().is_none()).await;
 }
 
 fn quic_visitor(trusted: &CertificateDer<'static>, protocol: &[u8]) -> quinn::Endpoint {
@@ -433,7 +435,7 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     let last_week = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
     File::open(&path).unwrap().set_modified(last_week).unwrap();
     let files = [big_file, small_file, corrupt];
-    let fixture = start(dir.path(), &files, rpc_elsewhere().await).await;
+    let fixture = start(dir.path(), &files, rpc_elsewhere().await, Setup::default()).await;
     let (big_url, small_url) = (file_url(&big_file), file_url(&small_file));
 
     // 缓存里的文件头一回被要时校验：损坏的照发，发完删掉
@@ -465,10 +467,8 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     assert!(middle.has("Content-Disposition: inline; filename=\"x.jpg\""));
     let resumed = format!("Range: bytes=199997-\r\nIf-Range: {etag}\r\n");
     let tail = send(&fixture, "GET", &big_url, &resumed).await;
-    assert_eq!(
-        (tail.text(), tail.header("Content-Range")),
-        ("789", Some("bytes 199997-199999/200000"))
-    );
+    assert_eq!(tail.header("Content-Range"), Some("bytes 199997-199999/200000"));
+    assert_eq!(tail.text(), "789");
     let head = send(&fixture, "HEAD", &small_url, "").await;
     assert!(head.has("Content-Length: 10") && head.body.is_empty());
 
@@ -494,7 +494,7 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     fs::write(&path, "0123456780").unwrap();
     File::open(&path).unwrap().set_modified(last_week).unwrap();
     let setup = Setup { hide_server_header: true, ..Setup::default() };
-    let anonymous = bind_with(dir.path(), &[corrupt], rpc_elsewhere().await, setup).await;
+    let anonymous = start(dir.path(), &[corrupt], rpc_elsewhere().await, setup).await;
     let reply = send(&anonymous, "GET", &file_url(&corrupt), "Range: bytes=0-9\r\n").await;
     assert_eq!((reply.text(), reply.header("Server")), ("0123456780", None));
     eventually("the corrupt file is deleted", || !path.exists()).await;
@@ -506,7 +506,7 @@ async fn static_routes_errors_and_speed_test() {
     let dir = tempfile::tempdir().unwrap();
     let (file, locked) = (store(dir.path(), "0123456789"), store(dir.path(), "locked"));
     fs::set_permissions(locked.local_path(dir.path()), fs::Permissions::from_mode(0o000)).unwrap();
-    let fixture = start(dir.path(), &[file, locked], rpc_elsewhere().await).await;
+    let fixture = start(dir.path(), &[file, locked], rpc_elsewhere().await, Setup::default()).await;
 
     let forbidden = get(&fixture, &file_url(&file).replace("keystamp=", "keystamp=1")).await;
     assert_eq!(forbidden.status, "HTTP/1.1 403 Forbidden");
@@ -514,14 +514,12 @@ async fn static_routes_errors_and_speed_test() {
     assert!(forbidden.has("Content-Type: text/html; charset=ISO-8859-1"));
     assert!(forbidden.header("Cache-Control").is_none());
     assert!(forbidden.header("Content-Disposition").is_none());
-    assert!(logs.has("Code=403 Bytes=28 GET /h/"));
+    logs.eventually_has("Code=403 Bytes=28 GET /h/").await;
 
     fs::remove_file(file.local_path(dir.path())).unwrap();
     let missing = get(&fixture, &file_url(&file)).await;
-    assert_eq!(
-        (missing.status.as_str(), missing.text()),
-        ("HTTP/1.1 404 Not Found", "An error has occurred. (404)")
-    );
+    assert_eq!(missing.status, "HTTP/1.1 404 Not Found");
+    assert_eq!(missing.text(), "An error has occurred. (404)");
     // 缓存里的文件打不开：500（root 照样打得开，那就不测）
     if File::open(locked.local_path(dir.path())).is_err() {
         let reply = get(&fixture, &file_url(&locked)).await;
@@ -540,7 +538,7 @@ async fn static_routes_errors_and_speed_test() {
     let post = send(&fixture, "POST", "/robots.txt", "").await;
     assert_eq!(post.status, "HTTP/1.1 405 Method Not Allowed");
     assert!(post.has("Allow: GET,HEAD") && post.text() == "An error has occurred. (405)");
-    assert!(logs.has("Code=405 Bytes=28 POST /robots.txt"));
+    logs.eventually_has("Code=405 Bytes=28 POST /robots.txt").await;
 
     // 请求行都不成样子：回 400，连接就此作罢
     let address = fixture.server.local_addr();
@@ -605,7 +603,7 @@ async fn upstream_relay_gives_up_on_wrong_lengths_and_broken_transfers() {
     downloads_settled(&fixture).await;
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     assert!(!small.local_path(dir.path()).exists());
-    assert!(logs.has("is incomplete, and will not be stored"));
+    logs.eventually_has("is incomplete, and will not be stored").await;
 }
 
 #[tokio::test]
@@ -670,8 +668,7 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
     };
 
     // 启动阶段只有 RPC 服务器连得进来，放行之后谁都行；不说 TLS 的好好收场
-    let pending = || Setup { pending: true, ..Setup::default() };
-    let gated = bind_with(dir.path(), &[], rpc_elsewhere().await, pending()).await;
+    let gated = bind_with(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
     assert!(ask(&gated, &gated.certificate).await.is_err());
     gated.server.allow_normal_connections();
     assert!(ask(&gated, &gated.certificate).await.is_ok());
@@ -688,7 +685,7 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
         async move { socket.write_all(&response(body.len(), &body)).await.unwrap() }
     })
     .await;
-    let rpc = bind_with(dir.path(), &[], rpc_server, pending()).await;
+    let rpc = bind_with(dir.path(), &[], rpc_server, Setup::default()).await;
     assert!(ask(&rpc, &rpc.certificate).await.is_ok());
     for (command, answer) in [
         ("still_alive", "I feel FANTASTIC and I'm still alive"),
@@ -717,7 +714,7 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
     assert!(ask(&rpc, &renewed).await.is_err());
     assert_eq!(get(&rpc, &command_url("refresh_certs", "")).await.status, "HTTP/1.1 200 OK");
     assert!(ask(&rpc, &renewed).await.is_ok() && ask(&rpc, &rpc.certificate).await.is_err());
-    assert!(logs.has("Installed the newly issued certificate."));
+    logs.eventually_has("Installed the newly issued certificate.").await;
 
     // 不再接连接：stopped_listening 等到真的不接了才返回；放掉 Server 端口也就关了
     let waiting = tokio::time::timeout(Duration::from_millis(10), rpc.server.stopped_listening());
@@ -746,7 +743,7 @@ async fn ticking_until(logs: &Logs, text: &str) {
 async fn silent_and_stalled_connections_are_closed() {
     let (logs, _guard) = Logs::capture();
     let dir = tempfile::tempdir().unwrap();
-    let fixture = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
     let _silent = TcpStream::connect(fixture.server.local_addr()).await.unwrap();
     ticking_until(&logs, "TLS handshake with 127.0.0.1 timed out").await;
 
@@ -768,7 +765,7 @@ async fn handshake_failure(fixture: &Fixture, host: &'static str) -> Option<rust
 #[tokio::test]
 async fn tls_session_resumption_and_strict_sni() {
     let dir = tempfile::tempdir().unwrap();
-    let open = start(dir.path(), &[], rpc_elsewhere().await).await;
+    let open = start(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
     let (returning, robots) = (visitor(&open.certificate), request("GET", "/robots.txt", ""));
     for resumed in [false, true] {
         let reply = exchange(&returning, open.server.local_addr(), &robots).await.unwrap();
@@ -779,7 +776,7 @@ async fn tls_session_resumption_and_strict_sni() {
     let refused = handshake_failure(&open, "scanner.example").await;
     assert!(matches!(refused, Some(rustls::Error::InvalidCertificate(_))));
     let setup = Setup { sni_strict: true, ..Setup::default() };
-    let strict = bind_with(dir.path(), &[], rpc_elsewhere().await, setup).await;
+    let strict = start(dir.path(), &[], rpc_elsewhere().await, setup).await;
     let refused = handshake_failure(&strict, "scanner.example").await;
     assert!(matches!(refused, Some(rustls::Error::AlertReceived(_))));
     assert!(handshake_failure(&strict, "hath.network").await.is_none());
@@ -791,7 +788,7 @@ async fn http3_startup_gate_alt_svc_marked_socket_and_0rtt() {
     let dir = tempfile::tempdir().unwrap();
 
     // 启动阶段 HTTP/3 也只让 RPC 服务器连进来，放行之后谁都行
-    let pending = Setup { http3: true, pending: true, ..Setup::default() };
+    let pending = Setup { http3: true, ..Setup::default() };
     let gated = bind_with(dir.path(), &[], rpc_elsewhere().await, pending).await;
     let visitor = quic_visitor(&gated.certificate, b"h3");
     assert!(Http3::open(&visitor, &gated).await.is_err());
@@ -803,7 +800,7 @@ async fn http3_startup_gate_alt_svc_marked_socket_and_0rtt() {
     let content = "0123456789".repeat(20_000);
     let file = store(dir.path(), &content);
     let setup = Setup { http3: true, http3_tos: 10 << 2, ..Setup::default() };
-    let marked = bind_with(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+    let marked = start(dir.path(), &[file], rpc_elsewhere().await, setup).await;
     let address = marked.http3.unwrap();
     let alt_svc = format!("h3=\":{}\"; persist=1", address.port());
     assert_eq!(get(&marked, "/robots.txt").await.header("Alt-Svc"), Some(alt_svc.as_str()));
@@ -811,7 +808,7 @@ async fn http3_startup_gate_alt_svc_marked_socket_and_0rtt() {
     let reply = http3.get(&file_url(&file)).await.unwrap();
     assert_eq!((reply.status(), reply.body().as_slice()), (StatusCode::OK, content.as_bytes()));
     assert!(reply.headers().contains_key("date") && !reply.headers().contains_key("connection"));
-    assert!(logs.has("Code=200 Bytes=200000 GET /h/"));
+    logs.eventually_has("Code=200 Bytes=200000 GET /h/").await;
     drop(http3);
     let returning = quic_visitor(&marked.certificate, b"h3");
     let mut http3 = Http3::open(&returning, &marked).await.unwrap();
@@ -830,7 +827,7 @@ async fn http3_request_bodies_cancellations_goodbyes_and_shutdown() {
     let (logs, _guard) = Logs::capture();
     let dir = tempfile::tempdir().unwrap();
     let setup = Setup { http3: true, ..Setup::default() };
-    let fixture = bind_with(dir.path(), &[], rpc_elsewhere().await, setup).await;
+    let fixture = start(dir.path(), &[], rpc_elsewhere().await, setup).await;
     let (open, url) = (|| fixture.server.open_connections(), speed_test_url(SIZE as u32));
     let visitor = quic_visitor(&fixture.certificate, b"h3");
 

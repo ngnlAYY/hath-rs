@@ -371,7 +371,7 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream, peer: Peer, _ticket: Tick
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::tests::{Logs, Setup, answering, bind_with, rpc_elsewhere, try_bind};
+    use crate::http::tests::{Logs, Setup, answering, rpc_elsewhere, start, try_bind};
 
     #[tokio::test(start_paused = true)]
     async fn sessions_of_server_commands_expire_later() {
@@ -391,7 +391,7 @@ mod tests {
         let broken = Setup { p12: Some(b"not-a-p12".to_vec()), ..Setup::default() };
         assert!(try_bind(dir.path(), &[], rpc_elsewhere().await, broken).await.is_err());
         let garbling = answering(b"garbage").await;
-        let fixture = bind_with(dir.path(), &[], garbling, Setup::default()).await;
+        let fixture = start(dir.path(), &[], garbling, Setup::default()).await;
         let server = &fixture.server;
         assert!(server.certificate_expiry() > 60_000_000_000);
         server.refresh_certificate().await;
