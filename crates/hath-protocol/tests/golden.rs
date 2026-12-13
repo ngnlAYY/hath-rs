@@ -38,15 +38,13 @@ fn credentials() -> Credentials {
     Credentials::parse(vectors("credentials")[0][0]).expect("向量里的凭据应当有效")
 }
 
-fn verdict(accepted: bool) -> &'static str {
-    if accepted { "accept" } else { "reject" }
-}
-
 #[test]
 fn hvfile_matches_java() {
     for row in vectors("hvfile") {
         let input = unescape(row[0]);
-        let actual = match HvFile::parse(&input) {
+        let parsed = HvFile::parse(&input);
+        let actual = match parsed.inspect(|file| assert_eq!(hex::encode(file.hash()), input[..40]))
+        {
             None => "null".to_owned(),
             Some(file) => format!(
                 "{file}|{}|{}|{}|{:04x}|{}",
@@ -76,7 +74,7 @@ fn keystamp_matches_java() {
     for row in vectors("keystamp") {
         let server_time = row[2].parse().unwrap();
         let accepted = credentials.verify_keystamp(row[1], row[0], server_time);
-        assert_eq!(verdict(accepted), row[3], "keystamp {:?} at {server_time}", row[1]);
+        assert_eq!(accepted, row[3] == "accept", "keystamp {:?} at {server_time}", row[1]);
     }
 }
 
@@ -86,7 +84,7 @@ fn servercmd_matches_java() {
     for row in vectors("servercmd") {
         let (time, server_time) = (row[2].parse().unwrap(), row[4].parse().unwrap());
         let accepted = credentials.verify_servercmd(row[0], row[1], time, row[3], server_time);
-        assert_eq!(verdict(accepted), row[5], "{row:?}");
+        assert_eq!(accepted, row[5] == "accept", "{row:?}");
     }
 }
 
@@ -97,7 +95,7 @@ fn speedtest_matches_java() {
         let (size, time) = (row[0].parse().unwrap(), row[1].parse().unwrap());
         let server_time = row[3].parse().unwrap();
         let accepted = credentials.verify_speedtest(size, time, row[2], server_time);
-        assert_eq!(verdict(accepted), row[4], "{row:?}");
+        assert_eq!(accepted, row[4] == "accept", "{row:?}");
     }
 }
 

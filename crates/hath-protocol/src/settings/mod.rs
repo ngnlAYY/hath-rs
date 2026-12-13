@@ -245,7 +245,7 @@ impl Settings {
 
 /// 设置名的规范形式：小写，连字符换成下划线。
 pub fn setting_key(key: &str) -> String {
-    key.to_ascii_lowercase().replace('-', "_")
+    key.chars().map(|c| if c == '-' { '_' } else { c.to_ascii_lowercase() }).collect()
 }
 
 /// 本机的 Unix 时间（秒）。
@@ -332,9 +332,18 @@ mod tests {
             assert_eq!(s.apply("disable_bwm", value), Ok(()));
             assert_eq!(s.disable_bwm, on);
         }
-        for wrong in ["TRUE", "1", "yes", ""] {
-            assert_eq!(s.apply_strict("disable-bwm", wrong), Err(ApplyError::Invalid));
-            assert_eq!(s.apply_strict("verify_cache", wrong), Err(ApplyError::Invalid));
+        let flags = "disable-bwm verify_cache disable_download_bwm skip_free_space_check \
+            disable_flood_control disable_ip_origin_check disable_file_verification disable_logging";
+        for (key, wrong) in
+            flags.split_whitespace().flat_map(|k| ["TRUE", "1", "yes", ""].map(|w| (k, w)))
+        {
+            assert_eq!(s.apply_strict(key, wrong), Err(ApplyError::Invalid), "{key}={wrong}");
+        }
+        let numbers = "min_client_build cur_client_build server_time rpc_server_port port \
+            throttle_bytes disklimit_bytes diskremaining_bytes static_range_count max_connections \
+            max_connection filesystem_blocksize max_allowed_filesize max_filename_length";
+        for key in numbers.split_whitespace() {
+            assert_eq!(s.apply(key, "x"), Err(ApplyError::Invalid), "{key}");
         }
         s.apply_strict("disable-bwm", "true").unwrap();
         assert!(s.disable_bwm && s.disable_download_bwm);

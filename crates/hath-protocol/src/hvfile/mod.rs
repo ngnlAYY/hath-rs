@@ -1,6 +1,7 @@
 //! 缓存文件标识 (fileid) 的解析与格式化，对应官方客户端的 HVFile。
 
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// 图库系统允许的文件类型。
@@ -135,40 +136,18 @@ impl HvFile {
     }
 
     fn encode<'a>(&self, buf: &'a mut [u8; 80]) -> &'a str {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut pos = 0;
-        for &b in &self.hash {
-            buf[pos] = HEX[usize::from(b >> 4)];
-            buf[pos + 1] = HEX[usize::from(b & 0x0f)];
-            pos += 2;
-        }
-        push_dash_u32(buf, &mut pos, self.size);
-        if self.xres > 0 {
-            push_dash_u32(buf, &mut pos, self.xres);
-            push_dash_u32(buf, &mut pos, self.yres);
-        }
-        buf[pos] = b'-';
-        pos += 1;
-        let kind = self.kind.as_str().as_bytes();
-        buf[pos..pos + kind.len()].copy_from_slice(kind);
-        pos += kind.len();
-        std::str::from_utf8(&buf[..pos]).unwrap_or_default()
+        let (hash, mut rest) = buf.split_at_mut(40);
+        // 缓冲区长度足够：最长的 fileid 是 40 + 11 + 6 + 6 + 4 = 67 个字节，所以写入不会失败。
+        let _ = hex::encode_to_slice(self.hash, hash);
+        let (size, kind) = (self.size, self.kind.as_str());
+        let _ = if self.xres > 0 {
+            write!(rest, "-{size}-{}-{}-{kind}", self.xres, self.yres)
+        } else {
+            write!(rest, "-{size}-{kind}")
+        };
+        let len = 80 - rest.len();
+        std::str::from_utf8(&buf[..len]).unwrap_or_default()
     }
-}
-
-fn push_dash_u32(buf: &mut [u8], pos: &mut usize, mut n: u32) {
-    buf[*pos] = b'-';
-    *pos += 1;
-    let start = *pos;
-    loop {
-        buf[*pos] = b'0' + (n % 10) as u8;
-        *pos += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    buf[start..*pos].reverse();
 }
 
 /// 规范化的 fileid。与官方客户端一样，xres 为 0 时输出三段式。
@@ -185,12 +164,9 @@ pub fn is_lower_hex(s: &str) -> bool {
 }
 
 fn parse_hash(s: &str) -> Option<[u8; 20]> {
-    if s.len() != 40 || !is_lower_hex(s) {
-        return None;
-    }
     let mut hash = [0u8; 20];
-    hex::decode_to_slice(s, &mut hash).ok()?;
-    Some(hash)
+    // decode_to_slice 会拒绝长度不是 40 的输入。
+    (is_lower_hex(s) && hex::decode_to_slice(s, &mut hash).is_ok()).then_some(hash)
 }
 
 fn decimal(s: &str, max_len: usize) -> Option<u32> {
@@ -198,21 +174,4 @@ fn decimal(s: &str, max_len: usize) -> Option<u32> {
         return None;
     }
     s.parse().ok().filter(|&n: &u32| n <= i32::MAX.unsigned_abs())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hash_exposes_decoded_bytes() {
-        let f = HvFile::parse("00112233445566778899aabbccddeeff00112233-1-jpg").unwrap();
-        assert_eq!(
-            f.hash(),
-            &[
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
-            ]
-        );
-    }
 }

@@ -1,5 +1,7 @@
 //! 客户端密钥参与的 SHA-1 签名。每一种格式都必须与官方客户端逐字节一致。
 
+use std::fmt::{self, Write};
+
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, digest};
 use subtle::ConstantTimeEq;
 
@@ -7,7 +9,6 @@ use crate::CLIENT_BUILD;
 
 const MAX_KEY_TIME_DRIFT: u64 = 300;
 const KEYSTAMP_LIFETIME: u64 = 900;
-const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn same_signature(presented: &str, expected: &str) -> bool {
     presented.as_bytes().ct_eq(expected.as_bytes()).into()
@@ -18,35 +19,47 @@ pub fn sha1_hex(data: &str) -> String {
     hex::encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, data.as_bytes()))
 }
 
-fn sha1_parts_hex(parts: &[&[u8]]) -> [u8; 40] {
-    let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-    for part in parts {
-        ctx.update(part);
+/// 把格式化的输出直接喂给 SHA-1，不经过中间字符串。
+struct Sha1(Context);
+
+impl Sha1 {
+    fn new() -> Self {
+        Self(Context::new(&SHA1_FOR_LEGACY_USE_ONLY))
     }
-    let mut out = [0u8; 40];
-    for (i, &b) in ctx.finish().as_ref().iter().enumerate() {
-        out[i * 2] = HEX[usize::from(b >> 4)];
-        out[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+
+    /// 小写十六进制的摘要。
+    fn finish(self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        // 输出缓冲区长度恰为摘要的两倍，不会失败。
+        let _ = hex::encode_to_slice(self.0.finish(), &mut out);
+        out
     }
-    out
 }
 
-fn fmt_i64(n: i64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut v = n.unsigned_abs();
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+impl Write for Sha1 {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
     }
-    if n < 0 {
-        i -= 1;
-        buf[i] = b'-';
-    }
-    &buf[i..]
+}
+
+/// 格式化 args 并求其 SHA-1。
+fn sha1_fmt(args: fmt::Arguments<'_>) -> [u8; 40] {
+    let mut sha = Sha1::new();
+    // Sha1::write_str 不会失败，Display 实现也只在写入失败时报错。
+    let _ = sha.write_fmt(args);
+    sha.finish()
+}
+
+fn as_str(hex: &[u8; 40]) -> &str {
+    std::str::from_utf8(hex).unwrap_or_default()
+}
+
+/// servercmd 与测速请求共用的校验：时效在 300 秒内，且 key 是 args 的签名。
+fn fresh_and_signed(time: i64, server_time: i64, key: &str, args: fmt::Arguments<'_>) -> bool {
+    time.abs_diff(server_time) <= MAX_KEY_TIME_DRIFT
+        && key.len() == 40
+        && key.as_bytes().ct_eq(&sha1_fmt(args)).into()
 }
 
 /// 客户端身份：ID 和 20 位字母数字密钥。
@@ -81,23 +94,11 @@ impl Credentials {
 
     /// RPC 请求的查询串（不含问号）。time 是服务器时间。
     pub fn rpc_query(&self, act: &str, add: &str, time: i64) -> String {
-        let (mut id_buf, mut time_buf) = ([0u8; 20], [0u8; 20]);
-        let hex = sha1_parts_hex(&[
-            b"hentai@home-",
-            act.as_bytes(),
-            b"-",
-            add.as_bytes(),
-            b"-",
-            fmt_i64(i64::from(self.id), &mut id_buf),
-            b"-",
-            fmt_i64(time, &mut time_buf),
-            b"-",
-            self.key.as_bytes(),
-        ]);
-        let actkey = std::str::from_utf8(&hex).unwrap_or_default();
+        let (id, key) = (self.id, &self.key);
+        let hex = sha1_fmt(format_args!("hentai@home-{act}-{add}-{id}-{time}-{key}"));
+        let actkey = as_str(&hex);
         format!(
-            "clientbuild={CLIENT_BUILD}&act={act}&add={add}&cid={}&acttime={time}&actkey={actkey}",
-            self.id
+            "clientbuild={CLIENT_BUILD}&act={act}&add={add}&cid={id}&acttime={time}&actkey={actkey}"
         )
     }
 
@@ -106,28 +107,17 @@ impl Credentials {
         let Some((time, signature)) = keystamp.split_once('-') else {
             return false;
         };
-        if signature.len() != 10 {
-            return false;
-        }
-        let Ok(parsed_time) = time.parse::<i64>() else {
+        let Ok(mut presented) = <[u8; 10]>::try_from(signature.as_bytes()) else {
             return false;
         };
-        if parsed_time.abs_diff(server_time) >= KEYSTAMP_LIFETIME {
+        let Ok(time) = time.parse::<i64>() else {
+            return false;
+        };
+        if time.abs_diff(server_time) >= KEYSTAMP_LIFETIME {
             return false;
         }
-        let mut presented = [0u8; 10];
-        for (dst, &src) in presented.iter_mut().zip(signature.as_bytes()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        let mut time_buf = [0u8; 20];
-        let expected = sha1_parts_hex(&[
-            fmt_i64(parsed_time, &mut time_buf),
-            b"-",
-            fileid.as_bytes(),
-            b"-",
-            self.key.as_bytes(),
-            b"-hotlinkthis",
-        ]);
+        presented.make_ascii_lowercase();
+        let expected = sha1_fmt(format_args!("{time}-{fileid}-{}-hotlinkthis", self.key));
         presented.ct_eq(&expected[..10]).into()
     }
 
@@ -140,63 +130,33 @@ impl Credentials {
         key: &str,
         server_time: i64,
     ) -> bool {
-        if time.abs_diff(server_time) > MAX_KEY_TIME_DRIFT || key.len() != 40 {
-            return false;
-        }
-        let (mut id_buf, mut time_buf) = ([0u8; 20], [0u8; 20]);
-        let expected = sha1_parts_hex(&[
-            b"hentai@home-servercmd-",
-            command.as_bytes(),
-            b"-",
-            additional.as_bytes(),
-            b"-",
-            fmt_i64(i64::from(self.id), &mut id_buf),
-            b"-",
-            fmt_i64(time, &mut time_buf),
-            b"-",
-            self.key.as_bytes(),
-        ]);
-        key.as_bytes().ct_eq(&expected).into()
+        let (id, secret) = (self.id, &self.key);
+        let args =
+            format_args!("hentai@home-servercmd-{command}-{additional}-{id}-{time}-{secret}");
+        fresh_and_signed(time, server_time, key, args)
     }
 
     /// 校验 /t/{size}/{time}/{key} 测速请求的时效和签名。
     pub fn verify_speedtest(&self, size: u32, time: i64, key: &str, server_time: i64) -> bool {
-        if time.abs_diff(server_time) > MAX_KEY_TIME_DRIFT || key.len() != 40 {
-            return false;
-        }
-        let (mut size_buf, mut time_buf, mut id_buf) = ([0u8; 20], [0u8; 20], [0u8; 20]);
-        let expected = sha1_parts_hex(&[
-            b"hentai@home-speedtest-",
-            fmt_i64(i64::from(size), &mut size_buf),
-            b"-",
-            fmt_i64(time, &mut time_buf),
-            b"-",
-            fmt_i64(i64::from(self.id), &mut id_buf),
-            b"-",
-            self.key.as_bytes(),
-        ]);
-        key.as_bytes().ct_eq(&expected).into()
+        let (id, secret) = (self.id, &self.key);
+        let args = format_args!("hentai@home-speedtest-{size}-{time}-{id}-{secret}");
+        fresh_and_signed(time, server_time, key, args)
     }
 
     /// 向上游取文件时发送的 Hath-Request 头。
     pub fn hath_request(&self, fileid: &str) -> String {
-        let hex = sha1_parts_hex(&[self.key.as_bytes(), fileid.as_bytes()]);
-        let sig = std::str::from_utf8(&hex).unwrap_or_default();
-        format!("{}-{sig}", self.id)
+        let hex = sha1_fmt(format_args!("{}{fileid}", self.key));
+        format!("{}-{}", self.id, as_str(&hex))
     }
 
     /// 服务器对 RPC 响应的签名：{time}-{key} 之后接上每一个数据行，各带一个前导换行。
     pub fn response_signature(&self, time: i32, lines: &[&str]) -> String {
-        let mut time_buf = [0u8; 20];
-        let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
-        ctx.update(fmt_i64(i64::from(time), &mut time_buf));
-        ctx.update(b"-");
-        ctx.update(self.key.as_bytes());
+        let mut sha = Sha1::new();
+        let _ = write!(sha, "{time}-{}", self.key);
         for line in lines {
-            ctx.update(b"\n");
-            ctx.update(line.as_bytes());
+            let _ = write!(sha, "\n{line}");
         }
-        hex::encode(ctx.finish())
+        as_str(&sha.finish()).to_owned()
     }
 
     /// client_login 文件的内容：{id}-{key}。

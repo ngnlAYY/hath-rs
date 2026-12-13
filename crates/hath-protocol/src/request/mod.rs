@@ -106,19 +106,17 @@ pub fn route(
             },
             _ => Route::Reject(400),
         },
-        Some("servercmd") if from_rpc_server => {
-            match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                (Some(command), Some(additional), Some(time), Some(key))
-                    if time.parse().is_ok_and(|time| {
+        Some("servercmd") => match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some(command), Some(additional), Some(time), Some(key))
+                if from_rpc_server
+                    && time.parse().is_ok_and(|time| {
                         credentials.verify_servercmd(command, additional, time, key, server_time)
                     }) =>
-                {
-                    Route::Command(Command::parse(command, additional))
-                }
-                _ => Route::Reject(403),
+            {
+                Route::Command(Command::parse(command, additional))
             }
-        }
-        Some("servercmd") => Route::Reject(403),
+            _ => Route::Reject(403),
+        },
         Some("favicon.ico") if parts.next().is_none() => Route::Favicon,
         Some("robots.txt") if parts.next().is_none() => Route::Robots,
         _ => Route::Reject(404),
@@ -131,14 +129,12 @@ fn file_route(
     credentials: &Credentials,
     server_time: i64,
 ) -> Route {
-    let additional = Additional(additional);
-    if !additional
-        .get("keystamp")
+    if !field(additional, "keystamp")
         .is_some_and(|ks| credentials.verify_keystamp(ks, fileid, server_time))
     {
         return Route::Reject(403);
     }
-    match (HvFile::parse(fileid), additional.get("fileindex"), additional.get("xres")) {
+    match (HvFile::parse(fileid), field(additional, "fileindex"), field(additional, "xres")) {
         (Some(file), Some(fileindex), Some(xres))
             if is_digits(fileindex) && (xres == "org" || is_digits(xres)) =>
         {
@@ -150,11 +146,10 @@ fn file_route(
 
 impl Command {
     fn parse(command: &str, additional: &str) -> Self {
-        let additional = Additional(additional);
         if command.eq_ignore_ascii_case("still_alive") {
             Self::StillAlive
         } else if command.eq_ignore_ascii_case("speed_test") {
-            match additional.get("testsize") {
+            match field(additional, "testsize") {
                 None => Self::SpeedTest(DEFAULT_SPEED_TEST_SIZE),
                 Some(size) => size.parse().map_or(Self::Invalid, Self::SpeedTest),
             }
@@ -173,30 +168,28 @@ impl Command {
 }
 
 impl ProxyTest {
-    fn parse(additional: Additional<'_>) -> Option<Self> {
+    fn parse(additional: &str) -> Option<Self> {
+        let get = |key| field(additional, key);
         Some(Self {
-            protocol: additional.get("protocol").unwrap_or("http").to_owned(),
-            hostname: additional.get("hostname")?.to_owned(),
-            port: additional.get("port")?.parse().ok()?,
-            size: additional.get("testsize")?.parse().ok()?,
-            count: additional.get("testcount")?.parse().ok()?,
-            time: additional.get("testtime")?.parse().ok()?,
-            key: additional.get("testkey")?.to_owned(),
+            protocol: get("protocol").unwrap_or("http").to_owned(),
+            hostname: get("hostname")?.to_owned(),
+            port: get("port")?.parse().ok()?,
+            size: get("testsize")?.parse().ok()?,
+            count: get("testcount")?.parse().ok()?,
+            time: get("testtime")?.parse().ok()?,
+            key: get("testkey")?.to_owned(),
         })
     }
 }
 
-struct Additional<'a>(&'a str);
-
-impl<'a> Additional<'a> {
-    fn get(&self, key: &str) -> Option<&'a str> {
-        // 重复的键以最后一个为准；不足三个字符的条目不可能是 k=v，与官方客户端一致直接忽略
-        self.0
-            .rsplit(';')
-            .filter(|pair| pair.len() > 2)
-            .filter_map(|pair| pair.split_once('='))
-            .find_map(|(k, v)| (k == key).then_some(v))
-    }
+/// additional 里 key=value;key=value 形式的某一项。重复的键以最后一个为准；
+/// 不足三个字符的条目不可能是 k=v，与官方客户端一致直接忽略。
+fn field<'a>(additional: &'a str, key: &str) -> Option<&'a str> {
+    additional
+        .rsplit(';')
+        .filter(|pair| pair.len() > 2)
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
 }
 
 fn is_digits(s: &str) -> bool {
@@ -228,7 +221,12 @@ mod tests {
         let expected = ProxyTest { protocol: "http".to_owned(), ..expected };
         assert_eq!(Command::parse("threaded_proxy_test", &plain), Command::ProxyTest(expected));
 
-        let incomplete = additional.replace("port=443;", "");
-        assert_eq!(Command::parse("threaded_proxy_test", &incomplete), Command::Invalid);
+        for key in ["hostname", "port", "testsize", "testcount", "testtime", "testkey"] {
+            let pairs: Vec<_> = additional.split(';').filter(|p| !p.starts_with(key)).collect();
+            let incomplete = Command::parse("threaded_proxy_test", &pairs.join(";"));
+            assert_eq!(incomplete, Command::Invalid, "{key}");
+        }
+        let unparsable = additional.replace("port=443", "port=99999");
+        assert_eq!(Command::parse("threaded_proxy_test", &unparsable), Command::Invalid);
     }
 }
