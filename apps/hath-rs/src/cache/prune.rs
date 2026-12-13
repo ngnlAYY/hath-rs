@@ -37,19 +37,16 @@ impl Cache {
         let cutoff = oldest + prune_window(now.duration_since(oldest).unwrap_or_default());
         let dir = self.range_dir(range);
         debug!("Cache: pruning static range {range:04x}");
-
-        let mut entries: Vec<_> = match read_dir(&dir) {
-            Ok(entries) => entries.collect(),
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
             Err(error) => {
                 warn!("Cache: no longer tracking static range {range:04x}: {error}");
                 self.state.lock().forget(range);
                 return again;
             }
         };
-        #[cfg(unix)]
-        entries.sort_by_key(|entry| entry.as_ref().map_or(0, std::os::unix::fs::DirEntryExt::ino));
 
-        let mut remaining_oldest: Option<SystemTime> = None;
+        let mut remaining_oldest = None;
         let mut working = Instant::now();
         for entry in entries {
             let found = entry.ok().and_then(|entry| {
@@ -63,7 +60,13 @@ impl Cache {
                 match self.delete(&file) {
                     Ok(_) => {
                         debug!("Cache: pruned {file}");
-                        if !pause(self.pace(limit, working.elapsed())) {
+                        // 超过上限时歇得和干活一样久，否则温和地慢慢删
+                        let rest = if self.size_with_overhead() > limit {
+                            working.elapsed()
+                        } else {
+                            GENTLE_PAUSE
+                        };
+                        if !pause(rest) {
                             return again;
                         }
                         working = Instant::now();
@@ -75,8 +78,7 @@ impl Cache {
                     }
                 }
             }
-            remaining_oldest =
-                Some(remaining_oldest.map_or(modified, |oldest| oldest.min(modified)));
+            remaining_oldest = Some(remaining_oldest.unwrap_or(modified).min(modified));
         }
 
         let mut state = self.state.lock();
@@ -92,20 +94,12 @@ impl Cache {
         }
         again
     }
-
-    fn pace(&self, limit: u64, worked: Duration) -> Duration {
-        if self.size_with_overhead() > limit { worked } else { GENTLE_PAUSE }
-    }
 }
 
+/// 最旧的文件越旧，一轮淘汰的时间窗口越宽。
 pub(super) fn prune_window(age: Duration) -> Duration {
-    if age > 180 * DAY {
-        30 * DAY
-    } else if age > 90 * DAY {
-        7 * DAY
-    } else if age > 30 * DAY {
-        3 * DAY
-    } else {
-        DAY
-    }
+    let windows = [(180, 30), (90, 7), (30, 3)];
+    let days =
+        windows.into_iter().find(|&(older, _)| age > older * DAY).map_or(1, |(_, days)| days);
+    days * DAY
 }

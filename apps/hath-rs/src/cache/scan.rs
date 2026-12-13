@@ -1,7 +1,7 @@
 //! 清点：扫描缓存目录里的文件、算大小，并删掉残缺或不再归本客户端负责的文件。
 
 use std::borrow::Borrow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, DirEntry, File};
 use std::io::{self, Read};
 use std::path::Path;
@@ -30,13 +30,10 @@ impl Cache {
         current: impl Fn() -> S + Sync,
         workers: usize,
     ) {
-        let queue: VecDeque<u16> = self.state.lock().unscanned.iter().copied().collect();
-        let queue = Mutex::new(queue);
+        let queue = Mutex::new(self.state.lock().unscanned.clone().into_iter());
+        let next = || queue.lock().next();
         let work = || {
-            loop {
-                let Some(range) = queue.lock().pop_front() else {
-                    return;
-                };
+            while let Some(range) = next() {
                 self.scan_range(range, current().borrow());
             }
         };
@@ -75,8 +72,8 @@ impl Cache {
             state.remembered.remove(&range)
         };
         let dir = self.range_dir(range);
-        let mut entries: Vec<_> = match read_dir(&dir) {
-            Ok(entries) => entries.collect(),
+        let entries = match read_dir(&dir) {
+            Ok(entries) => entries,
             Err(error) => {
                 warn!("Cache: skipped static range {range:04x}: {error}");
                 self.state.lock().unscanned.remove(&range);
@@ -95,9 +92,6 @@ impl Cache {
             return;
         }
 
-        // 按 inode 排序以尽量顺序读取机械盘元数据
-        #[cfg(unix)]
-        entries.sort_by_key(|entry| entry.as_ref().map_or(0, std::os::unix::fs::DirEntryExt::ino));
         let recent = SystemTime::now() - LRU_WINDOW;
         let mut found: Option<Tally> = None;
         for entry in entries {
@@ -109,10 +103,7 @@ impl Cache {
                     continue;
                 }
             };
-            let tally = found.get_or_insert(Tally { count: 0, size: 0, oldest: modified });
-            tally.count += 1;
-            tally.size += u64::from(file.size());
-            tally.oldest = tally.oldest.min(modified);
+            found.get_or_insert_with(|| Tally::new(modified)).add(u64::from(file.size()), modified);
             if modified > recent {
                 self.mark_lru(&file);
             }
