@@ -41,17 +41,17 @@ pub(crate) async fn open(
     port: u16,
     lifetime: u32,
 ) -> Result<Service, String> {
-    let mut search = Search::start(targets, origin, wait)
-        .await
-        .map_err(|error| format!("could not search the local network: {error}"))?;
-    let mut failure = "no router answered the search".to_owned();
-    while let Some((host, path)) = search.next().await {
-        match open_at(origin, host, &path, protocol, port, lifetime).await {
-            Ok(service) => return Ok(service),
-            Err(reason) => failure = reason,
+    first(targets, origin, wait, |host, services| async move {
+        let mut failure = unmapping(host);
+        for mut service in services {
+            match service.map(protocol, port, lifetime).await {
+                Ok(()) => return Ok(service),
+                Err(reason) => failure = reason,
+            }
         }
-    }
-    Err(failure)
+        Err(failure)
+    })
+    .await
 }
 
 /// 发现 UPnP 路由器并查询其外网地址，不修改任何映射。
@@ -60,18 +60,7 @@ pub(crate) async fn look(
     origin: Origin,
     wait: Duration,
 ) -> Result<(Ipv4Addr, Result<Ipv4Addr, String>), String> {
-    let mut search = Search::start(targets, origin, wait)
-        .await
-        .map_err(|error| format!("could not search the local network: {error}"))?;
-    let mut failure = "no router answered the search".to_owned();
-    while let Some((host, path)) = search.next().await {
-        let services = match services(origin, host, &path).await {
-            Ok(services) => services,
-            Err(reason) => {
-                failure = reason;
-                continue;
-            }
-        };
+    first(targets, origin, wait, |host, services| async move {
         let mut outer = Err(unmapping(host));
         for service in &services {
             outer = service.outer_address().await;
@@ -79,43 +68,43 @@ pub(crate) async fn look(
                 break;
             }
         }
-        if !services.is_empty() {
-            return Ok((*host.ip(), outer));
-        }
-        failure = unmapping(host);
-    }
-    Err(failure)
+        if services.is_empty() { Err(unmapping(host)) } else { Ok((*host.ip(), outer)) }
+    })
+    .await
 }
 
-async fn open_at(
+/// 搜索路由器，对每个答复的设备读出端口映射服务交给 `attempt`，返回第一个成功的结果或最后的原因。
+async fn first<T, F: Future<Output = Result<T, String>>>(
+    targets: &[SocketAddrV4],
     origin: Origin,
-    host: SocketAddrV4,
-    path: &str,
-    protocol: Protocol,
-    port: u16,
-    lifetime: u32,
-) -> Result<Service, String> {
-    let mut failure = unmapping(host);
-    for mut service in services(origin, host, path).await? {
-        match service.map(protocol, port, lifetime).await {
-            Ok(()) => return Ok(service),
+    wait: Duration,
+    mut attempt: impl FnMut(SocketAddrV4, Vec<Service>) -> F,
+) -> Result<T, String> {
+    let mut search = Search::start(targets, origin, wait)
+        .await
+        .map_err(|error| format!("could not search the local network: {error}"))?;
+    let mut failure = "no router answered the search".to_owned();
+    while let Some((host, path)) = search.next().await {
+        let attempted = async {
+            let description = match http::get(origin, host, &path).await {
+                Ok((200, description)) => description,
+                Ok((status, _)) => {
+                    return Err(format!("{host} answered {status} when asked to describe itself"));
+                }
+                Err(error) => {
+                    return Err(format!("could not read the description of {host}: {error}"));
+                }
+            };
+            let endpoints = description::endpoints(&description, host, &path).into_iter();
+            let service = |endpoint| Service { endpoint, origin, permanent: false, mapped: None };
+            attempt(host, endpoints.map(service).collect()).await
+        };
+        match attempted.await {
+            Ok(found) => return Ok(found),
             Err(reason) => failure = reason,
         }
     }
     Err(failure)
-}
-
-async fn services(origin: Origin, host: SocketAddrV4, path: &str) -> Result<Vec<Service>, String> {
-    let description = match http::get(origin, host, path).await {
-        Ok((200, description)) => description,
-        Ok((status, _)) => {
-            return Err(format!("{host} answered {status} when asked to describe itself"));
-        }
-        Err(error) => return Err(format!("could not read the description of {host}: {error}")),
-    };
-    let endpoints = description::endpoints(&description, host, path);
-    let service = |endpoint| Service { endpoint, origin, permanent: false, mapped: None };
-    Ok(endpoints.into_iter().map(service).collect())
 }
 
 fn unmapping(host: SocketAddrV4) -> String {
@@ -174,6 +163,7 @@ impl Service {
             .ok_or_else(|| "the router has no outer address to tell".to_owned())
     }
 
+    /// 添加映射；路由器只收永不过期的映射时改用租期 0 再试，之后一直如此。
     async fn request(
         &mut self,
         protocol: Protocol,
@@ -181,38 +171,30 @@ impl Service {
         lifetime: u32,
         client: Ipv4Addr,
     ) -> Result<(), Fault> {
-        let lease = if self.permanent { 0 } else { lifetime };
-        match self.add(protocol, port, lease, client).await {
-            Err(Fault { code: Some(ONLY_PERMANENT), .. }) if !self.permanent => {
-                info!(
-                    "The router at {} only keeps port mappings that never expire; this one stays behind if the client is killed",
-                    self.router()
-                );
-                self.permanent = true;
-                self.add(protocol, port, 0, client).await
+        loop {
+            let lease = if self.permanent { 0 } else { lifetime };
+            let arguments = format!(
+                "{}<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
+                entry(protocol, port)
+            );
+            match self.invoke("AddPortMapping", &arguments).await {
+                Err(Fault { code: Some(ONLY_PERMANENT), .. }) if !self.permanent => {
+                    info!(
+                        "The router at {} only keeps port mappings that never expire; this one stays behind if the client is killed",
+                        self.router()
+                    );
+                    self.permanent = true;
+                }
+                added => return added.map(drop),
             }
-            added => added,
         }
     }
 
     async fn left_behind(&self, protocol: Protocol, port: u16) -> Option<Ipv4Addr> {
         let last = self.mapped?;
         let kept = self.invoke("GetSpecificPortMappingEntry", &entry(protocol, port)).await.ok()?;
-        let holder = description::text(&kept, "NewInternalClient")?.parse::<Ipv4Addr>().ok()?;
-        (last == holder).then_some(last)
-    }
-
-    async fn add(
-        &self,
-        protocol: Protocol,
-        port: u16,
-        lease: u32,
-        client: Ipv4Addr,
-    ) -> Result<(), Fault> {
-        let arguments = format!(
-            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>"
-        );
-        self.invoke("AddPortMapping", &arguments).await.map(drop)
+        let holder = description::text(&kept, "NewInternalClient");
+        holder.is_some_and(|holder| holder == last.to_string()).then_some(last)
     }
 
     async fn invoke(&self, action: &str, arguments: &str) -> Result<String, Fault> {
@@ -254,212 +236,97 @@ fn fault(status: u16, reply: &str) -> Fault {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-    use std::sync::{Arc, Mutex};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, UdpSocket};
-
     use super::*;
+    use crate::nat::tests::{Router, logs, tcp};
 
-    const KIND: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
     const HOME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
     const MOVED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
     const NEIGHBOUR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
-
-    struct Table {
-        holder: Option<Ipv4Addr>,
-        locked: bool,
-        actions: Vec<String>,
-    }
-
-    async fn router(holder: Option<Ipv4Addr>) -> (Service, Arc<Mutex<Table>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(host) = listener.local_addr().unwrap() else { unreachable!() };
-        let table = Arc::new(Mutex::new(Table { holder, locked: false, actions: Vec::new() }));
-        let kept = table.clone();
-        tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut req = Vec::new();
-                while !req.ends_with(b"</s:Envelope>\r\n") {
-                    req.push(stream.read_u8().await.unwrap());
-                }
-                let req = String::from_utf8(req).unwrap();
-                let reply = answer(&mut kept.lock().unwrap(), &req);
-                stream.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
-        let endpoint = Endpoint { kind: KIND.to_owned(), host, path: "/ctl".to_owned() };
-        (
-            Service {
-                endpoint,
-                origin: Origin { address: HOME, interface: None },
-                permanent: false,
-                mapped: None,
-            },
-            table,
-        )
-    }
-
-    fn answer(table: &mut Table, request: &str) -> String {
-        let (_, action) = request.split_once(&format!("SOAPAction: \"{KIND}#")).unwrap();
-        let action = action.split('"').next().unwrap();
-        table.actions.push(action.to_owned());
-        let client = description::text(request, "NewInternalClient").map(|c| c.parse().unwrap());
-        let (status, body) = match action {
-            "AddPortMapping" if table.holder.is_none_or(|holder| Some(holder) == client) => {
-                table.holder = client;
-                (200, String::new())
-            }
-            "AddPortMapping" => (
-                500,
-                "<errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription>"
-                    .to_owned(),
-            ),
-            "DeletePortMapping" if table.locked => (
-                500,
-                "<errorCode>606</errorCode><errorDescription>Action not authorized</errorDescription>"
-                    .to_owned(),
-            ),
-            "DeletePortMapping" => {
-                table.holder = None;
-                (200, String::new())
-            }
-            "GetSpecificPortMappingEntry" => match table.holder {
-                Some(holder) => (200, format!("<NewInternalClient>{holder}</NewInternalClient>")),
-                None => (
-                    500,
-                    "<errorCode>714</errorCode><errorDescription>NoSuchEntryInArray</errorDescription>"
-                        .to_owned(),
-                ),
-            },
-            other => panic!("unexpected {other}"),
-        };
-        format!("HTTP/1.1 {status} Answered\r\nContent-Length: {}\r\n\r\n{body}", body.len())
-    }
+    const WAIT: Duration = Duration::from_millis(50);
+    const ANYWHERE: Origin = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
 
     #[tokio::test]
-    async fn conflict_recovery_neighbour_respect_and_removal_error() {
-        let (mut service, table) = router(None).await;
-        service.map(Protocol::Tcp, 443, 3600).await.unwrap();
-        assert_eq!(table.lock().unwrap().holder, Some(HOME));
-        service.origin.address = MOVED;
-        service.map(Protocol::Tcp, 443, 3600).await.unwrap();
-        {
-            let t = table.lock().unwrap();
-            assert_eq!(t.holder, Some(MOVED));
-            assert_eq!(
-                t.actions,
-                [
-                    "AddPortMapping",
-                    "AddPortMapping",
-                    "GetSpecificPortMappingEntry",
-                    "DeletePortMapping",
-                    "AddPortMapping"
-                ]
-            );
-        }
-
+    async fn only_the_mapping_this_client_left_behind_is_removed() {
+        let _logs = logs();
+        let router = Router::start().await;
+        let at = |address| Origin { address, interface: None };
         let conflict = "the router refused: ConflictInMappingEntry (error 718)";
-        let (mut s1, t1) = router(Some(NEIGHBOUR)).await;
-        assert_eq!(s1.map(Protocol::Tcp, 443, 3600).await.unwrap_err(), conflict);
-        assert_eq!(t1.lock().unwrap().actions, ["AddPortMapping"]);
-
-        let (mut s2, t2) = router(None).await;
-        s2.map(Protocol::Tcp, 443, 3600).await.unwrap();
-        t2.lock().unwrap().holder = Some(NEIGHBOUR);
-        assert_eq!(s2.map(Protocol::Tcp, 443, 3600).await.unwrap_err(), conflict);
-
-        let (mut s3, t3) = router(None).await;
-        s3.map(Protocol::Tcp, 443, 3600).await.unwrap();
-        t3.lock().unwrap().locked = true;
-        s3.origin.address = MOVED;
-        let err = s3.map(Protocol::Tcp, 443, 3600).await.unwrap_err();
-        assert!(
-            err.contains("is in the way and could not be removed") && err.contains("606"),
-            "{err}"
+        router.table.lock().unwrap().holder = Some(NEIGHBOUR);
+        let opened = open(&[router.search], at(HOME), WAIT, Protocol::Tcp, 443, 3600).await;
+        assert_eq!(opened.err().unwrap(), conflict);
+        router.table.lock().unwrap().holder = None;
+        let mut service =
+            open(&[router.search], at(HOME), WAIT, Protocol::Tcp, 443, 3600).await.unwrap();
+        // 本机换了地址，先前留下的映射挡路：删掉再加
+        service.origin = at(MOVED);
+        service.map(Protocol::Tcp, 443, 3600).await.unwrap();
+        let actions: Vec<_> =
+            router.table.lock().unwrap().calls.drain(..).map(|(action, _)| action).collect();
+        assert_eq!(
+            actions,
+            [
+                "AddPortMapping",
+                "AddPortMapping",
+                "AddPortMapping",
+                "GetSpecificPortMappingEntry",
+                "DeletePortMapping",
+                "AddPortMapping"
+            ]
         );
+        // 别人的映射不动
+        router.table.lock().unwrap().holder = Some(NEIGHBOUR);
+        assert_eq!(service.map(Protocol::Tcp, 443, 3600).await.unwrap_err(), conflict);
+        assert_eq!(router.table.lock().unwrap().holder, Some(NEIGHBOUR));
+        // 自己留下的删不掉时说清楚
+        router.table.lock().unwrap().holder = Some(MOVED);
+        router.table.lock().unwrap().locked = true;
+        service.origin = at(HOME);
+        let error = service.map(Protocol::Tcp, 443, 3600).await.unwrap_err();
+        assert!(error.contains("for 127.0.0.5 is in the way and could not be removed"), "{error}");
+        assert!(error.ends_with("Action not authorized (error 606)"), "{error}");
     }
 
-    #[tokio::test]
-    async fn description_and_soap_error_paths() {
-        let origin = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let SocketAddr::V4(closed) = closed else { unreachable!() };
-        assert!(
-            services(origin, closed, "/x")
-                .await
-                .err()
-                .unwrap()
-                .contains("could not read the description")
-        );
-
-        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(http_addr) = http.local_addr().unwrap() else { unreachable!() };
-        let ssdp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let SocketAddr::V4(search) = ssdp.local_addr().unwrap() else { unreachable!() };
-        tokio::spawn(async move {
-            let mut buf = [0; 1024];
-            for _ in 0..6 {
-                let (_, from) = ssdp.recv_from(&mut buf).await.unwrap();
-                let ans = format!(
-                    "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\nLOCATION: http://{http_addr}/desc.xml\r\n\r\n"
-                );
-                let _ = ssdp.send_to(ans.as_bytes(), from).await;
-            }
-        });
-        tokio::spawn(async move {
-            for body in [
+    #[tokio::test(start_paused = true)]
+    async fn routers_that_cannot_be_used_are_told_apart() {
+        let router = Router::start().await;
+        let search = [router.search];
+        for (described, reason) in [
+            (
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
-                "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<root></root>",
-                "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<root></root>",
-            ] {
-                let (mut s, _) = http.accept().await.unwrap();
-                let mut b = [0; 512];
-                let _ = s.read(&mut b).await;
-                let _ = s.write_all(body.as_bytes()).await;
-            }
-        });
-        let wait = Duration::from_millis(50);
-        assert!(look(&[search], origin, wait).await.unwrap_err().contains("answered 404"));
-        assert!(
-            open(&[search], origin, wait, Protocol::Tcp, 80, 60)
-                .await
-                .err()
-                .unwrap()
-                .contains("does not map ports")
-        );
-        assert!(look(&[search], origin, wait).await.unwrap_err().contains("does not map ports"));
-
-        let svc = Service {
-            endpoint: Endpoint { kind: KIND.to_owned(), host: closed, path: "/ctl".to_owned() },
-            origin,
-            permanent: false,
-            mapped: None,
-        };
-        assert!(svc.unmap(Protocol::Tcp, 80).await.unwrap_err().contains("no answer from"));
+                "answered 404 when asked to describe itself",
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n<root></root>", "does not map ports"),
+            ("", "could not read the description of"),
+        ] {
+            router.table.lock().unwrap().described = Some(described);
+            assert!(look(&search, ANYWHERE, WAIT).await.unwrap_err().contains(reason), "{reason}");
+            let opened = open(&search, ANYWHERE, WAIT, Protocol::Tcp, 80, 60).await;
+            assert!(opened.err().unwrap().contains(reason), "{reason}");
+        }
+        router.table.lock().unwrap().described = None;
+        for (outer, reason) in [
+            ("0.0.0.0", "the router has no outer address to tell"),
+            ("", "the router refused: ActionFailed (error 501)"),
+        ] {
+            router.table.lock().unwrap().outer = outer;
+            assert_eq!(look(&search, ANYWHERE, WAIT).await.unwrap().1.unwrap_err(), reason);
+        }
+        let searched = look(&[], ANYWHERE, WAIT).await.unwrap_err();
+        assert!(searched.starts_with("could not search the local network"), "{searched}");
+        let nowhere = Origin { interface: Some("no-such-nic0"), ..ANYWHERE };
+        let (_, closed) = tcp().await;
+        let endpoint = Endpoint { kind: String::new(), host: closed, path: "/".to_owned() };
+        let mut gone = Service { endpoint, origin: ANYWHERE, permanent: false, mapped: None };
+        assert!(gone.unmap(Protocol::Tcp, 80).await.unwrap_err().starts_with("no answer from"));
+        gone.origin = nowhere;
+        assert!(gone.map(Protocol::Tcp, 80, 60).await.unwrap_err().starts_with("no route to"));
     }
 
     #[test]
-    fn fault_formatting_cases() {
-        let f1 = fault(
-            500,
-            "<errorCode>718</errorCode><errorDescription>ConflictInMappingEntry</errorDescription>",
-        );
-        assert_eq!(
-            (f1.code, f1.reason.as_str()),
-            (Some(718), "the router refused: ConflictInMappingEntry (error 718)")
-        );
-        let f2 = fault(
-            500,
-            "<errorCode>501</errorCode><errorDescription>a\u{1b}[31m</errorDescription>",
-        );
-        assert_eq!((f2.code, f2.reason.as_str()), (Some(501), "the router refused with error 501"));
-        let f3 = fault(404, "<html>Not Found</html>");
-        assert_eq!(
-            (f3.code, f3.reason.as_str()),
-            (None, "the router answered with HTTP status 404")
-        );
+    fn what_a_router_says_is_repeated_only_when_it_is_plain_text() {
+        let said = |reply| fault(500, reply).reason;
+        let control = "<errorCode>501</errorCode><errorDescription>a\u{1b}[31m</errorDescription>";
+        assert_eq!(said(control), "the router refused with error 501");
+        assert_eq!(said("<html>Not Found</html>"), "the router answered with HTTP status 500");
     }
 }

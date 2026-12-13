@@ -1,6 +1,5 @@
 //! 轻量 HTTP/1.1 客户端（仅供 UPnP 设备描述与 SOAP 控制调用）。
 
-use std::borrow::Cow;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -41,7 +40,7 @@ pub(crate) async fn get(
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
-    exchange(origin, host, request.as_bytes()).await
+    exchange(origin, host, request).await
 }
 
 pub(crate) async fn post(
@@ -55,46 +54,40 @@ pub(crate) async fn post(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: {soap_action}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    exchange(origin, host, request.as_bytes()).await
+    exchange(origin, host, request).await
 }
 
-async fn exchange(origin: Origin, host: SocketAddrV4, request: &[u8]) -> io::Result<(u16, String)> {
-    let mut reply = Vec::new();
-    let in_time = match timeout(LIMIT, converse(origin, host, request, &mut reply)).await {
-        Ok(conversed) => conversed.map(|()| true)?,
-        Err(_) => false,
-    };
-    parse(&reply).ok_or_else(|| {
-        if in_time {
-            io::Error::new(io::ErrorKind::InvalidData, "the reply is not HTTP")
-        } else {
-            io::ErrorKind::TimedOut.into()
-        }
-    })
-}
-
-async fn converse(
+/// 发出请求并读答复，直到对方关闭连接、答复读全或超时；超时前读到的部分仍会拿去解析。
+async fn exchange(
     origin: Origin,
     host: SocketAddrV4,
-    request: &[u8],
-    reply: &mut Vec<u8>,
-) -> io::Result<()> {
-    let mut stream = origin.tcp()?.connect(host.into()).await?;
-    stream.write_all(request).await?;
-    let mut buffer = [0; 4096];
-    loop {
-        let read = stream.read(&mut buffer).await?;
-        if read == 0 {
-            return Ok(());
+    request: String,
+) -> io::Result<(u16, String)> {
+    let mut reply = Vec::new();
+    let conversing = async {
+        let mut stream = origin.tcp()?.connect(host.into()).await?;
+        stream.write_all(request.as_bytes()).await?;
+        let mut buffer = [0; 4096];
+        while !complete(&reply) {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            reply.extend_from_slice(&buffer[..read]);
+            if reply.len() > MAX_REPLY {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "the reply is too long"));
+            }
         }
-        reply.extend_from_slice(&buffer[..read]);
-        if reply.len() > MAX_REPLY {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the reply is too long"));
+        Ok(())
+    };
+    let failure = match timeout(LIMIT, conversing).await {
+        Ok(conversed) => {
+            conversed?;
+            io::Error::new(io::ErrorKind::InvalidData, "the reply is not HTTP")
         }
-        if complete(reply) {
-            return Ok(());
-        }
-    }
+        Err(_) => io::ErrorKind::TimedOut.into(),
+    };
+    parse(&reply).ok_or(failure)
 }
 
 fn complete(reply: &[u8]) -> bool {
@@ -114,8 +107,8 @@ struct Head {
 
 fn head(reply: &[u8]) -> Option<Head> {
     let end = reply.windows(4).position(|window| window == b"\r\n\r\n")?;
-    let mut lines = std::str::from_utf8(reply.get(..end)?).ok()?.split("\r\n");
-    let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+    let mut lines = std::str::from_utf8(&reply[..end]).ok()?.split("\r\n");
+    let status = lines.next().and_then(|line| line.split(' ').nth(1)?.parse().ok())?;
     let mut head = Head { status, body: end + 4, length: None, chunked: false };
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         if name.eq_ignore_ascii_case("content-length") {
@@ -129,11 +122,11 @@ fn head(reply: &[u8]) -> Option<Head> {
 
 fn parse(reply: &[u8]) -> Option<(u16, String)> {
     let head = head(reply)?;
-    let body = reply.get(head.body..)?;
-    let body: Cow<'_, [u8]> = if head.chunked {
-        Cow::Owned(dechunk(body))
+    let body = &reply[head.body..];
+    let body = if head.chunked {
+        dechunk(body)
     } else {
-        Cow::Borrowed(head.length.and_then(|length| body.get(..length)).unwrap_or(body))
+        head.length.and_then(|length| body.get(..length)).unwrap_or(body).to_vec()
     };
     Some((head.status, String::from_utf8_lossy(&body).into_owned()))
 }
@@ -158,17 +151,17 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nat::tests::scripted;
 
     #[test]
-    fn url_splitting_and_http_reply_parsing() {
-        let host = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 5000);
+    fn only_plain_http_urls_of_an_ipv4_host_are_followed() {
+        let router = |port| SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), port);
         assert_eq!(
             split_url("http://192.168.1.1:5000/rootDesc.xml"),
-            Some((host, "/rootDesc.xml"))
+            Some((router(5000), "/rootDesc.xml"))
         );
-        assert_eq!(split_url("http://192.168.1.1:5000"), Some((host, "/")));
-        let default = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 1), 80);
-        assert_eq!(split_url("http://192.168.1.1/ctl?x=1"), Some((default, "/ctl?x=1")));
+        assert_eq!(split_url("http://192.168.1.1:5000"), Some((router(5000), "/")));
+        assert_eq!(split_url("http://192.168.1.1/ctl?x=1"), Some((router(80), "/ctl?x=1")));
         for bad in [
             "https://192.168.1.1/",
             "http://router.lan/",
@@ -179,26 +172,56 @@ mod tests {
         ] {
             assert_eq!(split_url(bad), None, "{bad}");
         }
+    }
 
-        assert_eq!(
-            parse(b"HTTP/1.1 500 Internal Server Error\r\nCONTENT-LENGTH: 5\r\n\r\nhelloEXTRA"),
-            Some((500, "hello".to_owned()))
-        );
-        assert_eq!(parse(b"HTTP/1.0 200 OK\r\n\r\nall of it"), Some((200, "all of it".to_owned())));
-        assert_eq!(parse(b"HTTP/1.1 200 OK\r\nContent-Le"), None);
-        assert_eq!(parse(b"garbage\r\n\r\n"), None);
-
-        assert!(!complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell"));
-        assert!(complete(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"));
+    #[test]
+    fn replies_end_where_their_length_or_last_chunk_says() {
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(!complete(format!("{chunked}4\r\n<roo\r\n").as_bytes()));
-        assert!(complete(format!("{chunked}4\r\n<roo\r\n0\r\n\r\n").as_bytes()));
-        assert!(complete(format!("{chunked}0\r\n\r\n").as_bytes()));
-        assert!(!complete(b"HTTP/1.0 200 OK\r\n\r\nall of it"));
-        assert!(!complete(b"HTTP/1.1 200 OK\r\nContent-Le"));
+        for (reply, complete_, parsed) in [
+            (
+                "HTTP/1.1 500 Oops\r\nCONTENT-LENGTH: 5\r\n\r\nhelloEXTRA",
+                true,
+                Some((500, "hello")),
+            ),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell", false, Some((200, "hell"))),
+            ("HTTP/1.0 200 OK\r\n\r\nall of it", false, Some((200, "all of it"))),
+            (
+                &format!("{chunked}4\r\n<roo\r\nA;x=y\r\nt>01234567\r\n0\r\n\r\n"),
+                true,
+                Some((200, "<root>01234567")),
+            ),
+            (&format!("{chunked}4\r\n<roo\r\n"), false, Some((200, "<roo"))),
+            (&format!("{chunked}4\r\n<roo\r\nff\r\nt>"), false, Some((200, "<roo"))),
+            ("HTTP/1.1 200 OK\r\nContent-Le", false, None),
+            ("garbage\r\n\r\n", false, None),
+            ("HTTP/1.1 OK\r\n\r\n", false, None),
+        ] {
+            assert_eq!(complete(reply.as_bytes()), complete_, "{reply}");
+            let parsed = parsed.map(|(status, body)| (status, body.to_owned()));
+            assert_eq!(parse(reply.as_bytes()), parsed, "{reply}");
+        }
+        assert_eq!(parse(b"HTTP/1.1 200 \xff\r\n\r\n"), None);
+    }
 
-        let reply = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n<roo\r\nA;x=y\r\nt>01234567\r\n0\r\n\r\n";
-        assert_eq!(parse(reply), Some((200, "<root>01234567".to_owned())));
-        assert_eq!(dechunk(b"4\r\n<roo\r\nff\r\nt>"), b"<roo");
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_never_comes_is_given_up_on() {
+        let silent = scripted(None).await;
+        let anywhere = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
+        assert_eq!(get(anywhere, silent, "/").await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let elsewhere = Origin { address: Ipv4Addr::new(192, 0, 2, 1), interface: None };
+        let nowhere = Origin { interface: Some("no-such-nic0"), ..anywhere };
+        for origin in [elsewhere, nowhere] {
+            assert!(get(origin, silent, "/").await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_goes_on_too_long_is_cut_off() {
+        let endless = scripted(Some(vec![b'x'; MAX_REPLY + 1])).await;
+        let anywhere = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
+        assert_eq!(
+            get(anywhere, endless, "/").await.unwrap_err().to_string(),
+            "the reply is too long"
+        );
     }
 }

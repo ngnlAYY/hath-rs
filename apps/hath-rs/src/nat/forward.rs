@@ -67,6 +67,24 @@ impl ForwardConfig {
     pub(crate) fn origin(&self) -> Origin {
         Origin { address: self.local_address, interface: self.interface }
     }
+
+    /// 默认网关，以及要问的 NAT-PMP 网关（没有时是原因）与 UPnP 搜索目标。
+    pub(crate) fn routers(
+        &self,
+    ) -> (Option<Ipv4Addr>, Result<SocketAddrV4, String>, Vec<SocketAddrV4>) {
+        let gateway = origin::default_gateway(self.interface);
+        let natpmp = self
+            .natpmp_gateway
+            .or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)))
+            .ok_or_else(|| "this machine has no default gateway".to_owned());
+        let upnp = match self.upnp_search {
+            Some(target) => vec![target],
+            None => iter::once(upnp::SEARCH_GROUP)
+                .chain(gateway.map(|ip| SocketAddrV4::new(ip, upnp::SEARCH_GROUP.port())))
+                .collect(),
+        };
+        (gateway, natpmp, upnp)
+    }
 }
 
 #[derive(Debug)]
@@ -91,18 +109,16 @@ pub(crate) struct Forward {
 
 impl Forward {
     pub(crate) async fn open(config: ForwardConfig) -> (Self, Result<(), ForwardError>) {
+        let (protocol, port) = (config.protocol, config.port);
         let (route, outcome) = match Route::open(&config).await {
             Ok(route) => {
-                let ForwardConfig { protocol, port, .. } = config;
                 info!("The router at {route} forwards {protocol} port {port} to this machine");
                 (Some(route), Ok(()))
             }
             Err(error) => (None, Err(error)),
         };
         let (stop, stopped) = oneshot::channel();
-        let (protocol, port) = (config.protocol, config.port);
-        let keeper = Keeper { config, failing: route.is_none(), route };
-        let renewing = tokio::spawn(keeper.run(stopped));
+        let renewing = tokio::spawn(keep(config, route, stopped));
         let keeper = tokio::spawn(async move {
             if renewing.await.is_err_and(|ended| ended.is_panic()) {
                 warn!(
@@ -130,49 +146,18 @@ impl Route {
     async fn open(config: &ForwardConfig) -> Result<Self, ForwardError> {
         let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
         let origin = config.origin();
-        let gateway = origin::default_gateway(config.interface);
-        let natpmp_gateway =
-            config.natpmp_gateway.or_else(|| gateway.map(|ip| SocketAddrV4::new(ip, natpmp::PORT)));
+        let (_, natpmp_gateway, targets) = config.routers();
         let natpmp = match natpmp_gateway {
-            Some(gateway) => match natpmp::map(origin, gateway, protocol, port, lifetime).await {
+            Ok(gateway) => match natpmp::map(origin, gateway, protocol, port, lifetime).await {
                 Ok(lease) => return Ok(Self::NatPmp { gateway, lease }),
                 Err(reason) => reason,
             },
-            None => "this machine has no default gateway".to_owned(),
+            Err(reason) => reason,
         };
-        let targets = search_targets(config.upnp_search, gateway);
         match upnp::open(&targets, origin, config.upnp_search_wait, protocol, port, lifetime).await
         {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
-        }
-    }
-
-    async fn renew(&mut self, config: &ForwardConfig) -> Result<(), String> {
-        let (protocol, port, lifetime) = (config.protocol, config.port, config.lifetime());
-        match self {
-            Self::NatPmp { gateway, lease } => {
-                *lease = natpmp::map(config.origin(), *gateway, protocol, port, lifetime).await?;
-                Ok(())
-            }
-            Self::Upnp(service) => service.map(protocol, port, lifetime).await,
-        }
-    }
-
-    async fn close(&self, config: &ForwardConfig) -> Result<(), String> {
-        let (protocol, port) = (config.protocol, config.port);
-        match self {
-            Self::NatPmp { gateway, .. } => {
-                natpmp::unmap(config.origin(), *gateway, protocol, port).await
-            }
-            Self::Upnp(service) => service.unmap(protocol, port).await,
-        }
-    }
-
-    fn lease(&self) -> Option<Duration> {
-        match self {
-            Self::NatPmp { lease, .. } => Some(*lease),
-            Self::Upnp(_) => None,
         }
     }
 }
@@ -186,18 +171,6 @@ impl fmt::Display for Route {
     }
 }
 
-pub(crate) fn search_targets(
-    search: Option<SocketAddrV4>,
-    gateway: Option<Ipv4Addr>,
-) -> Vec<SocketAddrV4> {
-    match search {
-        Some(target) => vec![target],
-        None => iter::once(upnp::SEARCH_GROUP)
-            .chain(gateway.map(|ip| SocketAddrV4::new(ip, upnp::SEARCH_GROUP.port())))
-            .collect(),
-    }
-}
-
 fn renew_after(interval: Duration, lease: Option<Duration>) -> Duration {
     match lease {
         Some(lease) => interval.min((lease / 2).max(SHORTEST_RENEWAL)),
@@ -205,60 +178,70 @@ fn renew_after(interval: Duration, lease: Option<Duration>) -> Duration {
     }
 }
 
-struct Keeper {
+/// 按时续租；续不上就从头再找路由器，直到 `stopped` 那头放手，再撤销映射。
+async fn keep(
     config: ForwardConfig,
-    route: Option<Route>,
-    failing: bool,
-}
-
-impl Keeper {
-    async fn run(mut self, mut stopped: oneshot::Receiver<Infallible>) {
-        loop {
-            let lease = self.route.as_ref().and_then(Route::lease);
-            tokio::select! {
-                _ = &mut stopped => break,
-                () = sleep(renew_after(self.config.renew_interval, lease)) => self.renew().await,
-            }
-        }
-        let (ForwardConfig { protocol, port, .. }, Some(route)) = (&self.config, &self.route)
-        else {
-            return;
+    mut route: Option<Route>,
+    mut stopped: oneshot::Receiver<Infallible>,
+) {
+    let ForwardConfig { protocol, port, .. } = config;
+    let (origin, lifetime) = (config.origin(), config.lifetime());
+    let mut failing = route.is_none();
+    loop {
+        let lease = match &route {
+            Some(Route::NatPmp { lease, .. }) => Some(*lease),
+            _ => None,
         };
-        info!("Withdrawing the forwarding of {protocol} port {port} from the router at {route}...");
-        if let Err(error) = route.close(&self.config).await {
-            warn!(
-                "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
-            );
+        tokio::select! {
+            _ = &mut stopped => break,
+            () = sleep(renew_after(config.renew_interval, lease)) => {}
         }
-    }
-
-    async fn renew(&mut self) {
-        let (protocol, port) = (self.config.protocol, self.config.port);
-        if let Some(route) = &mut self.route {
-            match route.renew(&self.config).await {
+        if let Some(held) = &mut route {
+            let renewed = match held {
+                Route::NatPmp { gateway, lease } => {
+                    natpmp::map(origin, *gateway, protocol, port, lifetime).await.map(|granted| {
+                        *lease = granted;
+                    })
+                }
+                Route::Upnp(service) => service.map(protocol, port, lifetime).await,
+            };
+            match renewed {
                 Ok(()) => {
-                    if mem::take(&mut self.failing) {
+                    if mem::take(&mut failing) {
                         info!("The router forwards {protocol} port {port} again");
                     }
-                    return;
+                    continue;
                 }
-                Err(error) => debug!("Could not renew the forwarding at {route}: {error}"),
+                Err(error) => debug!("Could not renew the forwarding at {held}: {error}"),
             }
         }
-        match Route::open(&self.config).await {
-            Ok(route) => {
-                info!("The router at {route} now forwards {protocol} port {port} to this machine");
-                self.route = Some(route);
-                self.failing = false;
+        match Route::open(&config).await {
+            Ok(opened) => {
+                info!("The router at {opened} now forwards {protocol} port {port} to this machine");
+                route = Some(opened);
+                failing = false;
             }
             Err(error) => {
-                if !mem::replace(&mut self.failing, true) {
+                if !mem::replace(&mut failing, true) {
                     warn!(
                         "The router no longer forwards {protocol} port {port} ({error}); will keep trying"
                     );
                 }
             }
         }
+    }
+    let Some(route) = route else {
+        return;
+    };
+    info!("Withdrawing the forwarding of {protocol} port {port} from the router at {route}...");
+    let withdrawn = match &route {
+        Route::NatPmp { gateway, .. } => natpmp::unmap(origin, *gateway, protocol, port).await,
+        Route::Upnp(service) => service.unmap(protocol, port).await,
+    };
+    if let Err(error) = withdrawn {
+        warn!(
+            "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
+        );
     }
 }
 
@@ -267,28 +250,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_targets_renewal_and_lease_calculations() {
-        let group = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
-        let gw = Ipv4Addr::new(192, 168, 1, 1);
-        assert_eq!(search_targets(None, Some(gw)), [group, SocketAddrV4::new(gw, 1900)]);
-        assert_eq!(search_targets(None, None), [group]);
-        let chosen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19000);
-        assert_eq!(search_targets(Some(chosen), Some(gw)), [chosen]);
-
-        let (min, sec) = (Duration::from_secs(60), Duration::from_secs);
-        assert_eq!(renew_after(min, None), min);
-        assert_eq!(renew_after(min, Some(sec(180))), min);
-        assert_eq!(renew_after(min, Some(sec(86_400))), min);
-        assert_eq!(renew_after(min, Some(sec(40))), sec(20));
-        assert_eq!(renew_after(min, Some(sec(1))), sec(1));
-        assert_eq!(renew_after(min, Some(Duration::ZERO)), sec(1));
-        assert_eq!(renew_after(Duration::from_millis(20), Some(sec(1))), Duration::from_millis(20));
-
-        let lifetime = |renew_interval| {
-            ForwardConfig { renew_interval, ..ForwardConfig::default() }.lifetime()
-        };
-        assert_eq!(lifetime(sec(60)), 180);
-        assert_eq!(lifetime(Duration::from_millis(20)), 1);
-        assert_eq!(lifetime(Duration::MAX / 4), u32::MAX);
+    fn renewal_comes_halfway_through_the_lease_but_not_sooner_than_a_second() {
+        let (minute, second) = (Duration::from_secs(60), Duration::from_secs);
+        for (lease, after) in
+            [(None, 60), (Some(180), 60), (Some(40), 20), (Some(1), 1), (Some(0), 1)]
+        {
+            assert_eq!(renew_after(minute, lease.map(second)), second(after), "{lease:?}");
+        }
     }
 }

@@ -47,6 +47,12 @@ pub(crate) struct HoleConfig {
     pub(crate) dscp: u8,
 }
 
+impl HoleConfig {
+    pub(crate) fn local(&self, port: u16) -> Local {
+        Local { address: self.local_address, interface: self.interface, port, dscp: self.dscp }
+    }
+}
+
 impl Default for HoleConfig {
     fn default() -> Self {
         Self {
@@ -101,26 +107,25 @@ pub(crate) struct Hole {
 
 impl Hole {
     pub(crate) async fn punch(config: HoleConfig) -> Result<(TcpListener, Self), PunchError> {
-        let asked = Local {
-            address: config.local_address,
-            interface: config.interface,
-            port: config.local_port,
-            dscp: config.dscp,
-        };
-        let listener = shared_port::listen(asked).map_err(PunchError::Listen)?;
-        let local_port = listener.local_addr().map_err(PunchError::Listen)?.port();
-        let local = Local { port: local_port, ..asked };
+        let (listener, local) =
+            shared_port::listen(config.local(config.local_port)).map_err(PunchError::Listen)?;
 
+        let host = config.keepalive_host;
+        let request = format!(
+            "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: keep-alive\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+        );
         let mut keeper = Keeper {
             local,
-            keepalive: KeepAlive::new(local, config.keepalive_host),
+            host,
+            request: request.into_bytes(),
+            stream: None,
             interval: config.keepalive_interval,
             stun_servers: config.stun_servers,
             next_server: 0,
             unanswered: 0,
             suspect: None,
         };
-        keeper.keepalive.beat().await.map_err(PunchError::KeepAlive)?;
+        keeper.beat().await.map_err(PunchError::KeepAlive)?;
         let (asked, first) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
         let (other, second) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
         if keeper.stun_servers[other] == keeper.stun_servers[asked] {
@@ -132,7 +137,7 @@ impl Hole {
 
         let (announce, public) = watch::channel(first);
         let keeper = tokio::spawn(keeper.run(announce));
-        Ok((listener, Self { local_port, public, keeper }))
+        Ok((listener, Self { local_port: local.port, public, keeper }))
     }
 
     pub(crate) fn local_port(&self) -> u16 {
@@ -156,21 +161,21 @@ impl Drop for Hole {
     }
 }
 
-struct KeepAlive {
+/// 维持心跳连接、复查公网地址的后台任务。
+struct Keeper {
     local: Local,
     host: String,
     request: Vec<u8>,
     stream: Option<TcpStream>,
+    interval: Duration,
+    stun_servers: Vec<String>,
+    next_server: usize,
+    unanswered: usize,
+    suspect: Option<SocketAddrV4>,
 }
 
-impl KeepAlive {
-    fn new(local: Local, host: String) -> Self {
-        let request = format!(
-            "HEAD / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: keep-alive\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
-        );
-        Self { local, host, request: request.into_bytes(), stream: None }
-    }
-
+impl Keeper {
+    /// 发一次心跳；连接断了就从同一本地端口重连，返回是否重连过。
     async fn beat(&mut self) -> io::Result<bool> {
         if let Some(mut stream) = self.stream.take()
             && beat_once(&mut stream, &self.request).await.is_ok()
@@ -183,47 +188,8 @@ impl KeepAlive {
         self.stream = Some(stream);
         Ok(true)
     }
-}
 
-async fn beat_once(stream: &mut TcpStream, request: &[u8]) -> io::Result<()> {
-    let work = async {
-        stream.write_all(request).await?;
-        let (mut buf, mut carry, mut total) = ([0u8; 1027], 0usize, 0usize);
-        loop {
-            let read = stream.read(&mut buf[carry..]).await?;
-            if read == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            total += read;
-            if total > KEEPALIVE_MAX_REPLY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the reply does not look like HTTP",
-                ));
-            }
-            let len = carry + read;
-            if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(());
-            }
-            let keep = len.min(3);
-            buf.copy_within(len - keep..len, 0);
-            carry = keep;
-        }
-    };
-    timeout(KEEPALIVE_LIMIT, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
-}
-
-struct Keeper {
-    local: Local,
-    keepalive: KeepAlive,
-    interval: Duration,
-    stun_servers: Vec<String>,
-    next_server: usize,
-    unanswered: usize,
-    suspect: Option<SocketAddrV4>,
-}
-
-impl Keeper {
+    /// 轮流问 STUN 服务器；被下一拍打断时记着已有几台没答，下回接着问，问遍了都不答才报错。
     async fn observe(&mut self) -> io::Result<(usize, SocketAddrV4)> {
         let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no STUN server was given");
         while self.unanswered < self.stun_servers.len() {
@@ -268,7 +234,7 @@ impl Keeper {
         loop {
             beat.tick().await;
             let next_beat = Instant::now() + self.interval;
-            match self.keepalive.beat().await {
+            match self.beat().await {
                 Ok(reconnected) => {
                     if mem::take(&mut broken) {
                         info!("The keep-alive connection is back");
@@ -318,19 +284,30 @@ impl Keeper {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_keeper_that_died_ends_the_wait_for_a_new_address() {
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4000);
-        let (announce, public) = watch::channel(address);
-        let keeper = tokio::spawn(async move {
-            let _announce = announce;
-            panic!("the keeper broke off");
-        });
-        let hole = Hole { local_port: address.port(), public, keeper };
-        assert_eq!(timeout(Duration::from_secs(5), hole.moved(address)).await, Ok(None));
-    }
+async fn beat_once(stream: &mut TcpStream, request: &[u8]) -> io::Result<()> {
+    let work = async {
+        stream.write_all(request).await?;
+        let (mut buf, mut carry, mut total) = ([0u8; 1027], 0usize, 0usize);
+        loop {
+            let read = stream.read(&mut buf[carry..]).await?;
+            if read == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            total += read;
+            if total > KEEPALIVE_MAX_REPLY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the reply does not look like HTTP",
+                ));
+            }
+            let len = carry + read;
+            if buf[..len].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(());
+            }
+            let keep = len.min(3);
+            buf.copy_within(len - keep..len, 0);
+            carry = keep;
+        }
+    };
+    timeout(KEEPALIVE_LIMIT, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }

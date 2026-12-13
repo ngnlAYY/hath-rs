@@ -10,19 +10,8 @@ mod survey;
 mod upnp;
 
 pub(crate) use forward::{Forward, ForwardConfig, Protocol};
-#[cfg(test)]
-pub(crate) use hole::PunchError;
 pub(crate) use hole::{Hole, HoleConfig};
 pub(crate) use survey::survey;
 
 #[cfg(test)]
-mod test_support;
-
-#[cfg(test)]
-mod forward_tests;
-
-#[cfg(test)]
-mod hole_tests;
-
-#[cfg(test)]
-mod survey_tests;
+mod tests;
