@@ -287,8 +287,15 @@ async fn cached_reply(
         Ok(Some((handle, first_access))) => {
             let size = u64::from(file.size());
             let span = conditional::requested_span(method, headers, etag, size);
+            // 首次访问时借着发整个文件校验它。这一回不发整个文件（HEAD，或者只要一段），
+            // 就把首次访问的标记擦掉，名额留给下一回
+            let whole =
+                method == Method::GET && span.as_ref().is_none_or(|span| *span == (0..size));
+            if first_access && !whole {
+                shared.cache.unmark_lru(&file);
+            }
             let verify = first_access
-                && span.as_ref().is_none_or(|span| *span == (0..size))
+                && whole
                 && !shared.settings.read().disable_file_verification
                 && shared.verification.ready();
             Some(Reply::cached(file, etag.clone(), handle, span, verify))

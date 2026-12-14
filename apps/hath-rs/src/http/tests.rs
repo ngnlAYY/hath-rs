@@ -487,7 +487,8 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     let changed = send(&fixture, "GET", &small_url, "If-None-Match: \"ffffffff\"\r\n").await;
     assert_eq!(changed.status, "HTTP/1.1 200 OK");
 
-    // 不发 Server 头的服务；Range 要的正好是整个文件也校验
+    // 不发 Server 头的服务。HEAD 和只要一段的请求没发整个文件，不占首次校验的名额；
+    // Range 要的正好是整个文件也校验
     let dir = tempfile::tempdir().unwrap();
     let corrupt = store(dir.path(), "0123456789");
     let path = corrupt.local_path(dir.path());
@@ -495,6 +496,9 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     File::open(&path).unwrap().set_modified(last_week).unwrap();
     let setup = Setup { hide_server_header: true, ..Setup::default() };
     let anonymous = start(dir.path(), &[corrupt], rpc_elsewhere().await, setup).await;
+    assert!(send(&anonymous, "HEAD", &file_url(&corrupt), "").await.has("Content-Length: 10"));
+    let part = send(&anonymous, "GET", &file_url(&corrupt), "Range: bytes=0-4\r\n").await;
+    assert_eq!(part.text(), "01234");
     let reply = send(&anonymous, "GET", &file_url(&corrupt), "Range: bytes=0-9\r\n").await;
     assert_eq!((reply.text(), reply.header("Server")), ("0123456780", None));
     eventually("the corrupt file is deleted", || !path.exists()).await;

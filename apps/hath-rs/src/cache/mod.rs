@@ -189,13 +189,24 @@ impl Cache {
         self.dir.join(format!("{l1:02x}")).join(format!("{l2:02x}"))
     }
 
-    /// 在最近访问表里标上这个文件：槽取哈希的第 5-9 个十六进制位，位取第 10 个；之前没标过时返回 true。
-    fn mark_lru(&self, file: &HvFile) -> bool {
+    /// 这个文件在最近访问表里的位置：槽取哈希的第 5-9 个十六进制位，位取第 10 个。
+    fn lru_bit(&self, file: &HvFile) -> (&AtomicU16, u16) {
         let hash = file.hash();
         let slot =
             usize::from(hash[2]) << 12 | usize::from(hash[3]) << 4 | usize::from(hash[4] >> 4);
-        let bit = 1 << (hash[4] & 0x0f);
-        self.lru[slot].fetch_or(bit, Ordering::Relaxed) & bit == 0
+        (&self.lru[slot], 1 << (hash[4] & 0x0f))
+    }
+
+    /// 在最近访问表里标上这个文件；之前没标过时返回 true。
+    fn mark_lru(&self, file: &HvFile) -> bool {
+        let (slot, bit) = self.lru_bit(file);
+        slot.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    }
+
+    /// 擦掉 `open_file` 标上的首次访问，下一回访问又算首次。
+    pub(crate) fn unmark_lru(&self, file: &HvFile) {
+        let (slot, bit) = self.lru_bit(file);
+        slot.fetch_and(!bit, Ordering::Relaxed);
     }
 
     pub(crate) fn count(&self) -> u64 {
@@ -549,6 +560,8 @@ mod tests {
         assert_eq!((content, first), (vec![1; 10], true));
         assert!(modified(&stale) > SystemTime::now() - DAY);
         assert!(!cache.open_file(&stale).unwrap().unwrap().1);
+        cache.unmark_lru(&stale);
+        assert!(cache.open_file(&stale).unwrap().unwrap().1 && !cache.mark_lru(&stale));
         // 清点时一周内改过的文件已经标上；表轮转一圈后又算首次访问，但不改不旧的 mtime
         assert!(!cache.mark_lru(&fresh));
         for _ in 0..LRU_SLOTS.div_ceil(LRU_SLOTS_PER_CYCLE) {
