@@ -7,6 +7,7 @@ mod ssdp;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::info;
 
 use self::description::Endpoint;
@@ -25,7 +26,8 @@ pub(crate) struct Service {
     endpoint: Endpoint,
     origin: Origin,
     permanent: bool,
-    mapped: Option<Ipv4Addr>,
+    /// 上一回把端口映射给了本机的哪个地址、在什么时候。
+    mapped: Option<(Ipv4Addr, Instant)>,
 }
 
 struct Fault {
@@ -39,12 +41,12 @@ pub(crate) async fn open(
     wait: Duration,
     protocol: Protocol,
     port: u16,
-    lifetime: u32,
+    lease: Duration,
 ) -> Result<Service, String> {
     first(targets, origin, wait, |host, services| async move {
         let mut failure = unmapping(host);
         for mut service in services {
-            match service.map(protocol, port, lifetime).await {
+            match service.map(protocol, port, lease).await {
                 Ok(()) => return Ok(service),
                 Err(reason) => failure = reason,
             }
@@ -116,11 +118,12 @@ impl Service {
         *self.endpoint.host.ip()
     }
 
+    /// 添加映射。端口上已有的映射挡路时，它指着本机现在或上一回的地址才删掉重加，别人的不动。
     pub(crate) async fn map(
         &mut self,
         protocol: Protocol,
         port: u16,
-        lifetime: u32,
+        lease: Duration,
     ) -> Result<(), String> {
         let host = self.endpoint.host;
         let client = self
@@ -128,11 +131,12 @@ impl Service {
             .facing(host)
             .await
             .map_err(|error| format!("no route to {host}: {error}"))?;
-        let mut added = self.request(protocol, port, lifetime, client).await;
+        let mut added = self.request(protocol, port, lease, client).await;
         if let Err(Fault { code: Some(CONFLICT), .. }) = &added
-            && let Some(left) = self.left_behind(protocol, port).await
+            && let Some(left) = self.holder(protocol, port).await
+            && (left == client || self.mapped.is_some_and(|(last, _)| last == left))
         {
-            self.unmap(protocol, port).await.map_err(|reason| {
+            self.delete(protocol, port).await.map_err(|reason| {
                 format!(
                     "the mapping this client left for {left} is in the way and could not be removed: {reason}"
                 )
@@ -141,14 +145,40 @@ impl Service {
                 "Removed the port mapping this client left for {left} on the router at {}: it stood in the way of the one for {client}",
                 self.router()
             );
-            added = self.request(protocol, port, lifetime, client).await;
+            added = self.request(protocol, port, lease, client).await;
         }
         added.map_err(|fault| fault.reason)?;
-        self.mapped = Some(client);
+        self.mapped = Some((client, Instant::now()));
         Ok(())
     }
 
+    /// 照看映射：租期没过半、路由器上的映射也还指着本机，就只问这一句，不动路由器上的东西；
+    /// 不然（租期过半、路由器重启后映射没了、本机换了地址）重新添加。
+    pub(crate) async fn renew(
+        &mut self,
+        protocol: Protocol,
+        port: u16,
+        lease: Duration,
+    ) -> Result<(), String> {
+        if let Some((client, since)) = self.mapped
+            && since.elapsed() < lease / 2
+            && self.origin.facing(self.endpoint.host).await.ok() == Some(client)
+            && self.holder(protocol, port).await == Some(client)
+        {
+            return Ok(());
+        }
+        self.map(protocol, port, lease).await
+    }
+
+    /// 撤销本机的映射；路由器说这个端口现在转给了别人，就不动它。
     pub(crate) async fn unmap(&self, protocol: Protocol, port: u16) -> Result<(), String> {
+        match (self.holder(protocol, port).await, self.mapped) {
+            (Some(holder), Some((client, _))) if holder != client => Ok(()),
+            _ => self.delete(protocol, port).await,
+        }
+    }
+
+    async fn delete(&self, protocol: Protocol, port: u16) -> Result<(), String> {
         self.invoke("DeletePortMapping", &entry(protocol, port))
             .await
             .map(drop)
@@ -168,11 +198,11 @@ impl Service {
         &mut self,
         protocol: Protocol,
         port: u16,
-        lifetime: u32,
+        lease: Duration,
         client: Ipv4Addr,
     ) -> Result<(), Fault> {
         loop {
-            let lease = if self.permanent { 0 } else { lifetime };
+            let lease = if self.permanent { 0 } else { lease.as_secs().max(1) };
             let arguments = format!(
                 "{}<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{client}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{DESCRIPTION}</NewPortMappingDescription><NewLeaseDuration>{lease}</NewLeaseDuration>",
                 entry(protocol, port)
@@ -190,11 +220,10 @@ impl Service {
         }
     }
 
-    async fn left_behind(&self, protocol: Protocol, port: u16) -> Option<Ipv4Addr> {
-        let last = self.mapped?;
+    /// 路由器上这个端口现在转给哪个内部地址。
+    async fn holder(&self, protocol: Protocol, port: u16) -> Option<Ipv4Addr> {
         let kept = self.invoke("GetSpecificPortMappingEntry", &entry(protocol, port)).await.ok()?;
-        let holder = description::text(&kept, "NewInternalClient");
-        holder.is_some_and(|holder| holder == last.to_string()).then_some(last)
+        description::text(&kept, "NewInternalClient")?.parse().ok()
     }
 
     async fn invoke(&self, action: &str, arguments: &str) -> Result<String, Fault> {
@@ -243,6 +272,7 @@ mod tests {
     const MOVED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
     const NEIGHBOUR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
     const WAIT: Duration = Duration::from_millis(50);
+    const LEASE: Duration = Duration::from_secs(3600);
     const ANYWHERE: Origin = Origin { address: Ipv4Addr::UNSPECIFIED, interface: None };
 
     #[tokio::test]
@@ -252,36 +282,41 @@ mod tests {
         let at = |address| Origin { address, interface: None };
         let conflict = "the router refused: ConflictInMappingEntry (error 718)";
         router.table.lock().unwrap().holder = Some(NEIGHBOUR);
-        let opened = open(&[router.search], at(HOME), WAIT, Protocol::Tcp, 443, 3600).await;
-        assert_eq!(opened.err().unwrap(), conflict);
+        let search = [router.search];
+        let open = |from| open(&search, at(from), WAIT, Protocol::Tcp, 443, LEASE);
+        let actions = || {
+            let calls = std::mem::take(&mut router.table.lock().unwrap().calls);
+            calls.into_iter().map(|(action, _)| action).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(open(HOME).await.err().unwrap(), conflict);
         router.table.lock().unwrap().holder = None;
-        let mut service =
-            open(&[router.search], at(HOME), WAIT, Protocol::Tcp, 443, 3600).await.unwrap();
+        let mut service = open(HOME).await.unwrap();
+        let asked = "GetSpecificPortMappingEntry";
+        assert_eq!(actions(), format!("AddPortMapping {asked} AddPortMapping"));
+        // 租期没过半、映射还在：只问一句。路由器重启过、映射没了：再加上
+        service.renew(Protocol::Tcp, 443, LEASE).await.unwrap();
+        router.table.lock().unwrap().holder = None;
+        service.renew(Protocol::Tcp, 443, LEASE).await.unwrap();
+        assert_eq!(actions(), format!("{asked} {asked} AddPortMapping"));
         // 本机换了地址，先前留下的映射挡路：删掉再加
         service.origin = at(MOVED);
-        service.map(Protocol::Tcp, 443, 3600).await.unwrap();
-        let actions: Vec<_> =
-            router.table.lock().unwrap().calls.drain(..).map(|(action, _)| action).collect();
-        assert_eq!(
-            actions,
-            [
-                "AddPortMapping",
-                "AddPortMapping",
-                "AddPortMapping",
-                "GetSpecificPortMappingEntry",
-                "DeletePortMapping",
-                "AddPortMapping"
-            ]
-        );
-        // 别人的映射不动
+        service.renew(Protocol::Tcp, 443, LEASE).await.unwrap();
+        assert_eq!(actions(), format!("AddPortMapping {asked} DeletePortMapping AddPortMapping"));
+        // 别人的映射不动，撤销时也不动
         router.table.lock().unwrap().holder = Some(NEIGHBOUR);
-        assert_eq!(service.map(Protocol::Tcp, 443, 3600).await.unwrap_err(), conflict);
+        assert_eq!(service.map(Protocol::Tcp, 443, LEASE).await.unwrap_err(), conflict);
+        service.unmap(Protocol::Tcp, 443).await.unwrap();
         assert_eq!(router.table.lock().unwrap().holder, Some(NEIGHBOUR));
+        // 上一回运行留下的映射还指着本机，路由器却连它也算冲突：删掉再加
+        router.table.lock().unwrap().strict = true;
+        router.table.lock().unwrap().holder = Some(HOME);
+        open(HOME).await.unwrap();
+        router.table.lock().unwrap().strict = false;
         // 自己留下的删不掉时说清楚
         router.table.lock().unwrap().holder = Some(MOVED);
         router.table.lock().unwrap().locked = true;
         service.origin = at(HOME);
-        let error = service.map(Protocol::Tcp, 443, 3600).await.unwrap_err();
+        let error = service.map(Protocol::Tcp, 443, LEASE).await.unwrap_err();
         assert!(error.contains("for 127.0.0.5 is in the way and could not be removed"), "{error}");
         assert!(error.ends_with("Action not authorized (error 606)"), "{error}");
     }
@@ -300,7 +335,7 @@ mod tests {
         ] {
             router.table.lock().unwrap().described = Some(described);
             assert!(look(&search, ANYWHERE, WAIT).await.unwrap_err().contains(reason), "{reason}");
-            let opened = open(&search, ANYWHERE, WAIT, Protocol::Tcp, 80, 60).await;
+            let opened = open(&search, ANYWHERE, WAIT, Protocol::Tcp, 80, LEASE).await;
             assert!(opened.err().unwrap().contains(reason), "{reason}");
         }
         router.table.lock().unwrap().described = None;
@@ -319,7 +354,7 @@ mod tests {
         let mut gone = Service { endpoint, origin: ANYWHERE, permanent: false, mapped: None };
         assert!(gone.unmap(Protocol::Tcp, 80).await.unwrap_err().starts_with("no answer from"));
         gone.origin = nowhere;
-        assert!(gone.map(Protocol::Tcp, 80, 60).await.unwrap_err().starts_with("no route to"));
+        assert!(gone.map(Protocol::Tcp, 80, LEASE).await.unwrap_err().starts_with("no route to"));
     }
 
     #[test]

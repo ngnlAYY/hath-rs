@@ -126,8 +126,8 @@ impl Hole {
             suspect: None,
         };
         keeper.beat().await.map_err(PunchError::KeepAlive)?;
-        let (asked, first) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
-        let (other, second) = keeper.observe().await.map_err(PunchError::NoStunServer)?;
+        let (asked, first) = keeper.observe(None).await.map_err(PunchError::NoStunServer)?;
+        let (other, second) = keeper.observe(None).await.map_err(PunchError::NoStunServer)?;
         if keeper.stun_servers[other] == keeper.stun_servers[asked] {
             return Err(PunchError::OneStunServer(first));
         }
@@ -171,7 +171,8 @@ struct Keeper {
     stun_servers: Vec<String>,
     next_server: usize,
     unanswered: usize,
-    suspect: Option<SocketAddrV4>,
+    /// 还没有第二台证实的新地址，和报它的那台。
+    suspect: Option<(usize, SocketAddrV4)>,
 }
 
 impl Keeper {
@@ -189,13 +190,18 @@ impl Keeper {
         Ok(true)
     }
 
-    /// 轮流问 STUN 服务器；被下一拍打断时记着已有几台没答，下回接着问，问遍了都不答才报错。
-    async fn observe(&mut self) -> io::Result<(usize, SocketAddrV4)> {
+    /// 轮流问 STUN 服务器，`except` 那台不问、算它没答；被下一拍打断时记着已有几台没答，下回接着问，
+    /// 问遍了都不答才报错。
+    async fn observe(&mut self, except: Option<usize>) -> io::Result<(usize, SocketAddrV4)> {
         let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no STUN server was given");
         while self.unanswered < self.stun_servers.len() {
             let asked = self.next_server;
             let server = &self.stun_servers[asked];
             self.next_server = (asked + 1) % self.stun_servers.len();
+            if except.is_some_and(|except| self.stun_servers[except] == *server) {
+                self.unanswered += 1;
+                continue;
+            }
             match stun::observe(self.local, server).await {
                 Ok(address) => {
                     debug!("STUN server {server} sees this client at {address}");
@@ -213,18 +219,31 @@ impl Keeper {
         Err(last)
     }
 
+    /// 复查公网地址。一台报了新地址，要另一台也这么说才算数：报信的那台自己再说一遍，证明不了
+    /// NAT 对别的目的地也是这样映射的。
     async fn check(&mut self, known: SocketAddrV4) -> io::Result<Option<SocketAddrV4>> {
-        let seen = match self.suspect.take() {
-            Some(seen) => seen,
-            None => self.observe().await?.1,
+        let (claimant, seen) = match self.suspect.take() {
+            Some(suspect) => suspect,
+            None => self.observe(None).await?,
         };
         if seen == known {
             return Ok(Some(known));
         }
-        self.suspect = Some(seen);
-        let again = self.observe().await;
+        self.suspect = Some((claimant, seen));
+        let again = self.observe(Some(claimant)).await;
         self.suspect = None;
-        Ok(again.is_ok_and(|(_, again)| again == seen).then_some(seen))
+        match again {
+            Ok((_, again)) if again == seen => return Ok(Some(seen)),
+            Ok(_) => {
+                warn!("The STUN servers disagree about the public address; checking again shortly");
+            }
+            Err(_) => {
+                warn!(
+                    "A STUN server now sees this client at {seen}, but no other one answered to confirm it; checking again shortly"
+                );
+            }
+        }
+        Ok(None)
     }
 
     async fn run(mut self, announce: watch::Sender<SocketAddrV4>) {
@@ -263,12 +282,7 @@ impl Keeper {
             };
             let address = match checked {
                 Ok(Some(address)) => address,
-                Ok(None) => {
-                    warn!(
-                        "The STUN servers disagree about the public address; checking again shortly"
-                    );
-                    continue;
-                }
+                Ok(None) => continue,
                 Err(error) => {
                     warn!(
                         "None of the STUN servers answered (the last one: {error}); the public address was not checked"

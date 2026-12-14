@@ -19,6 +19,8 @@ const PORT: u16 = 4443;
 const HOUR: Duration = Duration::from_secs(3600);
 const FAST: Duration = Duration::from_millis(10);
 const OUTER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
+/// 回环上的另一个地址：算作另一台路由器。
+const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const DEVICE: &str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1";
 const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
 const DESCRIPTION: &str = "<root><device><deviceList><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></deviceList></device></root>";
@@ -42,7 +44,11 @@ fn v4(address: SocketAddr) -> SocketAddrV4 {
 }
 
 async fn udp() -> (UdpSocket, SocketAddrV4) {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    udp_at(Ipv4Addr::LOCALHOST).await
+}
+
+async fn udp_at(at: Ipv4Addr) -> (UdpSocket, SocketAddrV4) {
+    let socket = UdpSocket::bind((at, 0)).await.unwrap();
     let address = v4(socket.local_addr().unwrap());
     (socket, address)
 }
@@ -113,7 +119,11 @@ struct Gateway {
 
 impl Gateway {
     async fn start() -> Self {
-        let (socket, address) = udp().await;
+        Self::start_at(Ipv4Addr::LOCALHOST).await
+    }
+
+    async fn start_at(at: Ipv4Addr) -> Self {
+        let (socket, address) = udp_at(at).await;
         let gateway = Self {
             address,
             requests: Arc::default(),
@@ -176,6 +186,8 @@ pub(super) struct Table {
     visitors: Vec<IpAddr>,
     /// 现有映射指向的内部地址
     pub(super) holder: Option<Ipv4Addr>,
+    /// 端口上已有映射时一律算冲突，指着同一个内部地址的也不例外
+    pub(super) strict: bool,
     /// 不许删映射
     pub(super) locked: bool,
     /// 只收永不过期的映射
@@ -270,7 +282,9 @@ impl Router {
             {
                 refused(725, "OnlyPermanentLeasesSupported")
             }
-            "AddPortMapping" if table.holder.is_some_and(|holder| Some(holder) != client) => {
+            "AddPortMapping"
+                if table.holder.is_some_and(|holder| table.strict || Some(holder) != client) =>
+            {
                 refused(718, "ConflictInMappingEntry")
             }
             "AddPortMapping" => {
@@ -401,6 +415,7 @@ fn forward(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration
         upnp_search: Some(search),
         upnp_search_wait: Duration::from_millis(50),
         renew_interval,
+        upnp_lease: renew_interval * 3,
         ..ForwardConfig::default()
     }
 }
@@ -428,7 +443,7 @@ async fn natpmp_is_asked_before_upnp_and_each_withdraws_its_mapping() {
     opened(udp).await.close().await;
     let calls = router.calls();
     let actions: Vec<_> = calls.iter().map(|(action, _)| action.as_str()).collect();
-    assert_eq!(actions, ["AddPortMapping", "DeletePortMapping"]);
+    assert_eq!(actions, ["AddPortMapping", "GetSpecificPortMappingEntry", "DeletePortMapping"]);
     for (name, value) in [
         ("NewRemoteHost", ""),
         ("NewExternalPort", "4443"),
@@ -445,17 +460,25 @@ async fn natpmp_is_asked_before_upnp_and_each_withdraws_its_mapping() {
 #[tokio::test]
 async fn upnp_takes_over_when_natpmp_fails_and_keeps_a_mapping_that_never_expires() {
     let _logs = logs();
-    let (gateway, router) = (Gateway::start().await, Router::start().await);
-    router.table.lock().unwrap().permanent_only = true;
-    let forward = opened(forward(gateway.address, router.search, FAST)).await;
-    gateway.result.store(3, Relaxed);
-    eventually(&router.notify, || router.leases().len() >= 4).await;
-    router.table.lock().unwrap().locked = true;
-    forward.close().await;
-    let leases = router.leases();
-    assert_eq!(leases[..2], ["1", "0"]);
-    assert!(leases[2..].iter().all(|lease| lease == "0"), "{leases:?}");
-    assert_eq!(router.calls().last().unwrap().0, "DeletePortMapping");
+    // 网关和路由器是同一台时，换过去之后那上面的映射已经是新的，不撤；是两台就把旧网关上的撤掉
+    for (at, withdrawn) in [(Ipv4Addr::LOCALHOST, false), (ELSEWHERE, true)] {
+        let (gateway, router) = (Gateway::start_at(at).await, Router::start().await);
+        router.table.lock().unwrap().permanent_only = true;
+        let forward = opened(forward(gateway.address, router.search, FAST)).await;
+        gateway.result.store(3, Relaxed);
+        // 租期过半才重新添加，其间只问映射还在不在
+        eventually(&router.notify, || router.leases().len() >= 4).await;
+        assert_eq!(gateway.requests().contains(&(2, PORT, 0, 0)), withdrawn);
+        router.table.lock().unwrap().locked = true;
+        forward.close().await;
+        let leases = router.leases();
+        assert_eq!(leases[..2], ["1", "0"]);
+        assert!(leases[2..].iter().all(|lease| lease == "0"), "{leases:?}");
+        let calls = router.calls();
+        assert_eq!(calls.last().unwrap().0, "DeletePortMapping");
+        let asked = calls.iter().filter(|(action, _)| action == "GetSpecificPortMappingEntry");
+        assert!(asked.count() >= 2, "{calls:?}");
+    }
 }
 
 #[tokio::test]
@@ -634,16 +657,20 @@ async fn the_hole_follows_the_address_the_stun_servers_agree_on() {
     let public = hole.public_addr();
     assert_eq!(public, SocketAddrV4::new(Ipv4Addr::LOCALHOST, hole.local_port()));
     assert_eq!(listener.local_addr().unwrap().port(), hole.local_port());
-    // 一台不答时另一台报的新地址留待之后的节拍证实
+    // 一台不答时，另一台报的新地址它自己再说多少遍也不算数；那一台也这么说了才跟过去
     s2.mode.store(SILENT, Relaxed);
     s1.skew.store(7, Relaxed);
     s2.skew.store(7, Relaxed);
+    let beats = keepalive.beats();
+    eventually(&keepalive.notify, || keepalive.beats() >= beats + 60).await;
+    assert_eq!(hole.public_addr(), public);
+    s2.mode.store(ANSWER, Relaxed);
     let moved = timeout(Duration::from_secs(5), hole.moved(public)).await.unwrap().unwrap();
     assert_eq!(moved, SocketAddrV4::new(*public.ip(), public.port() + 7));
     assert_eq!(hole.public_addr(), moved);
 }
 
-// 停着的时钟只在没事可做时前进，复查不会被下一拍打断，否则一台服务器的说法可能被它自己证实
+// 停着的时钟只在没事可做时前进：每一拍的复查都问得完两台服务器
 #[tokio::test(start_paused = true)]
 async fn neither_a_broken_keepalive_nor_stun_trouble_moves_the_hole() {
     let _logs = logs();

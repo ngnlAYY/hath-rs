@@ -41,7 +41,11 @@ pub(crate) struct ForwardConfig {
     pub(crate) local_address: Ipv4Addr,
     pub(crate) interface: Option<&'static str>,
     pub(crate) upnp_search_wait: Duration,
+    /// 每隔多久照看一回映射。NAT-PMP 每回都续租（只是一个数据报），租期是三个间隔，客户端被杀掉后
+    /// 映射很快自己消失。
     pub(crate) renew_interval: Duration,
+    /// 向 UPnP 路由器要的租期，过半才重新添加，其间每回只问一句映射还在不在。
+    pub(crate) upnp_lease: Duration,
 }
 
 impl Default for ForwardConfig {
@@ -55,6 +59,8 @@ impl Default for ForwardConfig {
             interface: None,
             upnp_search_wait: Duration::from_secs(3),
             renew_interval: Duration::from_secs(60),
+            // UPnP IGD 2 建议的默认租期
+            upnp_lease: Duration::from_secs(3600),
         }
     }
 }
@@ -154,10 +160,30 @@ impl Route {
             },
             Err(reason) => reason,
         };
-        match upnp::open(&targets, origin, config.upnp_search_wait, protocol, port, lifetime).await
-        {
+        let (wait, lease) = (config.upnp_search_wait, config.upnp_lease);
+        match upnp::open(&targets, origin, wait, protocol, port, lease).await {
             Ok(service) => Ok(Self::Upnp(service)),
             Err(upnp) => Err(ForwardError { natpmp, upnp }),
+        }
+    }
+
+    fn router(&self) -> Ipv4Addr {
+        match self {
+            Self::NatPmp { gateway, .. } => *gateway.ip(),
+            Self::Upnp(service) => service.router(),
+        }
+    }
+
+    async fn withdraw(&self, origin: Origin, protocol: Protocol, port: u16) {
+        info!("Withdrawing the forwarding of {protocol} port {port} from the router at {self}...");
+        let withdrawn = match self {
+            Self::NatPmp { gateway, .. } => natpmp::unmap(origin, *gateway, protocol, port).await,
+            Self::Upnp(service) => service.unmap(protocol, port).await,
+        };
+        if let Err(error) = withdrawn {
+            warn!(
+                "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
+            );
         }
     }
 }
@@ -178,7 +204,7 @@ fn renew_after(interval: Duration, lease: Option<Duration>) -> Duration {
     }
 }
 
-/// 按时续租；续不上就从头再找路由器，直到 `stopped` 那头放手，再撤销映射。
+/// 按时照看映射；续不上就从头再找路由器，直到 `stopped` 那头放手，再撤销映射。
 async fn keep(
     config: ForwardConfig,
     mut route: Option<Route>,
@@ -203,7 +229,7 @@ async fn keep(
                         *lease = granted;
                     })
                 }
-                Route::Upnp(service) => service.map(protocol, port, lifetime).await,
+                Route::Upnp(service) => service.renew(protocol, port, config.upnp_lease).await,
             };
             match renewed {
                 Ok(()) => {
@@ -218,7 +244,13 @@ async fn keep(
         match Route::open(&config).await {
             Ok(opened) => {
                 info!("The router at {opened} now forwards {protocol} port {port} to this machine");
+                // 换到了另一台路由器上：旧的那台上的映射撤掉，不然只收永久映射的会一直留着它。
+                // 还是同一台的话，那上面这个端口已经是新映射了，不能撤
+                let left = route.take().filter(|left| left.router() != opened.router());
                 route = Some(opened);
+                if let Some(left) = left {
+                    left.withdraw(origin, protocol, port).await;
+                }
                 failing = false;
             }
             Err(error) => {
@@ -230,18 +262,8 @@ async fn keep(
             }
         }
     }
-    let Some(route) = route else {
-        return;
-    };
-    info!("Withdrawing the forwarding of {protocol} port {port} from the router at {route}...");
-    let withdrawn = match &route {
-        Route::NatPmp { gateway, .. } => natpmp::unmap(origin, *gateway, protocol, port).await,
-        Route::Upnp(service) => service.unmap(protocol, port).await,
-    };
-    if let Err(error) = withdrawn {
-        warn!(
-            "Could not withdraw the forwarding of {protocol} port {port} from the router: {error}"
-        );
+    if let Some(route) = route {
+        route.withdraw(origin, protocol, port).await;
     }
 }
 
