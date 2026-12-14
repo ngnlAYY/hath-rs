@@ -3,7 +3,7 @@ resolver = "3"
 members = ["apps/*", "crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 # 与 rust-toolchain.toml 的 channel 保持一致，升级工具链时两处同步。
 rust-version = "1.100.1"
