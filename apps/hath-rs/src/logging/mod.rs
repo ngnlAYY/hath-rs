@@ -209,6 +209,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let name = "logging::tests::init_logs_to_console_and_files_and_records_panics";
+        let _starting = crate::rpc::mock::STARTING.blocking_lock();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD_DIR, dir.path())

@@ -266,7 +266,7 @@ fn fault(status: u16, reply: &str) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nat::tests::{Router, logs, tcp};
+    use crate::nat::tests::{Router, logs, refusing};
 
     const HOME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 4);
     const MOVED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
@@ -283,7 +283,13 @@ mod tests {
         let conflict = "the router refused: ConflictInMappingEntry (error 718)";
         router.table.lock().unwrap().holder = Some(NEIGHBOUR);
         let search = [router.search];
-        let open = |from| open(&search, at(from), WAIT, Protocol::Tcp, 443, LEASE);
+        // 机器正忙时 WAIT 这么短的工夫里可能等不到路由器回话：没等到就再搜
+        let open = async |from| loop {
+            let opened = open(&search, at(from), WAIT, Protocol::Tcp, 443, LEASE).await;
+            if opened.as_ref().err().is_none_or(|error| error != "no router answered the search") {
+                return opened;
+            }
+        };
         let actions = || {
             let calls = std::mem::take(&mut router.table.lock().unwrap().calls);
             calls.into_iter().map(|(action, _)| action).collect::<Vec<_>>().join(" ")
@@ -349,8 +355,7 @@ mod tests {
         let searched = look(&[], ANYWHERE, WAIT).await.unwrap_err();
         assert!(searched.starts_with("could not search the local network"), "{searched}");
         let nowhere = Origin { interface: Some("no-such-nic0"), ..ANYWHERE };
-        let (_, closed) = tcp().await;
-        let endpoint = Endpoint { kind: String::new(), host: closed, path: "/".to_owned() };
+        let endpoint = Endpoint { kind: String::new(), host: refusing(), path: "/".to_owned() };
         let mut gone = Service { endpoint, origin: ANYWHERE, permanent: false, mapped: None };
         assert!(gone.unmap(Protocol::Tcp, 80).await.unwrap_err().starts_with("no answer from"));
         gone.origin = nowhere;

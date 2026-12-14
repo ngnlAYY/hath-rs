@@ -389,7 +389,7 @@ mod tests {
         assert!(blocking(|| -> io::Result<()> { panic!("boom") }).await.is_err());
         let dir = tempfile::tempdir().unwrap();
         let broken = Setup { p12: Some(b"not-a-p12".to_vec()), ..Setup::default() };
-        assert!(try_bind(dir.path(), &[], rpc_elsewhere().await, broken).await.is_err());
+        assert!(try_bind(dir.path(), &[], rpc_elsewhere(), broken).await.is_err());
         let garbling = answering(b"garbage").await;
         let fixture = start(dir.path(), &[], garbling, Setup::default()).await;
         let server = &fixture.server;

@@ -14,6 +14,7 @@ use tracing::subscriber::DefaultGuard;
 
 use super::origin::Origin;
 use super::{Forward, ForwardConfig, Hole, HoleConfig, Protocol, natpmp, survey};
+use crate::rpc::mock::closed_addr;
 
 const PORT: u16 = 4443;
 const HOUR: Duration = Duration::from_secs(3600);
@@ -53,10 +54,15 @@ async fn udp_at(at: Ipv4Addr) -> (UdpSocket, SocketAddrV4) {
     (socket, address)
 }
 
-pub(super) async fn tcp() -> (TcpListener, SocketAddrV4) {
+async fn tcp() -> (TcpListener, SocketAddrV4) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = v4(listener.local_addr().unwrap());
     (listener, address)
+}
+
+/// 连不进去的地址。
+pub(super) fn refusing() -> SocketAddrV4 {
+    v4(closed_addr())
 }
 
 /// 每个连接读一次就回 `reply` 再关掉；`reply` 为 `None` 时收下连接，一声不吭。
@@ -413,7 +419,8 @@ fn forward(gateway: SocketAddrV4, search: SocketAddrV4, renew_interval: Duration
         port: PORT,
         natpmp_gateway: Some(gateway),
         upnp_search: Some(search),
-        upnp_search_wait: Duration::from_millis(50),
+        // 路由器一回话搜索就结束，等得久不耽误事；等得短了，机器正忙时会等不到
+        upnp_search_wait: Duration::from_secs(5),
         renew_interval,
         upnp_lease: renew_interval * 3,
         ..ForwardConfig::default()
@@ -464,7 +471,9 @@ async fn upnp_takes_over_when_natpmp_fails_and_keeps_a_mapping_that_never_expire
     for (at, withdrawn) in [(Ipv4Addr::LOCALHOST, false), (ELSEWHERE, true)] {
         let (gateway, router) = (Gateway::start_at(at).await, Router::start().await);
         router.table.lock().unwrap().permanent_only = true;
-        let forward = opened(forward(gateway.address, router.search, FAST)).await;
+        // 租期放到十个间隔：定时器晚上几个间隔（机器正忙、别的测试在起子进程），也还是先问几回才重新添加
+        let patient = forward(gateway.address, router.search, FAST);
+        let forward = opened(ForwardConfig { upnp_lease: FAST * 10, ..patient }).await;
         gateway.result.store(3, Relaxed);
         // 租期过半才重新添加，其间只问映射还在不在
         eventually(&router.notify, || router.leases().len() >= 4).await;
@@ -487,7 +496,10 @@ async fn forwarding_comes_back_after_the_router_refuses() {
     let gateway = Gateway::start().await;
     let (_silent, search) = udp().await;
     gateway.result.store(2, Relaxed);
-    let (forward, outcome) = Forward::open(forward(gateway.address, search, FAST)).await;
+    // 这里的搜索没人回话，回回都等到头：等短些
+    let patient = forward(gateway.address, search, FAST);
+    let config = ForwardConfig { upnp_search_wait: Duration::from_millis(50), ..patient };
+    let (forward, outcome) = Forward::open(config).await;
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("NAT-PMP: the gateway refused: not authorized"), "{error}");
     assert!(error.contains("UPnP: no router answered the search"), "{error}");
@@ -559,7 +571,7 @@ async fn the_survey_looks_at_every_way_in_and_changes_nothing() {
         Stun::start(Some(OUTER)).await,
     ];
     stun[2].skew.store(1, Relaxed);
-    let dead = tcp().await.1.to_string();
+    let dead = refusing().to_string();
     let stun_servers = [dead].into_iter().chain(stun.map(|server| server.addr)).collect();
     let hole = HoleConfig { stun_servers, ..HoleConfig::default() };
     let said = survey(&forward(gateway.address, router.search, HOUR), &hole).await.to_string();
@@ -710,7 +722,7 @@ async fn punching_stops_with_the_reason() {
     }
     let [good, skewed, oversized, addressless, truncated] = &stun[..] else { unreachable!() };
     let keepalive = Keepalive::start(usize::MAX).await.addr;
-    let dead = tcp().await.1.to_string();
+    let dead = refusing().to_string();
     let garbage = scripted(Some(vec![b'x'; 17 * 1024])).await.to_string();
     let hangs_up = scripted(Some(Vec::new())).await.to_string();
     let config = |stun: &[&str], keepalive: &str| HoleConfig {
@@ -743,7 +755,15 @@ async fn punching_stops_with_the_reason() {
             "could not listen on the local port: Cannot assign requested address",
         ),
     ] {
-        let error = Hole::punch(config).await.err().unwrap().to_string();
+        // 同一个本地端口接连去连同一台服务器，靠的是上一条连接一关就没了。别的测试正好在起子进程时，
+        // 子进程手里还有一份，这时会连不上：重来
+        let mut error = String::new();
+        for _ in 0..100 {
+            error = Hole::punch(config.clone()).await.err().unwrap().to_string();
+            if error.contains(reason) || !error.contains("Cannot assign requested address") {
+                break;
+            }
+        }
         assert!(error.contains(reason), "{error}");
     }
 }

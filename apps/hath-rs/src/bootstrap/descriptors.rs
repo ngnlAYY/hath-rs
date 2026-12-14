@@ -34,6 +34,7 @@ pub(super) fn restore_for(command: &mut Command) {
 mod tests {
     use super::*;
     use crate::bootstrap::tests::heard;
+    use crate::rpc::mock::STARTING;
 
     #[tokio::test]
     async fn the_soft_limit_is_raised_and_programs_we_start_get_the_one_from_before() {
@@ -44,6 +45,7 @@ mod tests {
         raise_limit();
         assert_eq!(getrlimit(Resource::Nofile).current, before.maximum);
 
+        let _starting = STARTING.lock().await;
         let mut shell = Command::new("sh");
         shell.args(["-c", "ulimit -Sn"]);
         restore_for(&mut shell);

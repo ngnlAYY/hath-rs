@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::future::{Future, poll_fn};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ use crate::fetch::{Fetcher, Local};
 use crate::http::{Context, LocalLimits, MetricsAccess, Server};
 use crate::metrics::Metrics;
 use crate::rpc::RpcClient;
+use crate::rpc::mock::closed_at;
 use h3::error::{Code, StreamError};
 use hath_protocol::hvfile::HvFile;
 use hath_protocol::settings::{Settings, unix_now};
@@ -90,15 +91,14 @@ fn issued() -> &'static (CertificateDer<'static>, Vec<u8>) {
     ISSUED.get_or_init(issue)
 }
 
-/// 回环上 host 这个地址、没人在听的端口。
-async fn closed(host: u8) -> SocketAddr {
-    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-    SocketAddr::from(([127, 0, 0, host], port))
+/// 回环上 host 这个地址、连不进去的端口。
+fn closed(host: u8) -> SocketAddr {
+    closed_at(Ipv4Addr::new(127, 0, 0, host))
 }
 
 /// 访客从 127.0.0.1 连进来，不是 RPC 服务器。
-pub(crate) async fn rpc_elsewhere() -> SocketAddr {
-    closed(2).await
+pub(crate) fn rpc_elsewhere() -> SocketAddr {
+    closed(2)
 }
 
 fn response(declared: usize, body: &[u8]) -> Vec<u8> {
@@ -435,7 +435,7 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     let last_week = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
     File::open(&path).unwrap().set_modified(last_week).unwrap();
     let files = [big_file, small_file, corrupt];
-    let fixture = start(dir.path(), &files, rpc_elsewhere().await, Setup::default()).await;
+    let fixture = start(dir.path(), &files, rpc_elsewhere(), Setup::default()).await;
     let (big_url, small_url) = (file_url(&big_file), file_url(&small_file));
 
     // 缓存里的文件头一回被要时校验：损坏的照发，发完删掉
@@ -495,7 +495,7 @@ async fn cached_files_headers_ranges_and_conditional_requests() {
     fs::write(&path, "0123456780").unwrap();
     File::open(&path).unwrap().set_modified(last_week).unwrap();
     let setup = Setup { hide_server_header: true, ..Setup::default() };
-    let anonymous = start(dir.path(), &[corrupt], rpc_elsewhere().await, setup).await;
+    let anonymous = start(dir.path(), &[corrupt], rpc_elsewhere(), setup).await;
     assert!(send(&anonymous, "HEAD", &file_url(&corrupt), "").await.has("Content-Length: 10"));
     let part = send(&anonymous, "GET", &file_url(&corrupt), "Range: bytes=0-4\r\n").await;
     assert_eq!(part.text(), "01234");
@@ -510,7 +510,7 @@ async fn static_routes_errors_and_speed_test() {
     let dir = tempfile::tempdir().unwrap();
     let (file, locked) = (store(dir.path(), "0123456789"), store(dir.path(), "locked"));
     fs::set_permissions(locked.local_path(dir.path()), fs::Permissions::from_mode(0o000)).unwrap();
-    let fixture = start(dir.path(), &[file, locked], rpc_elsewhere().await, Setup::default()).await;
+    let fixture = start(dir.path(), &[file, locked], rpc_elsewhere(), Setup::default()).await;
 
     let forbidden = get(&fixture, &file_url(&file).replace("keystamp=", "keystamp=1")).await;
     assert_eq!(forbidden.status, "HTTP/1.1 403 Forbidden");
@@ -672,7 +672,7 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
     };
 
     // 启动阶段只有 RPC 服务器连得进来，放行之后谁都行；不说 TLS 的好好收场
-    let gated = bind_with(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
+    let gated = bind_with(dir.path(), &[], rpc_elsewhere(), Setup::default()).await;
     assert!(ask(&gated, &gated.certificate).await.is_err());
     gated.server.allow_normal_connections();
     assert!(ask(&gated, &gated.certificate).await.is_ok());
@@ -712,7 +712,7 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
     };
     assert!(get(&rpc, &test(speedy, 1000)).await.text().starts_with("OK:3-"));
     assert_eq!(get(&rpc, &test(speedy, 1001)).await.text(), "OK:0-0");
-    assert_eq!(get(&rpc, &test(closed(1).await.port(), 1000)).await.text(), "OK:0-0");
+    assert_eq!(get(&rpc, &test(closed(1).port(), 1000)).await.text(), "OK:0-0");
 
     // refresh_certs 换上新证书：认新证书的握得上手，只认旧证书的不行
     assert!(ask(&rpc, &renewed).await.is_err());
@@ -727,8 +727,13 @@ async fn startup_gate_server_commands_and_certificate_renewal() {
     tokio::time::timeout(Duration::from_secs(5), rpc.server.stopped_listening()).await.unwrap();
     let address = gated.server.local_addr();
     drop(gated);
-    tokio::task::yield_now().await;
-    assert!(TcpStream::connect(address).await.is_err());
+    // 别的测试正好在起子进程时，子进程手里还有一份监听套接字，到它 exec 端口才真的关上
+    let closing = async {
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), closing).await.unwrap();
 }
 
 /// 一秒一秒地拨时钟，直到日志里出现 text：服务那头什么时候真的动起来、什么时候在等，不由时钟说了算。
@@ -747,7 +752,7 @@ async fn ticking_until(logs: &Logs, text: &str) {
 async fn silent_and_stalled_connections_are_closed() {
     let (logs, _guard) = Logs::capture();
     let dir = tempfile::tempdir().unwrap();
-    let fixture = start(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
+    let fixture = start(dir.path(), &[], rpc_elsewhere(), Setup::default()).await;
     let _silent = TcpStream::connect(fixture.server.local_addr()).await.unwrap();
     ticking_until(&logs, "TLS handshake with 127.0.0.1 timed out").await;
 
@@ -769,7 +774,7 @@ async fn handshake_failure(fixture: &Fixture, host: &'static str) -> Option<rust
 #[tokio::test]
 async fn tls_session_resumption_and_strict_sni() {
     let dir = tempfile::tempdir().unwrap();
-    let open = start(dir.path(), &[], rpc_elsewhere().await, Setup::default()).await;
+    let open = start(dir.path(), &[], rpc_elsewhere(), Setup::default()).await;
     let (returning, robots) = (visitor(&open.certificate), request("GET", "/robots.txt", ""));
     for resumed in [false, true] {
         let reply = exchange(&returning, open.server.local_addr(), &robots).await.unwrap();
@@ -780,7 +785,7 @@ async fn tls_session_resumption_and_strict_sni() {
     let refused = handshake_failure(&open, "scanner.example").await;
     assert!(matches!(refused, Some(rustls::Error::InvalidCertificate(_))));
     let setup = Setup { sni_strict: true, ..Setup::default() };
-    let strict = start(dir.path(), &[], rpc_elsewhere().await, setup).await;
+    let strict = start(dir.path(), &[], rpc_elsewhere(), setup).await;
     let refused = handshake_failure(&strict, "scanner.example").await;
     assert!(matches!(refused, Some(rustls::Error::AlertReceived(_))));
     assert!(handshake_failure(&strict, "hath.network").await.is_none());
@@ -793,7 +798,7 @@ async fn http3_startup_gate_alt_svc_marked_socket_and_0rtt() {
 
     // 启动阶段 HTTP/3 也只让 RPC 服务器连进来，放行之后谁都行
     let pending = Setup { http3: true, ..Setup::default() };
-    let gated = bind_with(dir.path(), &[], rpc_elsewhere().await, pending).await;
+    let gated = bind_with(dir.path(), &[], rpc_elsewhere(), pending).await;
     let visitor = quic_visitor(&gated.certificate, b"h3");
     assert!(Http3::open(&visitor, &gated).await.is_err());
     gated.server.allow_normal_connections();
@@ -804,7 +809,7 @@ async fn http3_startup_gate_alt_svc_marked_socket_and_0rtt() {
     let content = "0123456789".repeat(20_000);
     let file = store(dir.path(), &content);
     let setup = Setup { http3: true, http3_tos: 10 << 2, ..Setup::default() };
-    let marked = start(dir.path(), &[file], rpc_elsewhere().await, setup).await;
+    let marked = start(dir.path(), &[file], rpc_elsewhere(), setup).await;
     let address = marked.http3.unwrap();
     let alt_svc = format!("h3=\":{}\"; persist=1", address.port());
     assert_eq!(get(&marked, "/robots.txt").await.header("Alt-Svc"), Some(alt_svc.as_str()));
@@ -831,7 +836,7 @@ async fn http3_request_bodies_cancellations_goodbyes_and_shutdown() {
     let (logs, _guard) = Logs::capture();
     let dir = tempfile::tempdir().unwrap();
     let setup = Setup { http3: true, ..Setup::default() };
-    let fixture = start(dir.path(), &[], rpc_elsewhere().await, setup).await;
+    let fixture = start(dir.path(), &[], rpc_elsewhere(), setup).await;
     let (open, url) = (|| fixture.server.open_connections(), speed_test_url(SIZE as u32));
     let visitor = quic_visitor(&fixture.certificate, b"h3");
 

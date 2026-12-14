@@ -178,7 +178,7 @@ mod tests {
 
     use crate::bootstrap::signals::testing::{TURN, keep_sending};
     use crate::bootstrap::site::tests::anonymous_at;
-    use crate::rpc::mock::{closed_addr, http_reply, rpc_client, serve_http, signed_ok};
+    use crate::rpc::mock::{STARTING, closed_addr, http_reply, rpc_client, serve_http, signed_ok};
     use rustix::process::Signal;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -283,6 +283,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_notify_command_is_run_with_the_public_address() {
+        let _starting = STARTING.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let (script, said) = (dir.path().join("notify"), dir.path().join("said"));
         let public = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 1), 4443);

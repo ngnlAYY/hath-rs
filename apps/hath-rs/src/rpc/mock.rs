@@ -1,6 +1,7 @@
 //! Shared HTTP/RPC test mocks used across rpc, gallery, site, bootstrap, and upkeep tests.
 
-use std::net::SocketAddr;
+use std::mem;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::fetch::{Fetcher, Local};
@@ -8,8 +9,10 @@ use crate::rpc::RpcClient;
 use hath_protocol::settings::Settings;
 use hath_protocol::sign::{Credentials, sha1_hex};
 use parking_lot::{Mutex, RwLock};
+use socket2::{Domain, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 
 pub(crate) const ID: u32 = 12345;
 pub(crate) const KEY: &str = "abcdefghij0123456789";
@@ -30,6 +33,8 @@ pub(crate) fn http_reply(status: u16, body: impl AsRef<[u8]>) -> Vec<u8> {
 }
 
 /// 本机上的假 HTTP 服务器：每个请求（含正文）记下来，用 `respond` 的结果作答。
+/// 各条连接各自应付：被丢下的连接不一定马上断开（别的测试正好在起子进程时，子进程手里还有一份），
+/// 一条一条来的话后面的请求会被它挡住。
 pub(crate) async fn serve_http(
     respond: impl Fn(&str, SocketAddr) -> Vec<u8> + Send + 'static,
 ) -> (SocketAddr, Requests) {
@@ -38,12 +43,20 @@ pub(crate) async fn serve_http(
     let requests = Requests::default();
     let seen = requests.clone();
     tokio::spawn(async move {
+        let mut reading = JoinSet::new();
         loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            if let Some(request) = read_request(&mut socket).await {
-                let reply = respond(&request, address);
-                seen.lock().push(request);
-                let _ = socket.write_all(&reply).await;
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let mut socket = accepted.unwrap().0;
+                    reading.spawn(async move { (read_request(&mut socket).await, socket) });
+                }
+                Some(read) = reading.join_next() => {
+                    if let (Some(request), mut socket) = read.unwrap() {
+                        let reply = respond(&request, address);
+                        seen.lock().push(request);
+                        let _ = socket.write_all(&reply).await;
+                    }
+                }
             }
         }
     });
@@ -80,8 +93,24 @@ pub(crate) fn rpc_client(server: SocketAddr) -> (RpcClient, Arc<RwLock<Settings>
     (RpcClient::new(credentials, settings.clone(), fetcher), settings)
 }
 
+/// 测试里起子进程、写可执行文件之前都先拿这把锁。fork 到 exec 之间，子进程手里有全进程所有描述符的
+/// 副本：别的测试正写着的脚本这时算是还开着写，写完马上执行它会报 Text file busy。
+pub(crate) static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 回环上连不进去的地址。
 pub(crate) fn closed_addr() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    closed_at(Ipv4Addr::LOCALHOST)
+}
+
+/// `host` 上连不进去的地址：套接字只绑不听，留到进程结束，连它的一律被拒。
+/// 先绑后放再拿来用的话，这个端口随后可能被别的测试、或同时在跑的另一份测试程序绑 0 端口时拿走，
+/// 连过去就连到了别人的假服务器上。
+pub(crate) fn closed_at(host: Ipv4Addr) -> SocketAddr {
+    let reserved = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    reserved.bind(&SocketAddr::from((host, 0)).into()).unwrap();
+    let address = reserved.local_addr().unwrap().as_socket().unwrap();
+    mem::forget(reserved);
+    address
 }
 
 pub(crate) fn param<'a>(head: &'a str, name: &str) -> &'a str {

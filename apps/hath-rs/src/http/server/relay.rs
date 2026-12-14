@@ -335,7 +335,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let stored = store(dir.path(), "0123456789");
-        let nowhere = rpc_elsewhere().await;
+        let nowhere = rpc_elsewhere();
         let fixture = bind_with(dir.path(), &[stored], nowhere, Setup::default()).await;
         let shared = &fixture.server.shared;
         // 要回源时文件已经进了缓存：不必回源

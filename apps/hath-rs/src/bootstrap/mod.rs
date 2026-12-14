@@ -445,11 +445,12 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use std::io::IsTerminal;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::path::Path;
     use std::sync::OnceLock;
 
     use rustix::process::Signal;
+    use socket2::{Domain, Socket, Type};
     use tokio::net::TcpStream;
 
     use crate::logging;
@@ -475,8 +476,13 @@ mod tests {
     }
 
     /// 空着的端口，挑在系统分配临时端口的范围（32768 起）以下，并行的测试绑 0 端口时拿不走它。
+    /// 试的时候只绑不听、带 SO_REUSEADDR：这个套接字被别的测试起的子进程多拿一会儿，也不挡客户端来绑。
     fn free_port() -> u16 {
-        let free = |port| std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok();
+        let free = |port| {
+            let probe = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            probe.set_reuse_address(true).unwrap();
+            probe.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into()).is_ok()
+        };
         std::iter::repeat_with(|| fastrand::u16(10_000..32_768)).find(|&port| free(port)).unwrap()
     }
 
