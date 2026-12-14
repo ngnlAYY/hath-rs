@@ -342,6 +342,8 @@ mod tests {
                     let mut h3 = h3::server::builder().build(conn).await.unwrap();
                     while let Ok(Some(r)) = h3.accept().await {
                         let (_, mut stream) = r.resolve_request().await.unwrap();
+                        // 和 hath-rs 一样先叫访客别再发：直接丢掉流的话 quinn 发的是 0 号码，访客晚一步 finish 就报错
+                        stream.stop_sending(Code::H3_NO_ERROR);
                         stream.send_response(Response::new(())).await.unwrap();
                         stream.send_data(Bytes::from_static(b"hello")).await.unwrap();
                         stream.finish().await.unwrap();
