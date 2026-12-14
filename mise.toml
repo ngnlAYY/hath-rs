@@ -89,12 +89,15 @@ fi
 
 [tasks.cross-test]
 description = "交叉编译测试并经 QEMU 运行：mise run cross-test <目标三元组>"
-# QEMU 用户态模拟下 getsockopt(SO_BINDTODEVICE) 返回 EINVAL，跳过回读绑定网卡的那一项测试。
+# 跳过 QEMU 用户态模拟里跑不了的三项测试：getsockopt(SO_BINDTODEVICE) 返回 EINVAL，回读不了绑定的网卡；
+# QEMU 8.2 不认 preadv2，页缓存里的小文件没法整块发；没注册 binfmt_misc 时测试程序没法再执行自己（logging 的 init）。
 usage = 'arg "<target>" help="目标三元组：armv7-unknown-linux-gnueabihf 或 riscv64gc-unknown-linux-gnu"'
 run = [
     'rustup target add "$usage_target"',
     '''
 CARGO_ENCODED_RUSTFLAGS="-Ctarget-feature=+crt-static" cargo test --locked --workspace --target "$usage_target" -- \
-    --skip bootstrap::listener::tests::the_sockets_carry_the_dscp_mark_and_stay_on_the_address_and_interface
+    --skip bootstrap::listener::tests::the_sockets_carry_the_dscp_mark_and_stay_on_the_address_and_interface \
+    --skip http::server::response::tests::small_cached_files_go_out_whole_and_corrupt_ones_are_deleted \
+    --skip logging::tests::init_logs_to_console_and_files_and_records_panics
 ''',
 ]

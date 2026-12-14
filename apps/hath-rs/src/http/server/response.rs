@@ -330,13 +330,14 @@ mod tests {
     use super::*;
     use crate::http::server::MetricsAccess;
     use crate::http::server::relay::Stage;
-    use crate::http::tests::{Logs, Setup, answering_with, bind_with, eventually, store};
+    use crate::http::tests::{
+        Logs, Setup, answering, answering_with, bind_with, eventually, store,
+    };
 
     #[tokio::test]
-    async fn metrics_for_own_network_relay_handoff_and_inline_corrupt_files() {
+    async fn metrics_for_own_network_and_relay_handoff() {
         let (logs, _guard) = Logs::capture();
-        // 内联快路径要页缓存里现成的数据：放在真的磁盘文件系统上
-        let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let file = store(dir.path(), "0123456789");
         fs::remove_file(file.local_path(dir.path())).unwrap();
         let setup = Setup { metrics_access: Some(MetricsAccess::OwnNetwork), ..Setup::default() };
@@ -383,13 +384,23 @@ mod tests {
             assert_eq!(tokio::join!(asking, storing).0.status, expected);
         }
         assert!(matches!(relay::start(shared, file, "1", "org").await, Ok(None)));
+    }
 
-        // 页缓存里现成的小文件整块发出去；首次校验发现损坏的，照发之后删掉
+    /// 首次校验发现损坏的，照发之后删掉。这条快路径要 preadv2 从页缓存里取现成的数据：放在真的磁盘
+    /// 文件系统上；QEMU 8.2 的用户态模拟不认 preadv2，cross-test 跳过这一项。
+    #[tokio::test]
+    async fn small_cached_files_go_out_whole_and_corrupt_ones_are_deleted() {
+        let (logs, _guard) = Logs::capture();
+        let dir = tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let file = store(dir.path(), "0123456789");
+        let fixture = bind_with(dir.path(), &[file], answering(b"").await, Setup::default()).await;
+        let shared = &fixture.server.shared;
         let path = file.local_path(dir.path());
         fs::write(&path, "0123456780").unwrap();
         let (handle, _) = shared.cache.open_file(&file).unwrap().unwrap();
         let content = Content::File { handle, file, span: 0..10, verify: true };
-        let body = content.into_body(shared, peer("127.0.0.1"), &Arc::default());
+        let peer = Peer::classify("127.0.0.1".parse().unwrap(), &Settings::default());
+        let body = content.into_body(shared, peer, &Arc::default());
         assert!(matches!(body, Body::Full(Some(chunk)) if chunk == "0123456780"));
         eventually("the corrupt file is deleted", || !path.exists()).await;
         assert!(logs.has("turned out to be corrupt while it was being sent"));

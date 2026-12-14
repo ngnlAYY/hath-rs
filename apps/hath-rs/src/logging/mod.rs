@@ -214,7 +214,7 @@ mod tests {
             .env(CHILD_DIR, dir.path())
             .output()
             .unwrap();
-        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        assert!(child.status.success(), "{child:?}");
         let console = String::from_utf8_lossy(&child.stdout);
         let [out, err] =
             ["log_out", "log_err"].map(|f| fs::read_to_string(dir.path().join(f)).unwrap());
