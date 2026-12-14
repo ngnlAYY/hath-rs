@@ -98,6 +98,30 @@ fn host_header_schemes_and_redirect_statuses() {
         assert_eq!(base.redirected(&moved).unwrap().uri.path(), "/b");
     }
     assert!(base.redirected(&Response::builder().status(302).body(()).unwrap()).is_none());
+
+    // Location 不完整时接在现在的地址上；换了协议的、不是 http 的不跟随
+    let base = Target::parse("http://files.example:81/a/b?q=1").unwrap();
+    for (location, next) in [
+        ("http://other.example/c", Some("http://other.example/c")),
+        ("//other.example/c?x", Some("http://other.example/c?x")),
+        ("/c?x=1#top", Some("http://files.example:81/c?x=1")),
+        ("c", Some("http://files.example:81/a/c")),
+        ("c/d?y=http://z/", Some("http://files.example:81/a/c/d?y=http://z/")),
+        ("./c/../d/", Some("http://files.example:81/a/d/")),
+        ("../c", Some("http://files.example:81/c")),
+        ("../../../c/.", Some("http://files.example:81/c/")),
+        ("..", Some("http://files.example:81/")),
+        ("?z=3", Some("http://files.example:81/a/b?z=3")),
+        ("#top", Some("http://files.example:81/a/b?q=1")),
+        ("https://files.example/c", None),
+        ("//", None),
+        ("mailto:someone@files.example", None),
+        ("c d", None),
+    ] {
+        let moved = Response::builder().status(302).header(LOCATION, location).body(()).unwrap();
+        let followed = base.redirected(&moved).map(|next| next.uri.to_string());
+        assert_eq!(followed.as_deref(), next, "{location}");
+    }
 }
 
 #[tokio::test]

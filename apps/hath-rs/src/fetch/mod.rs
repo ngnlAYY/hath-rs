@@ -154,14 +154,50 @@ impl Target {
             return None;
         }
         let location = response.headers().get(LOCATION)?.to_str().ok()?;
-        let next = if location.starts_with('/') {
-            let mut parts = self.uri.clone().into_parts();
-            parts.path_and_query = Some(location.parse().ok()?);
-            Uri::from_parts(parts).ok()?
-        } else {
-            location.parse().ok()?
-        };
+        let next = self.resolve(location)?.parse().ok()?;
         Self::at(next).filter(|next| next.secure == self.secure)
+    }
+
+    /// 照 RFC 3986 第 5.2 节把 Location 接到现在的地址上：它可以是完整的地址、`//主机/路径`、
+    /// `/路径`、相对路径，或者只有 `?查询`。
+    fn resolve(&self, location: &str) -> Option<String> {
+        let location = location.split_once('#').map_or(location, |(location, _)| location);
+        // 第一个冒号之前全是协议名里能有的字符，才是带协议的完整地址
+        let named = |name: &str| {
+            let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte);
+            name.starts_with(|first: char| first.is_ascii_alphabetic()) && name.bytes().all(plain)
+        };
+        if location.split_once(':').is_some_and(|(name, _)| named(name)) {
+            return Some(location.to_owned());
+        }
+        let (scheme, authority) = (self.uri.scheme_str()?, self.uri.authority()?);
+        if location.starts_with("//") {
+            return Some(format!("{scheme}:{location}"));
+        }
+        if location.starts_with('/') {
+            return Some(format!("{scheme}://{authority}{location}"));
+        }
+        let (relative, query) = match location.split_once('?') {
+            Some((relative, query)) => (relative, Some(query)),
+            None => (location, self.uri.query().filter(|_| location.is_empty())),
+        };
+        // 相对路径接在现在这个路径的目录后面，再把 . 和 .. 消掉
+        let base = self.uri.path();
+        let merged = format!("{}{relative}", &base[..=base.rfind('/')?]);
+        let mut kept = vec![""];
+        for segment in merged.split('/').skip(1) {
+            match segment {
+                "." => {}
+                ".." => kept.truncate(kept.len().max(2) - 1),
+                segment => kept.push(segment),
+            }
+        }
+        if merged.ends_with("/.") || merged.ends_with("/..") {
+            kept.push("");
+        }
+        let path = if relative.is_empty() { base.to_owned() } else { kept.join("/") };
+        let query = query.map_or_default(|query| format!("?{query}"));
+        Some(format!("{scheme}://{authority}{path}{query}"))
     }
 }
 
