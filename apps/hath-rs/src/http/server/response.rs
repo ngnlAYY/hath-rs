@@ -38,8 +38,12 @@ struct ExtraHeaders {
 
 impl ExtraHeaders {
     fn push(&mut self, name: HeaderName, value: HeaderValue) {
-        let Some(slot) = self.items.iter_mut().find(|slot| slot.is_none()) else { return };
-        *slot = Some((name, value));
+        let slot = self.items.iter_mut().find(|slot| slot.is_none());
+        // 一个响应最多带几个附加头是数好的；再添新的头，先把上面的格子加够，不然它会被悄悄丢掉
+        debug_assert!(slot.is_some(), "no room left for the header {name}");
+        if let Some(slot) = slot {
+            *slot = Some((name, value));
+        }
     }
 }
 
@@ -161,12 +165,12 @@ pub(crate) async fn respond<B>(
     info!("{} Code={} Bytes={length} {method} {target}", peer.ip, reply.status.as_u16());
 
     let unmodified = reply.status == StatusCode::NOT_MODIFIED;
-    let body = if method == Method::HEAD || unmodified {
-        Body::Full(None)
+    let (body, declared) = if method == Method::HEAD || unmodified {
+        (Body::Full(None), 0)
     } else {
-        reply.content.into_body(shared, peer, session)
+        (reply.content.into_body(shared, peer, session), length)
     };
-    let mut response = Response::new(Accounted::new(body, since, shared.metrics.clone()));
+    let mut response = Response::new(Accounted::new(body, declared, since, shared.metrics.clone()));
     *response.status_mut() = reply.status;
     let headers = response.headers_mut();
     if let Some(name) = &shared.server_name {
@@ -321,7 +325,9 @@ async fn command_reply(shared: &Arc<Shared>, command: Command) -> Reply {
                 warn!("Could not refresh the settings from the server: {error}");
             }
         }
-        Command::RefreshCerts => shared.refresh_certificate().await,
+        Command::RefreshCerts => {
+            shared.refresh_certificate().await;
+        }
         Command::StartDownloader => shared.start_downloader.notify_one(),
     }
     Reply::text(HTML, "")

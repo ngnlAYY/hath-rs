@@ -158,8 +158,9 @@ impl Server {
         self.shared.identity.not_after()
     }
 
-    pub(crate) async fn refresh_certificate(&self) {
-        self.shared.refresh_certificate().await;
+    /// 向服务器要一张新证书换上；换成了返回 true。
+    pub(crate) async fn refresh_certificate(&self) -> bool {
+        self.shared.refresh_certificate().await
     }
 
     pub(crate) fn stop_listening(&self) {
@@ -222,20 +223,24 @@ impl Shared {
         Some(cached.1.clone())
     }
 
-    async fn refresh_certificate(&self) {
+    async fn refresh_certificate(&self) -> bool {
         let p12 = match self.rpc.certificate().await {
             Ok(p12) => p12,
             Err(error) => {
                 warn!("Could not fetch a new certificate: {error}");
-                return;
+                return false;
             }
         };
         match cert::parse(&p12, &self.credentials, &self.provider) {
             Ok(certificate) => {
                 self.identity.replace(certificate);
                 info!("Installed the newly issued certificate.");
+                true
             }
-            Err(error) => warn!("The newly issued certificate is unusable: {error}"),
+            Err(error) => {
+                warn!("The newly issued certificate is unusable: {error}");
+                false
+            }
         }
     }
 
@@ -394,7 +399,7 @@ mod tests {
         let fixture = start(dir.path(), &[], garbling, Setup::default()).await;
         let server = &fixture.server;
         assert!(server.certificate_expiry() > 60_000_000_000);
-        server.refresh_certificate().await;
+        assert!(!server.refresh_certificate().await);
         assert!(logs.has("The newly issued certificate is unusable"));
 
         // 运行中换本机限额：连接数上限和限速都立刻换上，去掉之后又放开

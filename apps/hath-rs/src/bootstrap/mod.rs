@@ -33,6 +33,7 @@ use hath_protocol::settings::Settings;
 use hath_protocol::sign::Credentials;
 use hath_protocol::{CLIENT_BUILD, CLIENT_VERSION};
 use parking_lot::RwLock;
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
@@ -51,6 +52,9 @@ const STARTUP_BLACKLIST_WINDOW: Duration = Duration::from_secs(3 * 24 * 3600);
 const LINGER: Duration = Duration::from_secs(5);
 const FAREWELL_WAIT: Duration = Duration::from_secs(10);
 const FAILURE_PAUSE: Duration = Duration::from_secs(5);
+/// 退出时等路由器撤掉端口转发，最多这么久；收尾被再次打断之后，只再等后面那一小会儿。
+const WITHDRAW_WAIT: Duration = Duration::from_secs(10);
+const HURRIED_WITHDRAW_WAIT: Duration = Duration::from_secs(2);
 const DRAIN_SECONDS: u64 = 25;
 const FAREWELLS: [&str; 5] = [
     "I don't hate you",
@@ -127,7 +131,10 @@ async fn run_client(parsed: Result<(Options, Settings), String>, logs: &Logs) ->
     descriptors::raise_limit();
 
     let (mut client, scanning) = tokio::select! {
-        started = Box::pin(Client::start(options, settings)) => started?,
+        // 启动途中 panic 的也落到 Err 上：照样走失败后的那几秒停顿，不让守护程序紧跟着重启
+        started = surviving(Box::pin(Client::start(options, settings))) => {
+            started.map_err(Into::into).and_then(convert::identity)?
+        }
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
             return Ok(());
@@ -136,13 +143,13 @@ async fn run_client(parsed: Result<(Options, Settings), String>, logs: &Logs) ->
     tokio::select! {
         registered = surviving(client.register()) => {
             if let Err(error) = registered.map_err(Into::into).and_then(convert::identity) {
-                client.withdraw_forward().await;
+                client.withdraw_forward(WITHDRAW_WAIT).await;
                 return Err(error);
             }
         }
         () = exit_requested() => {
             info!("Interrupted during startup; exiting.");
-            client.withdraw_forward().await;
+            client.withdraw_forward(WITHDRAW_WAIT).await;
             return Ok(());
         }
     }
@@ -156,6 +163,73 @@ fn notice(lines: &[&str]) {
         info!("{line}");
     }
     info!("{rule}");
+}
+
+/// 登上服务器之后手上有的：往后各处都要用的凭据、设置和通道，以及打洞打出来的监听套接字。
+struct Login {
+    credentials: Credentials,
+    settings: Arc<RwLock<Settings>>,
+    fetcher: Arc<Fetcher>,
+    rpc: Arc<RpcClient>,
+    punched: Option<TcpListener>,
+    mapping: Option<Mapping>,
+}
+
+/// 读凭据、联系服务器、（要打洞的）打洞并登记端口，再登录；凭据不对时在终端上重新问。
+async fn sign_in(options: &Options, settings: Settings) -> Fallible<Login> {
+    let mut credentials = login::load(&options.data_dir).await?;
+    let settings = Arc::new(RwLock::new(settings));
+    let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
+    let mut rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+    let site = Site::from_env(options.nat().is_some(), &fetcher, &rpc, credentials.id())?;
+    info!(
+        "Connecting to the Hentai@Home Server to register client with ID {}...",
+        credentials.id()
+    );
+    handshake::contact(&rpc, &settings).await?;
+    let (punched, mapping) = match options.nat() {
+        Some(config) => {
+            Some(Mapping::open(config, options.nat_notify_command.as_deref(), &site).await?)
+        }
+        None => None,
+    }
+    .unzip();
+    while !handshake::log_in(&rpc).await? {
+        let Some(entered) = login::enter(&options.data_dir).await? else {
+            return Err("Authentication failed; check your Client ID and Key.".into());
+        };
+        credentials = entered;
+        rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
+    }
+    if let Some(mapping) = &mapping {
+        mapping.settle(&rpc, &settings).await?;
+    }
+    Ok(Login { credentials, settings, fetcher, rpc, punched, mapping })
+}
+
+/// 服务起来之后向用户交代：在哪个端口上听、指标给谁看、本机另加了哪些限额。
+fn announce(options: &Options, server: &Server) {
+    info!(
+        "Internal HTTP Server was successfully started, and is listening on port {}",
+        server.local_addr().port()
+    );
+    if options.enable_metrics {
+        let readers = match options.metrics_token {
+            Some(_) => "requests that carry the token",
+            None => "this machine and private addresses",
+        };
+        info!("Metrics endpoint enabled at '/metrics' for {readers}");
+    }
+    let limited = options.limits_set();
+    if !limited.is_empty() {
+        info!("Limits of this machine's own, besides the server's: {}", limits::listed(&limited));
+    }
+    if let Some(written) = &options.config {
+        info!(
+            "The --limit options in {} are followed while the client runs: change them there and they apply within seconds, without a restart.",
+            written.path
+        );
+    }
 }
 
 struct Client {
@@ -175,35 +249,8 @@ struct Client {
 
 impl Client {
     async fn start(options: Options, settings: Settings) -> Fallible<(Self, Scan)> {
-        let mut credentials = login::load(&options.data_dir).await?;
-        let settings = Arc::new(RwLock::new(settings));
-        let fetcher = Arc::new(Fetcher::new(options.image_proxy().as_deref(), options.local())?);
-        let mut rpc =
-            Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
-        let site = Site::from_env(options.nat().is_some(), &fetcher, &rpc, credentials.id())?;
-        info!(
-            "Connecting to the Hentai@Home Server to register client with ID {}...",
-            credentials.id()
-        );
-        handshake::contact(&rpc, &settings).await?;
-        let (punched, mapping) = match options.nat() {
-            Some(config) => {
-                Some(Mapping::open(config, options.nat_notify_command.as_deref(), &site).await?)
-            }
-            None => None,
-        }
-        .unzip();
-        while !handshake::log_in(&rpc).await? {
-            let Some(entered) = login::enter(&options.data_dir).await? else {
-                return Err("Authentication failed; check your Client ID and Key.".into());
-            };
-            credentials = entered;
-            rpc = Arc::new(RpcClient::new(credentials.clone(), settings.clone(), fetcher.clone()));
-        }
-        if let Some(mapping) = &mapping {
-            mapping.settle(&rpc, &settings).await?;
-        }
-
+        let Login { credentials, settings, fetcher, rpc, punched, mapping } =
+            sign_in(&options, settings).await?;
         let (cache, scanning) = storage::open_cache(&options, &settings, credentials.id()).await?;
 
         info!("Requesting certificate from server...");
@@ -254,30 +301,7 @@ impl Client {
         if upkeep::certificate_expiring(&server) {
             return Err("The retrieved certificate is expired, or the system time is off by more than a day. Correct the system time and try again.".into());
         }
-        info!(
-            "Internal HTTP Server was successfully started, and is listening on port {}",
-            server.local_addr().port()
-        );
-        if options.enable_metrics {
-            let readers = match options.metrics_token {
-                Some(_) => "requests that carry the token",
-                None => "this machine and private addresses",
-            };
-            info!("Metrics endpoint enabled at '/metrics' for {readers}");
-        }
-        let limited = options.limits_set();
-        if !limited.is_empty() {
-            info!(
-                "Limits of this machine's own, besides the server's: {}",
-                limits::listed(&limited)
-            );
-        }
-        if let Some(written) = &options.config {
-            info!(
-                "The --limit options in {} are followed while the client runs: change them there and they apply within seconds, without a restart.",
-                written.path
-            );
-        }
+        announce(&options, &server);
         if let Some(mapping) = &mapping {
             mapping.check()?;
         }
@@ -320,7 +344,7 @@ impl Client {
     async fn serve(mut self, scanning: Scan, logs: &Logs) -> Fallible {
         if !self.registered {
             exit_requested().await;
-            self.withdraw_forward().await;
+            self.withdraw_forward(WITHDRAW_WAIT).await;
             return Ok(());
         }
         let fatal = tokio::select! {
@@ -331,9 +355,14 @@ impl Client {
             error!("Critical Error: {reason}");
         }
         info!("Shutting down...");
-        tokio::select! {
-            () = self.shut_down() => {}
-            () = exit_requested() => warn!("Interrupted again; exiting without waiting."),
+        let interrupted = tokio::select! {
+            () = self.shut_down() => false,
+            () = exit_requested() => true,
+        };
+        if interrupted {
+            warn!("Interrupted again; exiting without waiting.");
+            // 路由器上的转发还是要撤的，不然外面的连接还会被引到这台已经不听的机器上：只多等一小会儿
+            self.withdraw_forward(HURRIED_WITHDRAW_WAIT).await;
         }
         let farewell = fastrand::choice(FAREWELLS).filter(|_| fastrand::u8(..100) > 0);
         info!("{}", farewell.unwrap_or(SKULL));
@@ -404,9 +433,21 @@ impl Client {
         }
     }
 
-    async fn withdraw_forward(&mut self) {
-        for forward in self.forwards.drain(..) {
-            forward.close().await;
+    /// 请路由器撤掉端口转发，最多等 wait：它迟迟不答话的，映射留给它自己到期。
+    /// 等到一半被丢下的可以再调用，接着等还没撤完的。
+    async fn withdraw_forward(&mut self, wait: Duration) {
+        // 先都叫停，各自同时去撤，再挨个等
+        self.forwards.iter_mut().for_each(Forward::release);
+        let closing = async {
+            for forward in &mut self.forwards {
+                forward.close().await;
+            }
+        };
+        if tokio::time::timeout(wait, closing).await.is_err() {
+            warn!(
+                "The router took more than {} seconds to withdraw the port forwarding; not waiting for it any longer.",
+                wait.as_secs()
+            );
         }
     }
 
@@ -438,7 +479,7 @@ impl Client {
             }
         }
         upkeep::save_cache_state(&self.cache, &cache_state).await;
-        self.withdraw_forward().await;
+        self.withdraw_forward(WITHDRAW_WAIT).await;
     }
 }
 
@@ -590,6 +631,21 @@ mod tests {
         assert!(!client.registered);
         assert!(keep_sending(Signal::TERM, client.serve(scanning, &logs)).await.is_ok());
         assert!(requests.lock().iter().all(|head| param(head, "act") != "client_stop"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_interrupt_cuts_the_shutdown_short_but_still_lets_go_of_the_router() {
+        let (_turn, _heard) = (TURN.lock().await, heard());
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = options_with_login(dir.path());
+        opts.nat_forward = true;
+        let (settings, _) = server(|_| None).await;
+        let (mut client, scanning) = Client::start(opts, settings).await.unwrap();
+        client.register().await.unwrap();
+        assert!(client.registered && client.forwards.len() == 1);
+        // 头一个信号叫它收尾，收尾里有几十秒的等待（这里时钟停着，永远等不完）；再来一个就不等了
+        let logs = logging::test_logs();
+        assert!(keep_sending(Signal::TERM, client.serve(scanning, &logs)).await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

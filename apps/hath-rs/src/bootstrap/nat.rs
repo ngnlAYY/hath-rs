@@ -303,7 +303,7 @@ mod tests {
         for (http3, count) in [(true, 2), (false, 1)] {
             let (forwards, forwarded) = forward(&options, 4443, http3).await;
             assert_eq!((forwards.len(), forwarded), (count, false));
-            for forward in forwards {
+            for mut forward in forwards {
                 forward.close().await;
             }
         }

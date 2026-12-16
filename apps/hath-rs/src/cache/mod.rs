@@ -27,17 +27,21 @@ use self::roster::{ROSTER_DIR, Roster};
 const LRU_SLOTS: usize = 1 << 20;
 const LRU_SLOTS_PER_CYCLE: usize = 17;
 const LRU_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
-const DIR_LOCKS: usize = 64;
+/// static range 是文件哈希的头四个十六进制位，一共这么多个。
+const RANGES: usize = 1 << 16;
 const ROUND_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 磁盘上的文件缓存。lru 使用无锁原子位图，读取命中不竞争 state 锁。
 pub(crate) struct Cache {
     dir: PathBuf,
     block_size: u64,
-    dir_locks: [Mutex<()>; DIR_LOCKS],
+    /// 每个 static range 的目录一把锁：清点一个目录要很久，不该挡着别的目录收文件。
+    dir_locks: Box<[Mutex<()>]>,
     lru: Box<[AtomicU16]>,
     state: Mutex<State>,
     rounds: Rounds,
+    /// 清单上回存到了哪个文件、存的是什么内容（的散列）；存盘一次也只让一个来。
+    saved: Mutex<Option<(PathBuf, Vec<u8>)>>,
     /// 缓存目录与别的客户端共用时，本客户端在名册里的那一份。
     roster: Option<Roster>,
 }
@@ -83,16 +87,18 @@ impl State {
         }
     }
 
-    /// 记下删掉的文件；所在目录还没清点时不记。
+    /// 记下删掉的文件；所在目录还没清点时不记。没数着的目录（共用的缓存目录里别的客户端的）
+    /// 里的文件本来就没算进总数，也不记。
     fn remove(&mut self, file: &HvFile) {
         let (range, size) = (file.static_range(), u64::from(file.size()));
-        if !self.unscanned.contains(&range) {
+        if self.unscanned.contains(&range) {
+            return;
+        }
+        if let Some(tally) = self.ranges.get_mut(&range) {
+            tally.count = tally.count.saturating_sub(1);
+            tally.size = tally.size.saturating_sub(size);
             self.count = self.count.saturating_sub(1);
             self.size = self.size.saturating_sub(size);
-            if let Some(tally) = self.ranges.get_mut(&range) {
-                tally.count = tally.count.saturating_sub(1);
-                tally.size = tally.size.saturating_sub(size);
-            }
         }
     }
 
@@ -182,10 +188,11 @@ impl Cache {
         Ok(Self {
             dir: dir.to_owned(),
             block_size: settings.filesystem_blocksize,
-            dir_locks: std::array::from_fn(|_| Mutex::new(())),
+            dir_locks: std::iter::repeat_with(|| Mutex::new(())).take(RANGES).collect(),
             lru: std::iter::repeat_with(|| AtomicU16::new(0)).take(LRU_SLOTS).collect(),
             state: Mutex::new(State { unscanned, ..State::default() }),
             rounds: Rounds::new(ROUND_INTERVAL),
+            saved: Mutex::new(None),
             roster: None,
         })
     }
@@ -207,7 +214,7 @@ impl Cache {
     }
 
     fn lock_dir(&self, range: u16) -> MutexGuard<'_, ()> {
-        self.dir_locks[usize::from(range) % DIR_LOCKS].lock()
+        self.dir_locks[usize::from(range)].lock()
     }
 
     fn range_dir(&self, range: u16) -> PathBuf {
@@ -254,8 +261,7 @@ impl Cache {
         let path = file.local_path(&self.dir);
         let _exclusive = self.lock_dir(file.static_range());
         let existed = path.exists();
-        fs::create_dir_all(self.range_dir(file.static_range()))?;
-        move_file(temp, &path)?;
+        move_into(temp, &self.range_dir(file.static_range()), &path)?;
         if !existed {
             self.state.lock().add(file);
         }
@@ -356,6 +362,19 @@ fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
         }
     }
     Ok(dirs)
+}
+
+/// 把 from 移进目录 dir 成为 to，目录没有就建。目录刚建好又没了的再建一回：共用的缓存目录里，
+/// 别的客户端清点、淘汰时会把空目录收走。
+fn move_into(from: &Path, dir: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    match move_file(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            move_file(from, to)
+        }
+        moved => moved,
+    }
 }
 
 fn move_file(from: &Path, to: &Path) -> io::Result<()> {
@@ -559,6 +578,9 @@ mod tests {
         let left = files.map(|file| file.local_path(root).exists());
         assert_eq!(left, [true, true, true, false, true, true]);
         assert_eq!(cache.roster.as_ref().unwrap().leaving(), 0);
+        // 别人目录里的文件本来就没数着：删掉它（黑名单上的）不动本客户端的数
+        assert!(cache.delete(&nobodys).unwrap());
+        assert_eq!(cache.count(), 2);
 
         // 另一个客户端在大家都负责的目录里放了两个、删了一个：轮到它时照实有的改
         store(root, 0x0a01, 2, DAY);
@@ -585,6 +607,12 @@ mod tests {
         let alone = Cache::open(tempfile::tempdir().unwrap().path(), &settings).unwrap();
         alone.recount_next(&settings);
         assert!(!alone.is_shared());
+        // 自己负责的目录里有文件被别的客户端删了：点到名的照实有的改，不归自己的不数
+        fs::remove_file(ours.local_path(root)).unwrap();
+        let named = [ours.static_range(), nobodys.static_range()];
+        alone.recount_ranges(named, &settings);
+        cache.recount_ranges(named, &settings);
+        assert_eq!((cache.count(), cache.range_count(), alone.count()), (3, 2, 0));
     }
 
     #[test]
@@ -615,6 +643,10 @@ mod tests {
         fs::create_dir(kept.local_path(dir.path())).unwrap();
         assert!(import_new(&cache, &kept).is_err());
         assert_eq!(cache.count(), 2);
+        // 移不进去时把目录再建一回重试；毛病出在源文件上的照样报错
+        let parent = dir.path().join("ab").join("cd");
+        let moved = move_into(&dir.path().join("missing"), &parent, &parent.join("file"));
+        assert!(moved.unwrap_err().kind() == io::ErrorKind::NotFound && parent.is_dir());
 
         // 还没开始的那一轮大家一起等；之后的每一轮至少隔一个 interval
         let rounds = Rounds::new(Duration::from_secs(3600));
@@ -674,7 +706,15 @@ mod tests {
         let settings = settings_for(&[same, grown]);
         let cache = Cache::open(&cache_dir, &settings).unwrap();
         assert!(cache.mark_lru(&same));
-        cache.save(&state).unwrap();
+        assert!(cache.save(&state).unwrap());
+        // 内容没变就不再写，游标走了不算变；最近访问表变了、换了个文件存、存下的文件没了才写
+        cache.cycle_lru();
+        assert!(!cache.save(&state).unwrap());
+        cache.unmark_lru(&grown);
+        assert!(cache.save(&state).unwrap() && cache.save(&dir.path().join("other")).unwrap());
+        assert!(cache.save(&state).unwrap());
+        fs::remove_file(&state).unwrap();
+        assert!(cache.save(&state).unwrap() && !cache.save(&state).unwrap());
         // 读回后还没清点就再存：没清点的目录沿用旧清单
         Cache::resume(&cache_dir, &settings, &state).unwrap().save(&state).unwrap();
 

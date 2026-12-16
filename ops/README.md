@@ -28,6 +28,6 @@ docker run --detach --name hath --stop-timeout 60 \
 | 继续接受连接 | 5 秒 | 5 秒 |
 | 等待处理中请求完成 | 24 秒 | 0 秒（空闲） |
 | 再次保存缓存清单 | 不限时 | < 1 秒 |
-| `--nat-forward` 时撤销路由器转发 | 每条 5 秒 | < 1 秒 |
+| `--nat-forward` 时撤销路由器转发（TCP、UDP 两条同时撤） | 10 秒 | < 1 秒 |
 
-合计最长约 44 秒（启用 `--enable-h3` 再多 5 秒；若恰逢转发续期则先等约 10 秒），空闲时 5–7 秒。未完成即被 `SIGKILL` 会导致日志尾部丢失、路由器转发残留。`docker stop` 默认仅等 10 秒，所以上面的 `docker run` 带了 `--stop-timeout 60`（单次可用 `docker stop -t 60 <容器>`），Compose 里是 `stop_grace_period: 1m`。
+合计最长约 49 秒，空闲时 5–7 秒。收尾途中再收到一次信号就不等了：只再留 2 秒撤销路由器转发。未完成即被 `SIGKILL` 会导致日志尾部丢失、路由器转发残留。`docker stop` 默认仅等 10 秒，所以上面的 `docker run` 带了 `--stop-timeout 60`（单次可用 `docker stop -t 60 <容器>`），Compose 里是 `stop_grace_period: 1m`。

@@ -81,17 +81,21 @@ impl Cache {
             remaining_oldest = Some(remaining_oldest.unwrap_or(modified).min(modified));
         }
 
-        let mut state = self.state.lock();
-        match remaining_oldest {
-            Some(oldest) => state.set_oldest(range, oldest),
-            None => match fs::remove_dir(&dir) {
+        let Some(oldest) = remaining_oldest else {
+            // 和 import 用同一把目录锁：它建好了目录、文件还没移进去的时候，不能把目录当空的删掉
+            let _exclusive = self.lock_dir(range);
+            let removed = fs::remove_dir(&dir);
+            let mut state = self.state.lock();
+            match removed {
                 Ok(()) => state.forget(range),
                 Err(error) => {
                     debug!("Cache: kept {}: {error}", dir.display());
                     state.set_oldest(range, now);
                 }
-            },
-        }
+            }
+            return again;
+        };
+        self.state.lock().set_oldest(range, oldest);
         again
     }
 }

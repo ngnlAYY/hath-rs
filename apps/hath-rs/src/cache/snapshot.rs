@@ -9,15 +9,14 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use hath_protocol::settings::Settings;
-use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use super::{Cache, LRU_SLOTS, Tally};
 
 const MAGIC: &[u8; 16] = b"hath-rs cache 1\n";
 const DIGEST_LENGTH: usize = 20;
-/// 存盘一次只让一个来：定时的那次没写完、退出时的那次又开始，两边会互相截断同一个临时文件。
-static SAVING: Mutex<()> = Mutex::new(());
+/// 开头的标记之后是最近访问表轮转到的游标，四个字节；再往后才是清单和最近访问表。
+const CURSOR_END: usize = MAGIC.len() + 4;
 /// 每个 static range 一条：range、文件数、字节数、最旧修改时间的秒数和纳秒数。
 const RECORD_LENGTH: usize = 2 + 8 + 8 + 8 + 4;
 
@@ -42,10 +41,15 @@ impl Cache {
     }
 
     /// 把当前缓存清单及未清点目录的旧清单存进 state_file；先写临时文件并落盘再改名，防止中途断电损坏旧清单。
-    pub(crate) fn save(&self, state_file: &Path) -> io::Result<()> {
-        let _saving = SAVING.lock();
+    /// 内容和上回存进这个文件的一样就不再写，返回 false。
+    pub(crate) fn save(&self, state_file: &Path) -> io::Result<bool> {
+        // 存盘一次只让一个来：定时的那次没写完、退出时的那次又开始，两边会互相截断同一个临时文件
+        let mut saved = self.saved.lock();
         let partial = state_file.with_extension("part");
-        let mut file = File::create(&partial)?;
+        // 没往这个文件存过，就没有可比的，这一回一定要写：先把临时文件建起来，
+        // 建不了（目录没了、盘只读）就不必白白拼出下面这两兆字节
+        let last = saved.as_ref().filter(|(path, _)| path == state_file).map(|(_, last)| last);
+        let created = if last.is_none() { Some(File::create(&partial)?) } else { None };
         let mut bytes = MAGIC.to_vec();
         {
             let state = self.state.lock();
@@ -68,10 +72,21 @@ impl Cache {
         for (slot, le) in self.lru.iter().zip(bytes[lru..].as_chunks_mut().0) {
             *le = slot.load(Ordering::Relaxed).to_le_bytes();
         }
+        // 游标每十秒都在走，只有它变了不值得再写一遍这两兆字节：比对时不算它
+        let content = digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes[CURSOR_END..]).as_ref().to_vec();
+        if last.is_some_and(|last| *last == content) && state_file.exists() {
+            return Ok(false);
+        }
         bytes.extend_from_slice(digest(&SHA1_FOR_LEGACY_USE_ONLY, &bytes).as_ref());
+        let mut file = match created {
+            Some(file) => file,
+            None => File::create(&partial)?,
+        };
         file.write_all(&bytes)?;
         file.sync_all()?;
-        fs::rename(partial, state_file)
+        fs::rename(partial, state_file)?;
+        *saved = Some((state_file.to_owned(), content));
+        Ok(true)
     }
 
     /// 核对并读回存下的清单；残缺或格式不对时返回 None，什么都不改。

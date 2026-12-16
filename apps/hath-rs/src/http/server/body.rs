@@ -37,14 +37,21 @@ impl Body {
 /// 交给连接的正文：放掉的时候把发出去的字节数和耗时记进指标。
 pub(crate) struct Accounted {
     body: Body,
+    /// 响应头里说好的正文长度；不带正文的（HEAD、304）是 0。
+    declared: u64,
     sent: u64,
     since: Instant,
     metrics: Arc<Metrics>,
 }
 
 impl Accounted {
-    pub(crate) fn new(body: Body, since: Instant, metrics: Arc<Metrics>) -> Self {
-        Self { body, sent: 0, since, metrics }
+    pub(crate) fn new(body: Body, declared: u64, since: Instant, metrics: Arc<Metrics>) -> Self {
+        Self { body, declared, sent: 0, since, metrics }
+    }
+
+    /// 正文没发够说好的长度：文件读不出来了，或者上游断了流。
+    pub(crate) fn fell_short(&self) -> bool {
+        self.sent < self.declared
     }
 
     /// 像连接那样要下一块，HTTP/3 那头就这样一块一块地取。
@@ -150,9 +157,14 @@ pub(super) mod tests {
     use super::*;
     use crate::http::server::STALL_TIMEOUT;
 
+    /// 交给连接时的样子；说好的长度是 declared。
+    pub(crate) fn declaring(body: Body, declared: u64) -> Accounted {
+        Accounted::new(body, declared, std::time::Instant::now(), Arc::new(Metrics::new()))
+    }
+
     /// 交给连接时的样子。
     pub(crate) fn served(body: Body) -> Accounted {
-        Accounted::new(body, std::time::Instant::now(), Arc::new(Metrics::new()))
+        declaring(body, 0)
     }
 
     /// 按限速定的块大小、一直产出的正文。

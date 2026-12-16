@@ -9,6 +9,8 @@ const FILE_TYPES: [&str; 4] = ["jpg", "gif", "png", "webp"];
 const MAX_FILENAME_LENGTH: usize = 250;
 const FORBIDDEN: [char; 6] = ['*', '"', '\\', '<', '>', '?'];
 const ELLIPSIS: &str = "...";
+/// Linux 上一个文件名最多这么多字节。
+const NAME_MAX: usize = 255;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Gallery {
@@ -29,20 +31,26 @@ pub(crate) struct GalleryFile {
 }
 
 impl Gallery {
+    /// 画廊的目录名：标题加编号，太长就把标题截短、加上省略号。长度和官方客户端一样按 UTF-16
+    /// 码元算，不超过 max_length；另外整个名字不超过文件系统收的 255 字节：中日文一个字占三个字节，
+    /// 只按码元算的话，长标题会建不出目录。
     pub(crate) fn directory_name(&self, max_length: usize) -> String {
         let postfix = format!(" [{}]", self.fallback_directory_name());
-        if self.title.encode_utf16().count() + postfix.len() <= max_length {
+        let whole = self.title.encode_utf16().count() + postfix.len() <= max_length
+            && self.title.len() + postfix.len() <= NAME_MAX;
+        if whole {
             return format!("{}{postfix}", self.title);
         }
-        let budget = max_length.saturating_sub(postfix.len() + ELLIPSIS.len());
-        let mut used = 0;
+        let taken = postfix.len() + ELLIPSIS.len();
+        let (units, bytes) = (max_length.saturating_sub(taken), NAME_MAX.saturating_sub(taken));
+        let (mut used_units, mut used_bytes) = (0, 0);
         let kept: String = self
             .title
             .chars()
             .take_while(|character| {
-                let fits = used < budget;
-                used += character.len_utf16();
-                fits
+                used_units += character.len_utf16();
+                used_bytes += character.len_utf8();
+                used_units <= units && used_bytes <= bytes
             })
             .collect();
         format!("{kept}{ELLIPSIS}{postfix}")
@@ -192,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_name_respects_utf16_budget() {
+    fn directory_names_fit_the_utf16_budget_and_the_byte_limit() {
         let named = |title: &str, minxres: &str, max| {
             let (title, minxres, information) =
                 (title.to_owned(), minxres.to_owned(), String::new());
@@ -201,6 +209,12 @@ mod tests {
         assert_eq!(named("Title", "org", 125), "Title [1234]");
         assert_eq!(named("Title", "780", 125), "Title [1234-780x]");
         assert_eq!(named("abcdefghijklmnopqrstuvwxyz", "org", 20), "abcdefghij... [1234]");
-        assert_eq!(named(&"😀".repeat(20), "org", 19), format!("{}... [1234]", "😀".repeat(5)));
+        // 一个字符占两个码元的：放不下整个就不放，不超出预算
+        assert_eq!(named(&"😀".repeat(20), "org", 19), format!("{}... [1234]", "😀".repeat(4)));
+        // 码元数够、字节数超了的也要截：整个名字不超过 255 字节
+        let fits = "漢".repeat(82);
+        assert_eq!(named(&fits, "org", 125), format!("{fits} [1234]"));
+        let cut = named(&"漢".repeat(83), "org", 125);
+        assert_eq!((cut.as_str(), cut.len()), (&*format!("{}... [1234]", "漢".repeat(81)), 253));
     }
 }

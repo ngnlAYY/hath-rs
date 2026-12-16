@@ -120,6 +120,8 @@ struct Gateway {
     longest: Arc<AtomicU32>,
     /// 有就拿它当下一个答复
     canned: Arc<Mutex<Option<Vec<u8>>>>,
+    /// 装聋：要映射、续租的请求只记下不答，撤销的照答
+    deaf: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
 
@@ -138,6 +140,7 @@ impl Gateway {
             skew: Arc::default(),
             longest: Arc::new(AtomicU32::new(u32::MAX)),
             canned: Arc::default(),
+            deaf: Arc::default(),
             notify: Arc::default(),
         };
         let state = gateway.clone();
@@ -148,7 +151,10 @@ impl Gateway {
                 state.askers.lock().unwrap().push(from.ip());
                 let reply = state.canned.lock().unwrap().take();
                 let reply = reply.unwrap_or_else(|| state.answer(&packet[..len]));
-                socket.send_to(&reply, from).await.unwrap();
+                let mapping = len == 12 && packet[8..12] != [0; 4];
+                if !(mapping && state.deaf.load(Relaxed)) {
+                    socket.send_to(&reply, from).await.unwrap();
+                }
                 state.notify.notify_waiters();
             }
         });
@@ -473,7 +479,7 @@ async fn upnp_takes_over_when_natpmp_fails_and_keeps_a_mapping_that_never_expire
         router.table.lock().unwrap().permanent_only = true;
         // 租期放到十个间隔：定时器晚上几个间隔（机器正忙、别的测试在起子进程），也还是先问几回才重新添加
         let patient = forward(gateway.address, router.search, FAST);
-        let forward = opened(ForwardConfig { upnp_lease: FAST * 10, ..patient }).await;
+        let mut forward = opened(ForwardConfig { upnp_lease: FAST * 10, ..patient }).await;
         gateway.result.store(3, Relaxed);
         // 租期过半才重新添加，其间只问映射还在不在
         eventually(&router.notify, || router.leases().len() >= 4).await;
@@ -499,7 +505,7 @@ async fn forwarding_comes_back_after_the_router_refuses() {
     // 这里的搜索没人回话，回回都等到头：等短些
     let patient = forward(gateway.address, search, FAST);
     let config = ForwardConfig { upnp_search_wait: Duration::from_millis(50), ..patient };
-    let (forward, outcome) = Forward::open(config).await;
+    let (mut forward, outcome) = Forward::open(config).await;
     let error = outcome.unwrap_err().to_string();
     assert!(error.contains("NAT-PMP: the gateway refused: not authorized"), "{error}");
     assert!(error.contains("UPnP: no router answered the search"), "{error}");
@@ -511,6 +517,45 @@ async fn forwarding_comes_back_after_the_router_refuses() {
     }
     forward.close().await;
     assert_eq!(gateway.requests().last(), Some(&(2, PORT, 0, 0)));
+}
+
+#[tokio::test]
+async fn a_name_with_several_addresses_is_tried_one_address_after_another() {
+    let (_listener, listening) = tcp().await;
+    let local = super::shared_port::Local {
+        address: Ipv4Addr::LOCALHOST,
+        interface: None,
+        port: 0,
+        dscp: 0,
+    };
+    let connect = |remotes: Vec<SocketAddr>| async move {
+        super::shared_port::connect_any(local, &remotes, "example.org").await
+    };
+    // 头一个地址连不进去，轮到第二个
+    let reached = connect(vec![refusing().into(), listening.into()]).await.unwrap();
+    assert_eq!(reached.peer_addr().unwrap(), listening.into());
+    // 都不通的报最后一个的错；一个地址也没有的另说
+    let refused = connect(vec![refusing().into()]).await.unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(connect(Vec::new()).await.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn closing_does_not_wait_for_a_renewal_the_router_leaves_unanswered() {
+    let _logs = logs();
+    let gateway = Gateway::start().await;
+    let (_silent, search) = udp().await;
+    let mut forward = opened(forward(gateway.address, search, FAST)).await;
+    gateway.deaf.store(true, Relaxed);
+    let before = gateway.requests().len();
+    eventually(&gateway.notify, || gateway.requests().len() > before).await;
+    // 正等着网关答续租的时候叫停：不等了，直接撤销；再叫一回也无妨
+    forward.close().await;
+    forward.close().await;
+    let since = &gateway.requests()[before..];
+    assert_eq!(since.last(), Some(&(2, PORT, 0, 0)));
+    // 一回续租没人答要发三遍，接着从头再找路由器又是三遍：都等完的话远不止这几个
+    assert!(since.len() <= 4, "{since:?}");
 }
 
 #[tokio::test]

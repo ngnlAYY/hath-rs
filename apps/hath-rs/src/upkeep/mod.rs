@@ -1,5 +1,6 @@
 //! 周期性的后台维护：保活、时钟/证书/磁盘检查、缓存淘汰、最近访问表轮转与黑名单。
 
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
@@ -70,7 +71,8 @@ pub(crate) fn certificate_expiring(server: &Server) -> bool {
 pub(crate) async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
     let (cache, path) = (cache.clone(), state_file.to_owned());
     match blocking("Saving the cache state", move || cache.save(&path)).await {
-        Some(Ok(())) => debug!("Saved the cache state to {}", state_file.display()),
+        Some(Ok(true)) => debug!("Saved the cache state to {}", state_file.display()),
+        Some(Ok(false)) => {}
         Some(Err(error)) => {
             warn!("Could not save the cache state to {}: {error}", state_file.display());
         }
@@ -144,16 +146,20 @@ impl Upkeep<'_> {
                 return;
             }
         };
-        let cache = self.cache.clone();
+        let (cache, settings) = (self.cache.clone(), self.settings.read().clone());
         let deleting = blocking("Deleting the blacklisted files", move || {
-            let mut removed = 0u32;
+            let (mut removed, mut absent) = (0u32, BTreeSet::new());
             for file in fileids.iter().filter_map(|fileid| HvFile::parse(fileid)) {
                 match cache.delete(&file) {
                     Ok(true) => removed += 1,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        absent.insert(file.static_range());
+                    }
                     Err(error) => warn!("Could not delete the blacklisted file {file}: {error}"),
                 }
             }
+            // 共用的缓存目录里，已经不在的可能是别的客户端照同一份黑名单先删掉的
+            cache.recount_ranges(absent, &settings);
             removed
         });
         if let Some(removed) = deleting.await {
@@ -200,9 +206,22 @@ impl Upkeep<'_> {
                 info!(
                     "The certificate is about to expire; requesting a new one from the server..."
                 );
-                self.server.refresh_certificate().await;
-                if certificate_expiring(self.server) {
+                // 换来的还是快到期的，多半是时钟不对。一时换不来的（网络、服务器的毛病），
+                // 手上这张到期之前照常用，下一轮再换
+                let renewed = self.server.refresh_certificate().await;
+                let usable = if renewed {
+                    !certificate_expiring(self.server)
+                } else {
+                    self.server.certificate_expiry() > unix_now()
+                };
+                if !usable {
                     return "Either the system clock is significantly wrong, or something has gone wrong with certificate renewal. Check your system clock and internet connection, then restart the client manually.".to_owned();
+                }
+                if !renewed {
+                    warn!(
+                        "The certificate could not be renewed; trying again in {} seconds.",
+                        WATCH_INTERVAL.as_secs()
+                    );
                 }
             }
         }
@@ -363,7 +382,7 @@ mod tests {
         fs::File::open(&path).unwrap().set_modified(two_days_ago).unwrap();
         let kept = HvFile::parse(&format!("0a1b{:036x}-5-jpg", 2)).unwrap().local_path(&cache_dir);
         fs::write(&kept, "hello").unwrap();
-        // 同一把钥匙签两张证书：一张能用，一张早已过期
+        // 同一把钥匙签三张证书：一张能用
         let key = rcgen::KeyPair::generate().unwrap();
         let p12 = |params: rcgen::CertificateParams| {
             let cert = params.self_signed(&key).unwrap();
@@ -372,6 +391,9 @@ mod tests {
         };
         let mut params = rcgen::CertificateParams::new(vec!["hath.network".to_owned()]).unwrap();
         let fresh = p12(params.clone());
+        // 一张再过半天到期，一张早已过期
+        params.not_after = (std::time::SystemTime::now() + Duration::from_secs(12 * 3600)).into();
+        let soon = p12(params.clone());
         params.not_before = rcgen::date_time_ymd(2020, 1, 1);
         params.not_after = rcgen::date_time_ymd(2020, 1, 2);
         let expired = p12(params);
@@ -436,6 +458,13 @@ mod tests {
         assert!(!path.exists());
         save_cache_state(&cache, &dir.path().join("state")).await;
         assert!(dir.path().join("state").exists());
+
+        // 证书快到期、新的一时换不来：手上这张到期之前照常跑，每一轮再去换
+        let soon = serving(&soon, &rpc, &cache, &settings).await;
+        let patient = Upkeep { server: &soon, ..upkeep };
+        let watching =
+            tokio::time::timeout(3 * WATCH_INTERVAL, patient.watch_clock_and_certificate());
+        assert!(certificate_expiring(&soon) && watching.await.is_err());
 
         // 连不上服务器时照常跑够长周期的任务，直到剩余空间不够才退出
         settings.write().disk_limit_bytes = 0;

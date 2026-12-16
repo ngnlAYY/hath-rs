@@ -608,6 +608,19 @@ async fn upstream_relay_gives_up_on_wrong_lengths_and_broken_transfers() {
     assert_eq!(hits.load(Ordering::SeqCst), 3);
     assert!(!small.local_path(dir.path()).exists());
     logs.eventually_has("is incomplete, and will not be stored").await;
+
+    // HTTP/3 上也一样断在半路：流被作废，访客不会把残缺的当成完整的收下
+    let (cut, _) = answering_with(10, b"0123").await;
+    let setup = Setup { http3: true, ..Setup::default() };
+    let (_dir, small, fixture) = relaying("0123456789", cut, setup).await;
+    let visitor = quic_visitor(&fixture.certificate, b"h3");
+    let mut http3 = Http3::open(&visitor, &fixture).await.unwrap();
+    let cut_short = http3.get(&file_url(&small)).await;
+    let reset = matches!(
+        cut_short,
+        Err(StreamError::RemoteTerminate { code: Code::H3_INTERNAL_ERROR, .. })
+    );
+    assert!(reset, "{cut_short:?}");
 }
 
 #[tokio::test]

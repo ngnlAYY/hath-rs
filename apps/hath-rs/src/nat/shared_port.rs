@@ -47,7 +47,22 @@ pub(crate) async fn connect(
     default_port: u16,
 ) -> io::Result<TcpStream> {
     let connecting = async {
-        let remote = resolve(target, default_port).await?;
+        let remotes = resolve(target, default_port).await?;
+        connect_any(local, &remotes, target).await
+    };
+    timeout(CONNECT_LIMIT, connecting).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+}
+
+/// 名字 target 有 remotes 这几个地址：挨个试，直到连上一个。时限平分给各个地址，
+/// 头一个不通（哪怕是一直不答话）也轮得到后面的。
+pub(super) async fn connect_any(
+    local: Local,
+    remotes: &[SocketAddr],
+    target: &str,
+) -> io::Result<TcpStream> {
+    let share = CONNECT_LIMIT / u32::try_from(remotes.len()).unwrap_or(u32::MAX).max(1);
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
+    for &remote in remotes {
         if made_up(remote.ip()) {
             return Err(io::Error::other(format!(
                 "a proxy answers for {target} with the made-up address {}; {KEEP_OUT}",
@@ -56,23 +71,33 @@ pub(crate) async fn connect(
         }
         let socket = socket(local)?;
         socket.set_zero_linger()?;
-        let stream = socket.connect(remote).await?;
+        let stream = match timeout(share, socket.connect(remote)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                last = error;
+                continue;
+            }
+            Err(_) => {
+                last = io::ErrorKind::TimedOut.into();
+                continue;
+            }
+        };
         let local_ip = stream.local_addr()?.ip();
         if made_up(local_ip) {
             return Err(io::Error::other(format!(
                 "the connection to {target} leaves through a proxy on this machine, from {local_ip}; {KEEP_OUT}"
             )));
         }
-        Ok(stream)
-    };
-    timeout(CONNECT_LIMIT, connecting).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+        return Ok(stream);
+    }
+    Err(last)
 }
 
 fn made_up(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
-async fn resolve(target: &str, default_port: u16) -> io::Result<SocketAddr> {
+async fn resolve(target: &str, default_port: u16) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = match target.rsplit_once(':') {
         Some((host, port)) => (
             host,
@@ -81,10 +106,6 @@ async fn resolve(target: &str, default_port: u16) -> io::Result<SocketAddr> {
         ),
         None => (target, default_port),
     };
-    lookup(host)
-        .await?
-        .into_iter()
-        .next()
-        .map(|address| SocketAddr::from((address, port)))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address"))
+    let addresses = lookup(host).await?;
+    Ok(addresses.into_iter().map(|address| SocketAddr::from((address, port))).collect())
 }

@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::fetch::{FetchError, Fetcher, Limits};
 use hath_protocol::request::ProxyTest;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const ATTEMPTS: u32 = 3;
+/// 一回测速最多同时取这么多份：服务器要得再多也只取这些，免得一条指令就把连接和内存占光。
+const MAX_DOWNLOADS: u32 = 1024;
 const LIMITS: Limits = Limits { stall: Duration::from_secs(10), total: Duration::from_secs(60) };
 
 pub(crate) async fn run(fetcher: &Arc<Fetcher>, test: &ProxyTest) -> String {
@@ -19,7 +21,13 @@ pub(crate) async fn run(fetcher: &Arc<Fetcher>, test: &ProxyTest) -> String {
         "{}://{}:{}/t/{}/{}/{}",
         test.protocol, test.hostname, test.port, test.size, test.time, test.key
     );
-    let downloads: Vec<_> = (0..test.count)
+    if test.count > MAX_DOWNLOADS {
+        warn!(
+            "The server asked for {} speedtest downloads at once; running {MAX_DOWNLOADS}.",
+            test.count
+        );
+    }
+    let downloads: Vec<_> = (0..test.count.min(MAX_DOWNLOADS))
         .map(|_| {
             let url = format!("{base}/{}", fastrand::i32(0..i32::MAX));
             tokio::spawn(download(fetcher.clone(), url))

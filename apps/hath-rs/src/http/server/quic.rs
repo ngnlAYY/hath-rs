@@ -196,5 +196,14 @@ async fn send(
     while let Some(data) = body.next().await {
         stream.send_data(data).await?;
     }
+    if body.fell_short() {
+        // 照常收尾的话，对端分不清这是发完了还是断在半路：把流作废。HTTP/1 那边 hyper 会直接断开连接
+        debug!(
+            "A response to {} over HTTP/3 could not be completed; resetting the stream",
+            peer.ip
+        );
+        stream.stop_stream(Code::H3_INTERNAL_ERROR);
+        return Ok(());
+    }
     stream.finish().await
 }

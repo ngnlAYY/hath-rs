@@ -1,5 +1,6 @@
 //! 图片代理：SOCKS5（远端解析域名）和 HTTP CONNECT 隧道。
 
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 
@@ -16,7 +17,7 @@ pub(crate) enum Kind {
 }
 
 /// 解析后的图片代理配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Proxy {
     pub(crate) kind: Kind,
     pub(crate) host: String,
@@ -24,6 +25,18 @@ pub(crate) struct Proxy {
     login: Option<(String, String)>,
     /// HTTP 代理认证所需的 `Proxy-Authorization` 头内容。
     pub(crate) auth: Option<String>,
+}
+
+/// 账号和密码不印出来：这个类型哪天被打进日志，也漏不出去。
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { kind, host, port, login: _, auth: _ } = self;
+        f.debug_struct("Proxy")
+            .field("kind", kind)
+            .field("host", host)
+            .field("port", port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Proxy {
@@ -206,6 +219,9 @@ mod tests {
             ("us@er".into(), "p:/%".into())
         );
         assert_eq!(login("http://user@10.0.0.1:8080"), ("user".into(), String::new()));
+        // 印出来的样子里没有账号、密码和由它们编出来的认证头
+        let shown = format!("{:?}", Proxy::parse("http://someone:secret@10.0.0.1:8080").unwrap());
+        assert_eq!(shown, "Proxy { kind: Http, host: \"10.0.0.1\", port: 8080, .. }");
     }
 
     #[tokio::test]

@@ -109,7 +109,8 @@ impl Error for ForwardError {}
 
 /// 保持端口转发并负责退出时撤销映射的句柄。
 pub(crate) struct Forward {
-    stop: oneshot::Sender<Infallible>,
+    /// 丢掉它就是叫停。
+    stop: Option<oneshot::Sender<Infallible>>,
     keeper: JoinHandle<()>,
 }
 
@@ -132,12 +133,20 @@ impl Forward {
                 );
             }
         });
-        (Self { stop, keeper }, outcome)
+        (Self { stop: Some(stop), keeper }, outcome)
     }
 
-    pub(crate) async fn close(self) {
-        drop(self.stop);
-        let _ = self.keeper.await;
+    /// 叫停：不再照看映射，转去撤销它。不等撤销做完，几个转发可以先都叫停再一起等。
+    pub(crate) fn release(&mut self) {
+        self.stop = None;
+    }
+
+    /// 叫停并等撤销做完。等到一半被丢下的，再调用就接着等。
+    pub(crate) async fn close(&mut self) {
+        self.release();
+        if !self.keeper.is_finished() {
+            let _ = (&mut self.keeper).await;
+        }
     }
 }
 
@@ -223,13 +232,19 @@ async fn keep(
             () = sleep(renew_after(config.renew_interval, lease)) => {}
         }
         if let Some(held) = &mut route {
-            let renewed = match held {
-                Route::NatPmp { gateway, lease } => {
-                    natpmp::map(origin, *gateway, protocol, port, lifetime).await.map(|granted| {
-                        *lease = granted;
-                    })
+            let renewing = async {
+                match held {
+                    Route::NatPmp { gateway, lease } => {
+                        let granted = natpmp::map(origin, *gateway, protocol, port, lifetime).await;
+                        granted.map(|granted| *lease = granted)
+                    }
+                    Route::Upnp(service) => service.renew(protocol, port, config.upnp_lease).await,
                 }
-                Route::Upnp(service) => service.renew(protocol, port, config.upnp_lease).await,
+            };
+            // 路由器可能好几秒才答话：其间叫停了就不等它，映射还记在 route 上，出去照常撤销
+            let renewed = tokio::select! {
+                _ = &mut stopped => break,
+                renewed = renewing => renewed,
             };
             match renewed {
                 Ok(()) => {
@@ -241,6 +256,7 @@ async fn keep(
                 Err(error) => debug!("Could not renew the forwarding at {held}: {error}"),
             }
         }
+        // 从头再找路由器的这一步不能半路丢下：映射也许已经添上了，得等它答完话才知道该到哪里去撤
         match Route::open(&config).await {
             Ok(opened) => {
                 info!("The router at {opened} now forwards {protocol} port {port} to this machine");

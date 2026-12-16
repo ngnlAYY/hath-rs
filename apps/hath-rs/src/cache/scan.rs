@@ -172,22 +172,43 @@ impl Cache {
             return;
         }
         let _exclusive = self.lock_dir(range);
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => Some(entries),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // 目录没了就是一个文件也没有；读到一半出错的不改，免得记成一个偏小的数
+        match tally_names(&dir, range) {
+            Ok((count, size)) => self.state.lock().recount(range, count, size),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.state.lock().recount(range, 0, 0);
+            }
             Err(error) => {
                 warn!("Cache: could not count static range {range:04x} again: {error}");
-                return;
             }
-        };
-        let names = entries.into_iter().flatten().flatten().map(|entry| entry.file_name());
-        let (mut count, mut size) = (0, 0);
-        for file in names.filter_map(|name| file_in(range, &name)) {
+        }
+    }
+
+    /// 缓存目录与别的客户端共用时，把 ranges 里归本客户端负责的重新数一遍：
+    /// 里面有文件被别的客户端删掉了，本客户端记的数要改过来。
+    pub(crate) fn recount_ranges(
+        &self,
+        ranges: impl IntoIterator<Item = u16>,
+        settings: &Settings,
+    ) {
+        if self.roster.is_some() {
+            for range in ranges.into_iter().filter(|&range| settings.has_static_range(range)) {
+                self.recount(range, settings);
+            }
+        }
+    }
+}
+
+/// 目录里名字合格的文件有几个、共多少字节。
+fn tally_names(dir: &Path, range: u16) -> io::Result<(u64, u64)> {
+    let (mut count, mut size) = (0, 0);
+    for entry in fs::read_dir(dir)? {
+        if let Some(file) = file_in(range, &entry?.file_name()) {
             count += 1;
             size += u64::from(file.size());
         }
-        self.state.lock().recount(range, count, size);
     }
+    Ok((count, size))
 }
 
 /// 检查目录里的一项：合格的文件返回它和修改时间；不是文件的不动；是文件却不合格的删掉。
