@@ -1,6 +1,8 @@
 //! 磁盘上的文件缓存，对应官方客户端的 CacheHandler，布局为 `{cache}/{aa}/{bb}/{fileid}`。
+//! 几个客户端共用一个缓存目录时各管各的 static range，规矩见 [`roster`]。
 
 mod prune;
+pub(crate) mod roster;
 mod scan;
 mod snapshot;
 
@@ -20,6 +22,8 @@ use hath_protocol::settings::Settings;
 use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
+use self::roster::{ROSTER_DIR, Roster};
+
 const LRU_SLOTS: usize = 1 << 20;
 const LRU_SLOTS_PER_CYCLE: usize = 17;
 const LRU_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -34,6 +38,8 @@ pub(crate) struct Cache {
     lru: Box<[AtomicU16]>,
     state: Mutex<State>,
     rounds: Rounds,
+    /// 缓存目录与别的客户端共用时，本客户端在名册里的那一份。
+    roster: Option<Roster>,
 }
 
 #[derive(Default)]
@@ -109,6 +115,16 @@ impl State {
             self.size = self.size.saturating_sub(tally.size);
         }
     }
+
+    /// 一个数过的目录里如今实有 count 个文件、共 size 字节：照这个改；一个也没有就不再记它。
+    fn recount(&mut self, range: u16, count: u64, size: u64) {
+        if let Some(oldest) = self.ranges.get(&range).map(|tally| tally.oldest) {
+            self.forget(range);
+            if count > 0 {
+                self.absorb(range, Tally { count, size, oldest });
+            }
+        }
+    }
 }
 
 /// 按轮次合并落盘：同一轮里的文件一起 fsync，减少小文件逐个落盘对机械盘磁头的竞争。
@@ -170,7 +186,17 @@ impl Cache {
             lru: std::iter::repeat_with(|| AtomicU16::new(0)).take(LRU_SLOTS).collect(),
             state: Mutex::new(State { unscanned, ..State::default() }),
             rounds: Rounds::new(ROUND_INTERVAL),
+            roster: None,
         })
+    }
+
+    /// 这个缓存目录是与别的客户端共用的，此后照名册行事；清点开始之前调用。
+    pub(crate) fn share(&mut self, roster: Roster) {
+        self.roster = Some(roster);
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.roster.is_some()
     }
 
     #[cfg(test)]
@@ -325,6 +351,7 @@ fn range_dirs(dir: &Path) -> io::Result<Vec<(u8, PathBuf)>> {
             .and_then(|name| u8::from_str_radix(name, 16).ok());
         match byte {
             Some(byte) if path.is_dir() => dirs.push((byte, path)),
+            _ if path.ends_with(ROSTER_DIR) => {}
             _ => warn!("Cache: leaving {} alone, it is not part of the cache", path.display()),
         }
     }
@@ -501,6 +528,63 @@ mod tests {
         // 照固定的旧设置清点就会删掉
         assert_eq!(Cache::open(dir.path(), &before).unwrap().count(), 1);
         assert!(!late.local_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn a_shared_directory_keeps_what_other_clients_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ours = store(root, 0x0a00, 1, DAY);
+        let both = store(root, 0x0a01, 1, DAY);
+        let theirs = store(root, 0x0b00, 1, DAY);
+        let given_up = store(root, 0x0c00, 1, DAY);
+        let taken_over = store(root, 0x0c01, 1, DAY);
+        let nobodys = store(root, 0x0d00, 1, DAY);
+        let empty = made_up(0x0e00, 1);
+        // 上一回本客户端负责 ours、both、given_up、taken_over；另一个客户端负责 both、theirs、
+        // taken_over，还有一个里面没有文件的
+        let ranges = |files: &[HvFile]| files.iter().map(HvFile::static_range).collect::<Vec<_>>();
+        Roster::join(root, 1, ranges(&[ours, both, given_up, taken_over])).unwrap();
+        Roster::join(root, 2, ranges(&[both, theirs, taken_over, empty])).unwrap();
+        let mut settings = settings_for(&[ours, both]);
+        let mut cache = Cache::new(root, &settings).unwrap();
+        cache.share(Roster::join(root, 1, settings.static_ranges()).unwrap());
+        // 还没清点的目录留给清点去数
+        cache.recount_next(&settings);
+        assert!(cache.is_shared() && cache.count() == 0);
+        // 只数自己负责的；别人的、谁都没登记过的不动，自己退掉又没人接手的清掉
+        cache.scan(&settings, 1);
+        assert_eq!((cache.count(), cache.range_count()), (2, 2));
+        let files = [&ours, &both, &theirs, &given_up, &taken_over, &nobodys];
+        let left = files.map(|file| file.local_path(root).exists());
+        assert_eq!(left, [true, true, true, false, true, true]);
+        assert_eq!(cache.roster.as_ref().unwrap().leaving(), 0);
+
+        // 另一个客户端在大家都负责的目录里放了两个、删了一个：轮到它时照实有的改
+        store(root, 0x0a01, 2, DAY);
+        store(root, 0x0a01, 3, DAY);
+        fs::remove_file(both.local_path(root)).unwrap();
+        cache.recount_next(&settings);
+        assert_eq!((cache.count(), cache.size_with_overhead()), (3, 30 + 3 * 4096 / 2));
+        // 新分来的 range 登记上；里面别的客户端已经放了文件的，头一回见，照清点的办法数
+        settings = settings_for(&[ours, both, theirs, taken_over, empty]);
+        (0..4).for_each(|_| cache.recount_next(&settings));
+        assert_eq!((cache.count(), cache.range_count()), (5, 4));
+        assert!(roster::others(root, 2).unwrap()[0].contains(&theirs.static_range()));
+        // 目录被别的客户端收走了就不再记它；读不了的照旧记着
+        fs::remove_dir_all(theirs.local_path(root).parent().unwrap()).unwrap();
+        let blocked = taken_over.local_path(root).parent().unwrap().to_owned();
+        fs::remove_dir_all(&blocked).unwrap();
+        fs::write(&blocked, b"").unwrap();
+        verbose(|| (0..4).for_each(|_| cache.recount_next(&settings)));
+        assert_eq!((cache.count(), cache.range_count()), (4, 3));
+        // 名册读不了时不数；没共用的缓存不照名册行事
+        fs::write(root.join(ROSTER_DIR).join("2"), "ranges=zz").unwrap();
+        verbose(|| cache.recount_next(&settings));
+        assert_eq!(cache.count(), 4);
+        let alone = Cache::open(tempfile::tempdir().unwrap().path(), &settings).unwrap();
+        alone.recount_next(&settings);
+        assert!(!alone.is_shared());
     }
 
     #[test]

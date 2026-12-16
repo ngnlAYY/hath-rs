@@ -1,11 +1,11 @@
 # hath-rs 配置示例（hath-rs --config=<路径>）。键名即去掉 -- 的选项名，命令行参数优先；均可选，开关仅认 true/false。
 # 凭据读自 HATH_CLIENT_ID / HATH_CLIENT_KEY 或 <data-dir>/client_login；nat-punch 账号 cookie 读自 HATH_IPB_MEMBER_ID / HATH_IPB_PASS_HASH。
-# 相对路径相对于工作目录；同机多开时每个实例须独占五个目录。
+# 相对路径相对于工作目录；同机多开时每个实例须独占五个目录，只有缓存目录可以用 shared-cache 共用。
 
 # ---- 目录 ----
 # 可选：存放 client_login 与缓存清单的目录，默认 data。
 #data-dir = "/srv/hath/1/data"
-# 可选：缓存文件目录（勿与他实例共用，否则清点互删），默认 cache。
+# 可选：缓存文件目录（与他实例共用须各自打开 shared-cache，否则清点互删），默认 cache。
 #cache-dir = "/srv/hath/1/cache"
 # 可选：上游临时文件目录（须与 cache-dir 同文件系统以便改名入库），默认 tmp。
 #temp-dir = "/srv/hath/1/tmp"
@@ -91,6 +91,8 @@
 #force-background-scan = true
 # 可选：启动时忽略缓存清单并全量扫描，默认 false。
 #rescan-cache = true
+# 可选：与本机别的客户端共用 cache-dir（共用它的每个客户端都要打开；各自只管分给自己的 static range，重叠的只存一份），默认 false。
+#shared-cache = true
 # 可选：发送缓存文件时不校验内容，默认 false。
 #disable-file-verification = true
 # 可选：跳过磁盘剩余空间检查，默认 false。

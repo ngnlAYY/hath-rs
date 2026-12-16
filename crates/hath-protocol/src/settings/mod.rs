@@ -235,6 +235,11 @@ impl Settings {
     pub fn has_static_range(&self, range: u16) -> bool {
         self.static_ranges.contains(&range)
     }
+
+    /// 分配给本客户端的 static range，不分先后。
+    pub fn static_ranges(&self) -> impl Iterator<Item = u16> {
+        self.static_ranges.iter().copied()
+    }
 }
 
 /// 设置名的规范形式：小写，连字符换成下划线。

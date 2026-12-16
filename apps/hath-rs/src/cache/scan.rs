@@ -1,4 +1,5 @@
 //! 清点：扫描缓存目录里的文件、算大小，并删掉残缺或不再归本客户端负责的文件。
+//! 缓存目录与别的客户端共用时，不归本客户端负责的目录照名册决定动不动，大家都负责的隔一阵重新数。
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -43,6 +44,11 @@ impl Cache {
             }
             work();
         });
+        if let Some(roster) = &self.roster
+            && let Err(error) = roster.settle()
+        {
+            warn!("Cache: could not update this client's entry in the shared cache: {error}");
+        }
         let mut state = self.state.lock();
         state.remembered = HashMap::new();
         info!(
@@ -64,8 +70,14 @@ impl Cache {
 
     pub(super) fn scan_range(&self, range: u16, settings: &Settings) {
         let _exclusive = self.lock_dir(range);
+        // 共用的缓存目录里，不归本客户端负责的目录多半是别的客户端的：只清自己退掉又没人接手的
+        let spared = !settings.has_static_range(range)
+            && self.roster.as_ref().is_some_and(|roster| !roster.may_wipe(range));
         let remembered = {
             let mut state = self.state.lock();
+            if spared {
+                state.unscanned.remove(&range);
+            }
             if !state.unscanned.contains(&range) {
                 return;
             }
@@ -124,6 +136,57 @@ impl Cache {
             }
         }
         state.unscanned.remove(&range);
+    }
+
+    /// 缓存目录与别的客户端共用时隔一阵调用一次，每次把一个它们也负责的 static range 重新数一遍：
+    /// 它们也在往里放、往外删，本客户端记的数日子久了会走样。
+    pub(crate) fn recount_next(&self, settings: &Settings) {
+        let Some(roster) = &self.roster else {
+            return;
+        };
+        match roster.next_shared(settings) {
+            Ok(Some(range)) => self.recount(range, settings),
+            Ok(None) => {}
+            Err(error) => {
+                warn!("Cache: could not look up the clients that share the cache: {error}");
+            }
+        }
+    }
+
+    /// 照目录里实有的文件改一个 range 的数。只看名字（大小就写在名字里），不读各个文件的元数据；
+    /// 还没数过的目录是头一回见，照清点的办法来。
+    fn recount(&self, range: u16, settings: &Settings) {
+        let dir = self.range_dir(range);
+        let counted = {
+            let state = self.state.lock();
+            if state.unscanned.contains(&range) {
+                return;
+            }
+            state.ranges.contains_key(&range)
+        };
+        if !counted {
+            if dir.is_dir() {
+                self.state.lock().unscanned.insert(range);
+                self.scan_range(range, settings);
+            }
+            return;
+        }
+        let _exclusive = self.lock_dir(range);
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                warn!("Cache: could not count static range {range:04x} again: {error}");
+                return;
+            }
+        };
+        let names = entries.into_iter().flatten().flatten().map(|entry| entry.file_name());
+        let (mut count, mut size) = (0, 0);
+        for file in names.filter_map(|name| file_in(range, &name)) {
+            count += 1;
+            size += u64::from(file.size());
+        }
+        self.state.lock().recount(range, count, size);
     }
 }
 

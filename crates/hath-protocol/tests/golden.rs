@@ -195,7 +195,7 @@ fn settings_match_java() {
 }
 
 /// 向量里没有的设置：值解析不了、块大小过大都不收，人写的开关只认 true/false；
-/// 关掉限速连画廊下载一起关；时钟偏差按服务器时间算，算到头饱和而不溢出。
+/// 关掉限速连画廊下载一起关；时钟偏差按服务器时间算，算到头饱和而不溢出；分到的 static range 列得出来。
 #[test]
 fn settings_beyond_the_vectors() {
     let mut s = Settings::default();
@@ -217,6 +217,10 @@ fn settings_beyond_the_vectors() {
     assert!((999..=1001).contains(&s.server_time_delta));
     s.apply("server_time", &i64::MAX.to_string()).unwrap();
     assert_eq!(s.server_time(), i64::MAX);
+    s.apply("static_ranges", "ffff;0a1b;0A1B;12").unwrap();
+    let mut ranges: Vec<u16> = s.static_ranges().collect();
+    ranges.sort_unstable();
+    assert_eq!(ranges, [0x0a1b, 0xffff]);
 }
 
 /// 用向量里的凭据签一条 servercmd，看它的去向。

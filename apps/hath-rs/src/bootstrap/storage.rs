@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::Cache;
+use crate::cache::roster::{self, ROSTER_DIR, Roster};
 use crate::http::TEMP_FILE_PREFIX;
 use hath_protocol::settings::Settings;
 use parking_lot::RwLock;
@@ -49,24 +50,38 @@ pub(super) fn create_directories(options: &Options) -> Fallible {
     Ok(())
 }
 
+/// 五个目录各占一把锁。`--shared-cache` 时缓存目录占的是共享锁：同样带着它的客户端进得来，没带的进不来。
 pub(super) fn occupy_directories(options: &Options) -> Result<Vec<fs::File>, String> {
     let mut occupied = Vec::new();
     let mut identities = Vec::new();
-    for dir in directories(options) {
+    let is_cache = |dir: &PathBuf| std::ptr::eq(dir, &options.cache_dir);
+    let mut dirs = directories(options);
+    // 共用的缓存目录放到最后占：它若同另外四个里的哪一个是同一个目录，那时已经独占着了
+    dirs.sort_by_key(|dir| options.shared_cache && is_cache(dir));
+    for dir in dirs {
         let opened = fs::File::open(dir).and_then(|handle| Ok((handle.metadata()?, handle)));
         let locked = opened.map_err(TryLockError::Error).and_then(|(metadata, handle)| {
             let identity = (metadata.dev(), metadata.ino());
             if !identities.contains(&identity) {
-                handle.try_lock()?;
+                if options.shared_cache && is_cache(dir) {
+                    handle.try_lock_shared()?;
+                } else {
+                    handle.try_lock()?;
+                }
                 identities.push(identity);
                 occupied.push(handle);
             }
             Ok(())
         });
         let Err(failure) = locked else { continue };
+        let hint = if is_cache(dir) {
+            " A cache directory can be shared when every client that uses it is started with --shared-cache."
+        } else {
+            ""
+        };
         return Err(match failure {
             TryLockError::WouldBlock => format!(
-                "The directory {} is in use by another running client; refusing to start, because clients that share a directory delete or overwrite each other's files.",
+                "The directory {} is in use by another running client; refusing to start, because clients that share a directory delete or overwrite each other's files.{hint}",
                 dir.display()
             ),
             TryLockError::Error(error) => format!(
@@ -82,6 +97,43 @@ pub(super) fn cache_state_file(options: &Options) -> PathBuf {
     options.data_dir.join(CACHE_STATE_FILE)
 }
 
+/// `--shared-cache` 时在缓存目录的名册里登记。没给它而名册里有别的客户端，就不启动：
+/// 照独占的办法清点，会把它们的文件当成不该留的删掉。
+fn enroll(options: &Options, settings: &Settings, client_id: u32) -> Fallible<Option<Roster>> {
+    let dir = options.cache_dir.display();
+    let unreadable =
+        |error| format!("Could not look up which clients share the cache directory {dir}: {error}");
+    if !options.shared_cache {
+        if !roster::others(&options.cache_dir, client_id).map_err(unreadable)?.is_empty() {
+            return Err(format!(
+                "The cache directory {dir} is shared: other clients are registered in {dir}/{ROSTER_DIR}, and without --shared-cache this client would delete their files.\n\
+                 Start it with --shared-cache, or delete {dir}/{ROSTER_DIR} if no other client uses this cache any more."
+            )
+            .into());
+        }
+        return Ok(None);
+    }
+    let roster =
+        Roster::join(&options.cache_dir, client_id, settings.static_ranges()).map_err(|error| {
+            format!("Could not register in the shared cache directory {dir}: {error}")
+        })?;
+    let others = roster.others().map_err(unreadable)?;
+    let ours = settings.static_ranges();
+    let both = ours.filter(|range| others.iter().any(|theirs| theirs.contains(range))).count();
+    info!(
+        "Cache: {dir} is shared. Other clients registered there: {}. Static ranges of this client that one of them has as well: {both} of {}",
+        others.len(),
+        settings.static_range_count
+    );
+    if roster.leaving() > 0 {
+        info!(
+            "Cache: static ranges no longer assigned to this client: {}. Their files are deleted unless another client has them",
+            roster.leaving()
+        );
+    }
+    Ok(Some(roster))
+}
+
 pub(super) async fn open_cache(
     options: &Options,
     settings: &Arc<RwLock<Settings>>,
@@ -90,8 +142,12 @@ pub(super) async fn open_cache(
     clear_leftovers(options);
 
     let snapshot = settings.read().clone();
+    let roster = enroll(options, &snapshot, client_id)?;
     let entries = fs::read_dir(&options.cache_dir)?.count();
-    if u64::try_from(entries).unwrap_or(u64::MAX) > u64::from(snapshot.static_range_count) {
+    // 共用的缓存目录里本来就有别的客户端的目录，清点也不动它们：不用等
+    if roster.is_none()
+        && u64::try_from(entries).unwrap_or(u64::MAX) > u64::from(snapshot.static_range_count)
+    {
         warn!(
             "WARNING: There are {entries} directories in the cache directory, but the server has only assigned us {} static ranges.",
             snapshot.static_range_count
@@ -109,10 +165,13 @@ pub(super) async fn open_cache(
     }
     let foreground = low_disk || (snapshot.verify_cache && !options.force_background_scan);
     let (cache, snapshot) = tokio::task::spawn_blocking(move || {
-        let cache = match &state_file {
+        let mut cache = match &state_file {
             Some(state_file) => Cache::resume(&dir, &snapshot, state_file)?,
             None => Cache::new(&dir, &snapshot)?,
         };
+        if let Some(roster) = roster {
+            cache.share(roster);
+        }
         if foreground {
             cache.scan(&snapshot, FOREGROUND_SCAN_WORKERS);
         } else {
@@ -293,6 +352,39 @@ pub(super) mod tests {
         gone.temp_dir = dir.path().join("missing");
         let refusal = occupy_directories(&gone).unwrap_err();
         assert!(refusal.starts_with("Could not lock the directory"), "{refusal}");
+
+        // --shared-cache：缓存目录几个客户端一起占，没带它的进不来，反过来也一样
+        let sharing = |name: &str, cache_dir: &Path| {
+            let mut options = options_in(&dir.path().join(name));
+            options.cache_dir = cache_dir.to_owned();
+            options.shared_cache = true;
+            options
+        };
+        let shared = dir.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        let held = [sharing("a", &shared), sharing("b", &shared)].map(|o| occupy_directories(&o));
+        assert_eq!(held.map(|occupied| occupied.unwrap().len()), [5, 5]);
+        let third = sharing("c", &shared);
+        let _held = occupy_directories(&third).unwrap();
+        let mut keeping = sharing("d", &shared);
+        keeping.shared_cache = false;
+        let alone = options_in(&dir.path().join("alone"));
+        let _kept = occupy_directories(&alone).unwrap();
+        for options in [&keeping, &sharing("e", &alone.cache_dir)] {
+            let refusal = occupy_directories(options).unwrap_err();
+            assert!(refusal.ends_with("is started with --shared-cache."), "{refusal}");
+        }
+        // 另外四个目录照旧一人一份
+        let mut crowding = sharing("f", &shared);
+        crowding.temp_dir.clone_from(&third.temp_dir);
+        let refusal = occupy_directories(&crowding).unwrap_err();
+        assert!(refusal.ends_with("each other's files."), "{refusal}");
+        // 共用的缓存目录同别的目录是同一个时，它就是独占的
+        let mut twin = sharing("g", &dir.path().join("twin"));
+        twin.temp_dir.clone_from(&twin.cache_dir);
+        fs::create_dir(&twin.cache_dir).unwrap();
+        let _twin = occupy_directories(&twin).unwrap();
+        assert!(occupy_directories(&sharing("h", &twin.cache_dir)).is_err());
     }
 
     #[tokio::test]
@@ -369,5 +461,41 @@ pub(super) mod tests {
         settings.write().apply("disklimit_bytes", &(u64::MAX / 2).to_string()).unwrap();
         let reason = watch_scan(scanning, &options.cache_dir, &cache, &settings, ID).await;
         assert!(reason.contains("does not have enough space"), "{reason}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_cache_directory_takes_only_clients_that_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = options_in(dir.path());
+        let settings = stocked(&options, 2);
+        let (foreign, content) = stocked_file(9);
+        let foreign = foreign.local_path(&options.cache_dir);
+        fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        fs::write(&foreign, content).unwrap();
+        let refused = async |options: &Options, said: &str| {
+            let refusal = open_cache(options, &settings, ID).await.err().unwrap().to_string();
+            assert!(refusal.contains(said), "{refusal}");
+        };
+        // 名册里有别的客户端：没带 --shared-cache 的不启动
+        let entry = |id: u32| options.cache_dir.join(ROSTER_DIR).join(id.to_string());
+        Roster::join(&options.cache_dir, ID + 1, [0x0a00]).unwrap();
+        Roster::join(&options.cache_dir, ID, [0x0d00]).unwrap();
+        refused(&options, "without --shared-cache").await;
+        // 带了的登记上，别的客户端的文件不动，也不用等那 30 秒
+        options.shared_cache = true;
+        let started = tokio::time::Instant::now();
+        let (cache, scanning) = open_cache(&options, &settings, ID).await.unwrap();
+        scanning.await.unwrap();
+        assert!(started.elapsed() < UNEXPECTED_CACHE_GRACE && cache.is_shared());
+        assert!(cache.count() == 2 && foreign.exists());
+        assert!(fs::read_to_string(entry(ID)).unwrap().ends_with("leaving=\n"));
+        // 名册读不了、登记不上都不启动
+        fs::write(entry(ID + 1), "ranges=zz").unwrap();
+        refused(&options, "Could not look up which clients share").await;
+        options.shared_cache = false;
+        refused(&options, "Could not look up which clients share").await;
+        options.shared_cache = true;
+        fs::write(entry(ID), "ranges=zz").unwrap();
+        refused(&options, "Could not register in the shared cache directory").await;
     }
 }

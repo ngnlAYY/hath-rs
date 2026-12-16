@@ -100,6 +100,7 @@ pub(crate) struct Options {
     pub limits: LocalLimits,
     pub rescan_cache: bool,
     pub force_background_scan: bool,
+    pub shared_cache: bool,
     pub nat_forward: bool,
     pub nat_probe: bool,
     nat_punch: bool,
@@ -146,6 +147,7 @@ impl Options {
             "limit_upload_per_connection" => self.limits.upload_per_connection = typed(value)?,
             "rescan_cache" => self.rescan_cache = typed(value)?,
             "force_background_scan" => self.force_background_scan = typed(value)?,
+            "shared_cache" => self.shared_cache = typed(value)?,
             "dscp" => {
                 self.dscp =
                     value.parse().ok().filter(|&dscp| dscp < 64).ok_or(ApplyError::Invalid)?;

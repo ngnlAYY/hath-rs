@@ -14,6 +14,7 @@ docker run --detach --name hath --stop-timeout 60 \
 ```
 
 - 启用 `--enable-h3` 须同时发布 UDP 端口（`--publish <端口>:<端口>/udp`）；`--nat-forward` 与 `--nat-punch` 需 `--network host`。
+- 同机几个客户端共用缓存：把同一个宿主机目录挂进每个容器（如 `--volume /srv/hath/shared:/shared`），各自带 `--shared-cache --cache-dir=/shared/cache --temp-dir=/shared/tmp/<各不相同>`，其余目录各用各的卷。临时目录放在同一个挂载里，文件收进缓存时才只用改名。规矩见 [共用缓存目录](../apps/hath-rs/README.md#共用缓存目录)。
 - 本地源码构建镜像：`docker build --tag hath-rs .`（仅原生支持 `x86_64` / `aarch64`）。
 - Compose：[docker-compose.yml](compose/examples/docker-compose.yml) 按网络场景分 `direct`（公网直连或已手工转发端口）、`forward`（路由器支持 NAT-PMP/UPnP）、`punch`（完全锥形 NAT 打洞）三个 profile，凭据写在同目录 `.env`，用法见文件头注释。
 

@@ -140,6 +140,11 @@ Cache:
                              the files in the background
   --rescan-cache             Look at every cached file at startup instead of
                              relying on the state saved by the last run
+  --shared-cache             Share the cache directory with other clients on
+                             this machine, each of them started with this
+                             option: a file that several of them are to hold
+                             is then kept once. The other four directories
+                             stay each client's own, see below
   --disable-file-verification
                              Do not check cached files while they are served
   --skip-free-space-check    Do not check the free disk space
@@ -171,7 +176,15 @@ hole is punched. Only the port is changed. The client does not start when the
 two are set without --nat-punch.
 
 Each of the five directories is for one running client: a client pointed at
-one that another running client is using does not start.
+one that another running client is using does not start. The cache directory
+can be shared when every client that uses it is started with --shared-cache.
+Each of them then counts, prunes and cleans up only the static ranges assigned
+to it, and writes them down in hath-rs_clients in that directory so that the
+others leave its files alone. Only what several clients are assigned is kept
+once: the startup log says how many static ranges that is. A client without
+the option does not start in a directory where others are written down, as it
+would delete their files. After retiring a client, delete what it wrote there
+by hand, and the directories of the static ranges that only it had.
 
 The --limit options are limits of this machine's own, kept apart from those the
 H@H server sets for the client, which hold as before: a connection has to pass

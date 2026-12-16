@@ -23,6 +23,7 @@ const DISK_INTERVAL: Duration = Duration::from_secs(300);
 const LRU_INTERVAL: Duration = Duration::from_secs(10);
 const LOGGING_INTERVAL: Duration = Duration::from_secs(10);
 const CACHE_STATE_INTERVAL: Duration = Duration::from_secs(60);
+const RECOUNT_INTERVAL: Duration = Duration::from_secs(10);
 const FORGIVE_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const BLACKLIST_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 const BLACKLIST_WINDOW: Duration = Duration::from_secs(12 * 3600);
@@ -77,6 +78,14 @@ pub(crate) async fn save_cache_state(cache: &Arc<Cache>, state_file: &Path) {
     }
 }
 
+/// 缓存目录是与别的客户端共用的话，把下一个它们也负责的 static range 重新数一遍。
+async fn recount_shared(cache: &Arc<Cache>, settings: &RwLock<Settings>) {
+    if cache.is_shared() {
+        let (cache, settings) = (cache.clone(), settings.read().clone());
+        blocking("Counting the shared cache again", move || cache.recount_next(&settings)).await;
+    }
+}
+
 /// 每隔 period 跳一下的节拍，第一下在 period 之后；跟不上时往后顺延，不补。
 fn ticks(period: Duration) -> Interval {
     let mut interval = interval_at(Instant::now() + period, period);
@@ -109,7 +118,7 @@ pub(crate) struct Upkeep<'a> {
 
 impl Upkeep<'_> {
     pub(crate) async fn run(&self) -> String {
-        let (cache, state, rpc) = (self.cache, self.cache_state, self.rpc);
+        let (cache, state, rpc, settings) = (self.cache, self.cache_state, self.rpc, self.settings);
         tokio::select! {
             reason = self.report_alive() => reason,
             reason = self.watch_clock_and_certificate() => reason,
@@ -118,6 +127,7 @@ impl Upkeep<'_> {
             never = self.follow_the_logging_setting() => match never {},
             never = every(LRU_INTERVAL, || async { cache.cycle_lru() }) => match never {},
             never = every(CACHE_STATE_INTERVAL, || save_cache_state(cache, state)) => match never {},
+            never = every(RECOUNT_INTERVAL, || recount_shared(cache, settings)) => match never {},
             never = every(FORGIVE_INTERVAL, || async { rpc.forgive_failed_server() }) => match never {},
             never = every(BLACKLIST_INTERVAL, || self.process_blacklist(BLACKLIST_WINDOW)) => {
                 match never {}
@@ -250,6 +260,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::cache::roster::Roster;
     use crate::fetch::{Fetcher, Local};
     use crate::http::{Context, LocalLimits, MetricsAccess};
     use crate::logging;
@@ -314,6 +325,30 @@ mod tests {
         assert!(
             blocking("Panicking on purpose", || -> u8 { panic!("on purpose") }).await.is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_shared_cache_is_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        settings.apply("static_ranges", "0a1b").unwrap();
+        let put = |serial: u8| {
+            let file = HvFile::parse(&format!("0a1b{serial:036x}-10-jpg")).unwrap();
+            let path = file.local_path(dir.path());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, [0; 10]).unwrap();
+        };
+        put(1);
+        // 没共用的缓存不去数：别的客户端放进来的文件它不知道
+        let alone = Arc::new(Cache::open(dir.path(), &settings).unwrap());
+        let mut cache = Cache::open(dir.path(), &settings).unwrap();
+        Roster::join(dir.path(), ID + 1, [0x0a1b]).unwrap();
+        cache.share(Roster::join(dir.path(), ID, settings.static_ranges()).unwrap());
+        let (cache, settings) = (Arc::new(cache), RwLock::new(settings));
+        put(2);
+        recount_shared(&alone, &settings).await;
+        recount_shared(&cache, &settings).await;
+        assert_eq!((alone.count(), cache.count()), (1, 2));
     }
 
     #[tokio::test(start_paused = true)]
