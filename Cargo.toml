@@ -69,6 +69,8 @@ missing_docs = "warn"
 unreachable_pub = "warn"
 
 [workspace.lints.clippy]
+# 每个 unsafe 块前都要有 SAFETY 注释，说清它为什么站得住。
+undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"

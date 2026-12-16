@@ -28,13 +28,13 @@ cargo run --locked -p hath-rs -- --help
 ```
 
 - 发布构建是静态链接的（需本机 `libc6-dev` 或 `glibc-static`），只解析 `/etc/hosts` 与 `/etc/resolv.conf`（不依赖 NSS）。
-- 提交前须通过 `mise run verify`。`Cargo.toml` 全局启用 `unwrap_used = "deny"` / `expect_used = "deny"`（仅测试豁免）、`unused_must_use = "deny"`，Clippy 与 rustdoc 警告均视为失败。
+- 提交前须通过 `mise run verify`。`Cargo.toml` 全局启用 `unwrap_used = "deny"` / `expect_used = "deny"`（仅测试豁免）、`unused_must_use = "deny"`、`undocumented_unsafe_blocks = "deny"`（每个 `unsafe` 块前要有 `SAFETY` 注释；`hath-protocol` 与 `hath-train` 整个禁用 `unsafe`），Clippy 与 rustdoc 警告均视为失败。
 - 注释使用中文，用户可见日志与帮助使用英文；测试只连接本机回环 mock 服务。
 
 ## CI 与发布
 
-- [ci.yml](.github/workflows/ci.yml)：在 `master` 推送与 PR 上运行 `verify`（`x86_64`/`aarch64`）、`cross-test`（`armv7`/`riscv64`）、四架构构建（[build.yml](.github/workflows/build.yml)）、预编译镜像验证（[image.yml](.github/workflows/image.yml)）与源码 `docker build`。
-- [release.yml](.github/workflows/release.yml)：推送与 `Cargo.toml` 版本一致的 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）时发布四架构 `tar.gz`、`SHA256SUMS` 与多平台 `ghcr.io/ngnlayy/hath-rs` 镜像（含 `-` 为预发布，仅打版本标签）。首次发布需在 GitHub Package settings 将镜像设为 Public。
+- [ci.yml](.github/workflows/ci.yml)：在 `master` 推送与 PR 上运行 `verify`（`x86_64`/`aarch64`）与 `cross-test`（`armv7`/`riscv64`）（[verify.yml](.github/workflows/verify.yml)）、依赖审计（`cargo audit`：有已知漏洞、不健全或被撤回的版本即失败）、四架构构建（[build.yml](.github/workflows/build.yml)）、预编译镜像验证（[image.yml](.github/workflows/image.yml)）与源码 `docker build`。
+- [release.yml](.github/workflows/release.yml)：推送与 `Cargo.toml` 版本一致的 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）时发布四架构 `tar.gz`、`SHA256SUMS` 与多平台 `ghcr.io/ngnlayy/hath-rs` 镜像（含 `-` 为预发布，仅打版本标签）；先在这个标签上把 [verify.yml](.github/workflows/verify.yml) 的检查跑一遍，没过就不推镜像、不建 Release。首次发布需在 GitHub Package settings 将镜像设为 Public。
 
 ## 许可
 

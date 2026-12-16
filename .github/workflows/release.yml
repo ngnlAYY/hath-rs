@@ -1,4 +1,4 @@
-# 推送与 Cargo.toml 版本匹配的 v* 标签时，构建产物、合成多平台 ghcr.io 镜像并创建 Release。
+# 推送与 Cargo.toml 版本匹配的 v* 标签时，跑完整检查、构建产物、合成多平台 ghcr.io 镜像并创建 Release。
 name: Release
 
 on:
@@ -24,6 +24,12 @@ jobs:
               exit 1
           fi
 
+  # 与构建同时跑；没过的话下面的镜像不推、Release 不建。
+  verify:
+    name: Verify
+    needs: version
+    uses: ./.github/workflows/verify.yml
+
   build:
     name: Build
     needs: version
@@ -31,7 +37,7 @@ jobs:
 
   image:
     name: Image
-    needs: build
+    needs: [build, verify]
     permissions:
       contents: read
       packages: write

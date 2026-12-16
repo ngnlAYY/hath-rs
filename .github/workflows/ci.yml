@@ -15,54 +15,29 @@ concurrency:
 
 jobs:
   verify:
-    name: mise run verify (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # 版本与 Dockerfile 保持一致。
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: 2026.11.12
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: verify-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: mise run verify
+    name: Verify
+    uses: ./.github/workflows/verify.yml
 
-  cross-test:
-    name: mise run cross-test ${{ matrix.triple }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - triple: armv7-unknown-linux-gnueabihf
-            cross: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
-          - triple: riscv64gc-unknown-linux-gnu
-            cross: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+  audit:
+    name: cargo audit
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
+    env:
+      CARGO_AUDIT_VERSION: 0.22.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ${{ matrix.cross }} qemu-user
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - id: tool
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          version: 2026.11.12
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            target
-          key: cross-test-${{ matrix.triple }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
-      - run: mise run cross-test ${{ matrix.triple }}
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-${{ runner.arch }}-${{ env.CARGO_AUDIT_VERSION }}
+      # 在仓库外面装，用 runner 自带的工具链：不必为装一个工具先按 rust-toolchain.toml 下一套。
+      - if: steps.tool.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: cargo install --locked --version "$CARGO_AUDIT_VERSION" cargo-audit
+      # 只看 Cargo.lock：已知漏洞之外，不健全的和被作者撤回的版本也算失败（后者 cargo update 就能解决）。
+      # 直接叫 cargo-audit 而不经 cargo，同样是为了不触发工具链安装。
+      - run: cargo-audit audit --deny unsound --deny yanked
 
   build:
     name: Build

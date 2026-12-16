@@ -5,6 +5,8 @@
 //! 说明实现偏离了官方客户端，该改的是实现，不是期望值。生成向量的 Java 程序不在这个只有 Rust 的仓库里，
 //! 要增补时从历史里取：`git show 60d7558:crates/hath-protocol/tests/golden/Golden.java`。
 
+#![forbid(unsafe_code)]
+
 pub mod hvfile;
 pub mod request;
 pub mod rpc;

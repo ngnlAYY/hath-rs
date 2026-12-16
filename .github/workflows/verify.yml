@@ -1,0 +1,60 @@
+# 完整检查：本机架构上的 mise run verify（x86_64/aarch64）与经 QEMU 的 cross-test（armv7/riscv64），
+# 供 ci.yml 与 release.yml 调用。
+name: Verify
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: mise run verify (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 版本与 Dockerfile 保持一致。
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.12
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: verify-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: mise run verify
+
+  cross-test:
+    name: mise run cross-test ${{ matrix.triple }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: armv7-unknown-linux-gnueabihf
+            cross: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          - triple: riscv64gc-unknown-linux-gnu
+            cross: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ${{ matrix.cross }} qemu-user
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: 2026.11.12
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cross-test-${{ matrix.triple }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: mise run cross-test ${{ matrix.triple }}

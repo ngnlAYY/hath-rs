@@ -9,6 +9,7 @@
 //! `client.out` 的末 20 行（`hath-rs: ` 开头），再往 stderr 报错（`hath-train: ` 开头）退出。
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+#![forbid(unsafe_code)]
 
 mod backend;
 mod visitor;
