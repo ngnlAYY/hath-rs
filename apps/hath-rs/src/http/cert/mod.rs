@@ -49,9 +49,12 @@ pub(crate) fn parse(
     provider: &CryptoProvider,
 ) -> Result<Issued, CertError> {
     let password = credentials.key();
-    // 不调用 verify_mac：p12 0.6.3 一律按 HMAC-SHA1 验 MAC，口令错时下面解密仍会失败。
-    let bags = p12::PFX::parse(p12).and_then(|pfx| pfx.bags(password));
-    let bags = bags.map_err(|_| CertError::Unreadable)?;
+    // 不经 PFX::parse：它连 MacData 一起读，p12 0.6.3 要求其中的 iterations 必须写出，而服务器发的包照 DER
+    // 省掉了这个取默认值 1 的字段。MAC 本来也不验（p12 一律按 HMAC-SHA1 验），口令错时下面解密仍会失败。
+    let auth_safe = auth_safe(p12).and_then(|der| p12::ContentInfo::from_der(der).ok());
+    let auth_safe = auth_safe.ok_or(CertError::Unreadable)?;
+    let pfx = p12::PFX { version: 3, auth_safe, mac_data: None };
+    let bags = pfx.bags(password).map_err(|_| CertError::Unreadable)?;
     // 私钥另用 PKCS#12 的 BMPString 口令加密：UTF-16BE，末尾两个零字节。
     let bmp: Vec<u8> = password.encode_utf16().chain([0]).flat_map(u16::to_be_bytes).collect();
     let key = bags.iter().rev().find_map(|bag| bag.bag.get_key(&bmp)).ok_or(CertError::NoKey)?;
@@ -62,6 +65,14 @@ pub(crate) fn parse(
     let key = CertifiedKey::from_der(chain, PrivatePkcs8KeyDer::from(key).into(), provider)
         .map_err(CertError::Unusable)?;
     Ok(Issued { key: Arc::new(key), not_after })
+}
+
+/// PFX 里的 authSafe 元素（连标签和长度）：外层 SEQUENCE 里跟在 version 后面的那一个。
+fn auth_safe(p12: &[u8]) -> Option<&[u8]> {
+    let (fields, _) = x509::element(p12, x509::SEQUENCE)?;
+    let from_auth_safe = x509::skip(fields)?;
+    let after = x509::skip(from_auth_safe)?;
+    from_auth_safe.get(..from_auth_safe.len() - after.len())
 }
 
 #[derive(Debug)]
@@ -134,6 +145,28 @@ mod tests {
         parse(p12, &Credentials::new(12345, password).unwrap(), &default_provider())
     }
 
+    /// 一个 DER 元素：标签、最短写法的长度、内容。
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let length = body.len().to_be_bytes();
+        let digits = &length[length.iter().take_while(|&&digit| digit == 0).count()..];
+        let head = match u8::try_from(body.len()) {
+            Ok(short) if short < 0x80 => vec![tag, short],
+            _ => [&[tag, 0x80 | u8::try_from(digits.len()).unwrap()], digits].concat(),
+        };
+        [head, body.to_vec()].concat()
+    }
+
+    /// 照服务器的写法编码：MacData 写到盐为止，取默认值 1 的 iterations 按 DER 省掉。
+    fn as_served(pfx: &p12::PFX) -> Vec<u8> {
+        const OCTET_STRING: u8 = 0x04;
+        let mac = pfx.mac_data.as_ref().unwrap();
+        let sha1 = der(x509::SEQUENCE, &[0x06, 5, 0x2b, 0x0e, 3, 2, 0x1a, 5, 0]);
+        let digest = [sha1, der(OCTET_STRING, &mac.mac.digest)].concat();
+        let mac = [der(x509::SEQUENCE, &digest), der(OCTET_STRING, &mac.salt)].concat();
+        let fields = [vec![2, 1, 3], pfx.auth_safe.to_der(), der(x509::SEQUENCE, &mac)].concat();
+        der(x509::SEQUENCE, &fields)
+    }
+
     #[test]
     fn issued_bundles_open_only_with_the_client_key() {
         let (cert, mut pfx) = bundle(None);
@@ -147,8 +180,23 @@ mod tests {
     }
 
     #[test]
+    fn bundles_open_without_the_mac_iterations() {
+        let (cert, pfx) = bundle(None);
+        let served = as_served(&pfx);
+        let parsed = open(&served, KEY).unwrap();
+        assert_eq!(parsed.key.cert, [CertificateDer::from(cert)]);
+        assert!(matches!(open(&served, "ABCDEFGHIJ0123456789"), Err(CertError::Unreadable)));
+    }
+
+    #[test]
     fn broken_bundles_are_told_apart() {
-        assert!(matches!(open(b"FAIL", KEY), Err(CertError::Unreadable)));
+        let version = vec![2, 1, 3];
+        let no_content = [version.clone(), der(x509::SEQUENCE, &[])].concat();
+        for unreadable in [&b"FAIL"[..], &der(x509::SEQUENCE, &[]), &der(x509::SEQUENCE, &version)]
+        {
+            assert!(matches!(open(unreadable, KEY), Err(CertError::Unreadable)), "{unreadable:?}");
+        }
+        assert!(matches!(open(&der(x509::SEQUENCE, &no_content), KEY), Err(CertError::Unreadable)));
         let unusable = open(&bundle(Some(b"not a key")).1.to_der(), KEY).unwrap_err();
         assert!(matches!(unusable, CertError::Unusable(_)));
         for error in [CertError::NoKey, CertError::Undated, unusable] {

@@ -1,6 +1,6 @@
 //! 从 DER 证书读取 notAfter 与 subject 中的 CN。
 
-const SEQUENCE: u8 = 0x30;
+pub(super) const SEQUENCE: u8 = 0x30;
 const SET: u8 = 0x31;
 const OBJECT_IDENTIFIER: u8 = 0x06;
 const VERSION: u8 = 0xa0;
@@ -51,7 +51,7 @@ fn each(mut input: &[u8], tag: u8) -> impl Iterator<Item = &[u8]> {
 }
 
 /// 开头标签为 tag 的元素：返回它的内容和后面剩下的。
-fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+pub(super) fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     let (_, rest) = input.split_first().filter(|&(&found, _)| found == tag)?;
     let (&first, rest) = rest.split_first()?;
     let (length, rest) = if first < 0x80 {
@@ -66,7 +66,7 @@ fn element(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(length)
 }
 
-fn skip(input: &[u8]) -> Option<&[u8]> {
+pub(super) fn skip(input: &[u8]) -> Option<&[u8]> {
     element(input, *input.first()?).map(|(_, rest)| rest)
 }
 
