@@ -79,6 +79,13 @@ Network:
   --image-proxy-port=PORT    Default: 1080 for socks, 8080 for http. The client
                              does not start when a type or a port is given
                              but no proxy to go with it
+  --dns=LIST                 Comma-separated ADDRESS[:PORT] of the DNS servers
+                             to look names up with, asked one after another
+                             until one answers (default: 8.8.8.8,8.8.4.4,
+                             Google's), or system for those that
+                             /etc/resolv.conf lists. /etc/hosts comes first
+                             either way, and a name without a dot in it, such
+                             as a container's, is always left to the system's
   --dscp=N                   Mark the packets of every connection that leaves
                              this machine or is accepted on it with DSCP N
                              (1-63), for a router or a proxy to tell this
@@ -130,8 +137,8 @@ NAT traversal:
                              see, and e-hentai.org for a page, as --nat-punch
                              has to reach it. Nothing is changed on the router,
                              and the client does not log in. Goes by --host,
-                             --interface, --proxy and --nat-stun-servers. Only
-                             on the command line
+                             --interface, --dns, --proxy and --nat-stun-servers.
+                             Only on the command line
 
 Cache:
   --verify-cache             Check the SHA-1 of every cached file before the

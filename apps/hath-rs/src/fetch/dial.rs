@@ -5,20 +5,21 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 use tokio::net::{TcpSocket, TcpStream};
 
-use crate::resolve::lookup;
+use crate::resolve::{Dns, lookup};
 
-/// 出门的连接在本机的这一头。
+/// 出门的连接在本机的这一头，和要连的名字问谁。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Local {
     pub(crate) address: Option<Ipv4Addr>,
     pub(crate) interface: Option<&'static str>,
     pub(crate) dscp: u8,
+    pub(crate) dns: Dns,
 }
 
 /// 连到 `host:port`。名字有几个 IPv4 地址就挨个试，直到连上一个。
 pub(crate) async fn dial(host: &str, port: u16, local: Local) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no IPv4 address");
-    for address in lookup(host).await? {
+    for address in lookup(host, local.dns).await? {
         match connect(SocketAddrV4::new(address, port), local).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last = error,

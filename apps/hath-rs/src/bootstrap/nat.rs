@@ -274,9 +274,10 @@ mod tests {
         assert!(error.to_string().starts_with("Could not punch a hole"), "{error}");
         assert!(site_line(Ok(())).starts_with("e-hentai.org can be reached"));
         assert!(site_line(Err("no route".to_owned())).ends_with("the hole: no route\n"));
-        // --nat-probe 只看不动：代理和 STUN 服务器都连不上，照样给出报告
+        // --nat-probe 只看不动：代理、STUN 服务器和 DNS 服务器都连不上，照样给出报告
         let a = closed_addr();
-        let line = format!("--host=127.0.0.1 --proxy=socks5://{a} --nat-stun-servers={a},{a}");
+        let line =
+            format!("--host=127.0.0.1 --dns={a} --proxy=socks5://{a} --nat-stun-servers={a},{a}");
         let (options, _) = super::super::cli::parse(line.split(' ').map(str::to_owned)).unwrap();
         probe(&options).await.unwrap();
     }

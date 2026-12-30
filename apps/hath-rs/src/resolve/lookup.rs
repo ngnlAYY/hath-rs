@@ -1,4 +1,4 @@
-//! 解析入口与 DNS 查询交换：依次按 IP 字面量、`/etc/hosts`、`localhost`、`/etc/resolv.conf`（UDP 优先、截断回退 TCP）返回 IPv4 地址。
+//! 解析入口与 DNS 查询交换：依次按 IP 字面量、`/etc/hosts`、`localhost`、DNS 服务器（UDP 优先、截断回退 TCP）返回 IPv4 地址。
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -7,13 +7,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
+use crate::resolve::dns::Dns;
 use crate::resolve::message::{self, Answer};
 use crate::resolve::system::{self, Config};
 
 const DATAGRAM: usize = 4096;
 
-/// 返回 `host` 的 IPv4 地址列表；不存在或仅有 IPv6 时返回空。
-pub(crate) async fn lookup(host: &str) -> io::Result<Vec<Ipv4Addr>> {
+/// 返回 `host` 的 IPv4 地址列表，`/etc/hosts` 里没有的问 `dns`；不存在或仅有 IPv6 时返回空。
+pub(crate) async fn lookup(host: &str, dns: Dns) -> io::Result<Vec<Ipv4Addr>> {
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => return Ok(vec![address]),
         Ok(IpAddr::V6(_)) => return Ok(Vec::new()),
@@ -26,7 +27,11 @@ pub(crate) async fn lookup(host: &str) -> io::Result<Vec<Ipv4Addr>> {
     if local(host) {
         return Ok(vec![Ipv4Addr::LOCALHOST]);
     }
-    search(host, &Config::parse(&read("/etc/resolv.conf").await)).await
+    let config = match dns.servers_for(host) {
+        Some(servers) => Config::asking(servers),
+        None => Config::parse(&read("/etc/resolv.conf").await),
+    };
+    search(host, &config).await
 }
 
 async fn read(path: &str) -> String {
@@ -217,6 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn literals_hosts_and_localhost() {
+        let lookup = |host| lookup(host, Dns::System);
         assert_eq!(lookup("192.0.2.7").await.unwrap(), [Ipv4Addr::new(192, 0, 2, 7)]);
         assert!(lookup("2001:db8::1").await.unwrap().is_empty());
         let names = ["LocalHost.", "a.localhost", "localhost.example", "notlocalhost"];
@@ -224,6 +230,19 @@ mod tests {
         assert!(lookup("localhost").await.unwrap().contains(&Ipv4Addr::LOCALHOST));
         assert_eq!(lookup("printer.localhost").await.unwrap(), [Ipv4Addr::LOCALHOST]);
         assert!(lookup("a..b").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_servers_are_asked_for_the_name_as_it_is() {
+        let (server, asked) = dns("127.0.0.1:0", |name| match name {
+            "example.com" => Reply::Found,
+            _ => Reply::Code(3),
+        })
+        .await;
+        let named = Dns::parse(&server.to_string()).unwrap();
+        assert_eq!(lookup("example.com", named).await.unwrap(), FOUND);
+        assert!(lookup("missing.example", named).await.unwrap().is_empty());
+        assert_eq!(*asked.lock(), ["example.com", "missing.example"]);
     }
 
     #[tokio::test(start_paused = true)]

@@ -14,6 +14,7 @@ use tracing::subscriber::DefaultGuard;
 
 use super::origin::Origin;
 use super::{Forward, ForwardConfig, Hole, HoleConfig, Protocol, natpmp, survey};
+use crate::resolve::Dns;
 use crate::rpc::mock::closed_addr;
 
 const PORT: u16 = 4443;
@@ -527,6 +528,7 @@ async fn a_name_with_several_addresses_is_tried_one_address_after_another() {
         interface: None,
         port: 0,
         dscp: 0,
+        dns: Dns::default(),
     };
     let connect = |remotes: Vec<SocketAddr>| async move {
         super::shared_port::connect_any(local, &remotes, "example.org").await

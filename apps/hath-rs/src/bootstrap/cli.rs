@@ -13,6 +13,7 @@ use super::config;
 use crate::fetch::Local;
 use crate::http::{LocalLimits, MetricsAccess};
 use crate::nat::{ForwardConfig, HoleConfig, Protocol};
+use crate::resolve::Dns;
 use hath_protocol::settings::{ApplyError, Settings, setting_key};
 
 const MAX_WORKER_THREADS: u16 = 1024;
@@ -92,6 +93,7 @@ pub(crate) struct Options {
     pub host: Option<Ipv4Addr>,
     pub interface: Option<&'static str>,
     pub dscp: u8,
+    dns: Dns,
     pub disable_server_header: bool,
     pub sni_strict: bool,
     pub enable_metrics: bool,
@@ -152,6 +154,7 @@ impl Options {
                 self.dscp =
                     value.parse().ok().filter(|&dscp| dscp < 64).ok_or(ApplyError::Invalid)?;
             }
+            "dns" => self.dns = Dns::parse(value).ok_or(ApplyError::Invalid)?,
             "nat_forward" => self.nat_forward = typed(value)?,
             "nat_punch" => self.nat_punch = typed(value)?,
             "nat_stun_servers" => {
@@ -233,6 +236,7 @@ impl Options {
             address: self.host.filter(|host| !host.is_unspecified()),
             interface: self.interface,
             dscp: self.dscp,
+            dns: self.dns,
         }
     }
 
@@ -249,6 +253,7 @@ impl Options {
             stun_servers: self.nat_stun_servers.clone().unwrap_or(default.stun_servers),
             keepalive_host: self.nat_keepalive_host.clone().unwrap_or(default.keepalive_host),
             dscp: self.dscp,
+            dns: self.dns,
             ..default
         }
     }
@@ -578,7 +583,9 @@ mod tests {
             (hole.dscp, hole.stun_servers, hole.keepalive_host),
             (10, vec!["a".into()], "k".into())
         );
-        assert_eq!(o.local(), Local { address: Some(host), interface: Some("eth1"), dscp: 10 });
+        let local =
+            Local { address: Some(host), interface: Some("eth1"), dscp: 10, ..Local::default() };
+        assert_eq!(o.local(), local);
         assert_eq!(o.forward(Protocol::Udp, 4443).local_address, host);
         assert_eq!(o.nat_notify_command, Some("/bin/true".into()));
         holds("nat-stun-servers = \"a, b:3479,\"", "--nat-punch --port=4443", |o, s| {
@@ -593,6 +600,19 @@ mod tests {
         holds("", "--dscp=63 --worker-threads=1024", |o, _| {
             o.dscp == 63 && o.worker_threads.map(NonZeroU16::get) == Some(1024)
         });
+
+        // 不说就问 Google 的两台；取文件和打洞问的是同样的服务器
+        let asked = |text: &str, line| {
+            let (o, _) = parsed(text, line).unwrap();
+            assert_eq!(o.local().dns, o.hole().dns);
+            o.local().dns
+        };
+        assert_eq!(asked("", ""), Dns::parse("8.8.8.8,8.8.4.4").unwrap());
+        assert_eq!(
+            asked("dns = \"1.1.1.1, 9.9.9.9:5353\"", ""),
+            Dns::parse("1.1.1.1,9.9.9.9:5353").unwrap()
+        );
+        assert_eq!(asked("dns = \"1.1.1.1\"", "--DNS=system"), Dns::System);
 
         let access = |text: &str, line| parsed(text, line).unwrap().0.metrics_access();
         assert!(matches!(access("", ""), MetricsAccess::Nobody));
@@ -632,6 +652,7 @@ mod tests {
             "--worker-threads=0 --worker-threads=many --worker-threads=1025 --worker-threads=65536",
             "--worker-threads --dscp=64 --dscp=af11 --image-proxy-port=x --sni-strict=1",
             "--enable-metrics=on --rescan-cache=no --nat-forward=2 --nat-punch=yes",
+            "--dns --dns= --dns=dns.google --dns=1.1.1.1,x --dns=1.1.1.1:0",
             "--force-background-scan=0 --disable-server-header=y --limit-upload-per-connection=x",
         ];
         for wrong in wrong.iter().flat_map(|line| line.split(' ')) {

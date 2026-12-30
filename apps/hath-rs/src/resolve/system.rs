@@ -3,8 +3,11 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-const DNS_PORT: u16 = 53;
+use crate::resolve::dns::DNS_PORT;
+
 const MAX_SERVERS: usize = 3;
+/// 指名的服务器多半隔着公网，会丢包：早点换下一台，也赶得上打洞那边 5 秒的连接时限。
+const NAMED_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 返回 `hosts` 文本中 `name` 对应的去重 IPv4 地址列表（大小写无关，忽略末尾点）。
 pub(crate) fn hosts(text: &str, name: &str) -> Vec<Ipv4Addr> {
@@ -27,7 +30,7 @@ fn bare(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
 
-/// `/etc/resolv.conf` 解析后的查询配置。
+/// 向哪些服务器、照什么规矩查询。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) servers: Vec<SocketAddr>,
@@ -38,6 +41,17 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// 只问 `servers` 这几台，名字照原样问，不添搜索后缀。
+    pub(crate) fn asking(servers: &[SocketAddr]) -> Self {
+        Self {
+            servers: servers.to_vec(),
+            search: Vec::new(),
+            ndots: 1,
+            timeout: NAMED_SERVER_TIMEOUT,
+            attempts: 2,
+        }
+    }
+
     /// 解析 `resolv.conf` 文本；未知项或格式错误字段按 glibc 规矩跳过。
     pub(crate) fn parse(text: &str) -> Self {
         let mut config = Self {

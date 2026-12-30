@@ -109,7 +109,8 @@ mod tests {
     async fn the_sockets_carry_the_dscp_mark_and_stay_on_the_address_and_interface() {
         let _heard = heard();
         let home = Ipv4Addr::new(127, 0, 0, 4);
-        let local = Local { address: Some(home), interface: Some("lo"), dscp: 10 };
+        let local =
+            Local { address: Some(home), interface: Some("lo"), dscp: 10, ..Local::default() };
         let listener = listen(local, 0).unwrap();
         let accepted = visited(&listener, home).await;
         assert_eq!(

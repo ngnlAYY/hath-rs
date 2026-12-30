@@ -27,7 +27,7 @@ mise run cross-test <目标三元组>   # 交叉编译测试并经 QEMU 运行
 cargo run --locked -p hath-rs -- --help
 ```
 
-- 发布构建是静态链接的（需本机 `libc6-dev` 或 `glibc-static`），只解析 `/etc/hosts` 与 `/etc/resolv.conf`（不依赖 NSS）。
+- 发布构建是静态链接的（需本机 `libc6-dev` 或 `glibc-static`），域名解析自己做（不依赖 NSS）：先看 `/etc/hosts`，再问 `--dns` 指名的服务器，默认是 Google 的 `8.8.8.8`、`8.8.4.4`，`--dns=system` 则问 `/etc/resolv.conf` 里的。
 - 提交前须通过 `mise run verify`。`Cargo.toml` 全局启用 `unwrap_used = "deny"` / `expect_used = "deny"`（仅测试豁免）、`unused_must_use = "deny"`、`undocumented_unsafe_blocks = "deny"`（每个 `unsafe` 块前要有 `SAFETY` 注释；`hath-protocol` 与 `hath-train` 整个禁用 `unsafe`），Clippy 与 rustdoc 警告均视为失败。
 - 注释使用中文，用户可见日志与帮助使用英文；测试只连接本机回环 mock 服务。
 

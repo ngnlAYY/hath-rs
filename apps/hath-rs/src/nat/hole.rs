@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::nat::shared_port::{self, Local};
 use crate::nat::stun;
+use crate::resolve::Dns;
 
 const STUN_SERVERS: [&str; 11] = [
     "fwa.lifesizecloud.com",
@@ -45,11 +46,18 @@ pub(crate) struct HoleConfig {
     pub(crate) keepalive_host: String,
     pub(crate) keepalive_interval: Duration,
     pub(crate) dscp: u8,
+    pub(crate) dns: Dns,
 }
 
 impl HoleConfig {
     pub(crate) fn local(&self, port: u16) -> Local {
-        Local { address: self.local_address, interface: self.interface, port, dscp: self.dscp }
+        Local {
+            address: self.local_address,
+            interface: self.interface,
+            port,
+            dscp: self.dscp,
+            dns: self.dns,
+        }
     }
 }
 
@@ -63,6 +71,7 @@ impl Default for HoleConfig {
             keepalive_host: "www.baidu.com".to_owned(),
             keepalive_interval: Duration::from_secs(15),
             dscp: 0,
+            dns: Dns::default(),
         }
     }
 }

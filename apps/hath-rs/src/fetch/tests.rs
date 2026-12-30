@@ -361,7 +361,12 @@ async fn https_direct_tunnel_socks_and_unknown_issuer() {
 async fn connections_carry_the_local_settings() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let local = Local { address: Some(Ipv4Addr::LOCALHOST), interface: Some("lo"), dscp: 12 };
+    let local = Local {
+        address: Some(Ipv4Addr::LOCALHOST),
+        interface: Some("lo"),
+        dscp: 12,
+        ..Local::default()
+    };
     let fetcher = Fetcher::new(Some(&format!("http://127.0.0.1:{port}")), local).unwrap();
     let tos = |stream: TcpStream| {
         TcpSocket::from_std_stream(stream.into_std().unwrap()).tos_v4().unwrap()

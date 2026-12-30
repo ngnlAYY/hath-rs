@@ -55,6 +55,8 @@
 #image-proxy-type = "socks"
 # 可选：image-proxy-host 代理端口，默认 socks=1080 / http=8080。
 #image-proxy-port = 1080
+# 可选：逗号分隔的 DNS 服务器 地址[:端口]，或 system（用 /etc/resolv.conf 里的）；/etc/hosts 总是先查，不带点的名字总是问系统的。默认 8.8.8.8,8.8.4.4（Google）。
+#dns = "1.1.1.1,9.9.9.9"
 # 可选：出入站连接 DSCP 标记（1-63），默认 0。
 #dscp = 10
 

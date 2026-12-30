@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 use crate::nat::origin;
-use crate::resolve::lookup;
+use crate::resolve::{Dns, lookup};
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const BACKLOG: u32 = 1024;
@@ -21,6 +21,7 @@ pub(crate) struct Local {
     pub(crate) interface: Option<&'static str>,
     pub(crate) port: u16,
     pub(crate) dscp: u8,
+    pub(crate) dns: Dns,
 }
 
 fn socket(local: Local) -> io::Result<TcpSocket> {
@@ -47,7 +48,7 @@ pub(crate) async fn connect(
     default_port: u16,
 ) -> io::Result<TcpStream> {
     let connecting = async {
-        let remotes = resolve(target, default_port).await?;
+        let remotes = resolve(target, default_port, local.dns).await?;
         connect_any(local, &remotes, target).await
     };
     timeout(CONNECT_LIMIT, connecting).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
@@ -97,7 +98,7 @@ fn made_up(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, ..]))
 }
 
-async fn resolve(target: &str, default_port: u16) -> io::Result<Vec<SocketAddr>> {
+async fn resolve(target: &str, default_port: u16, dns: Dns) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = match target.rsplit_once(':') {
         Some((host, port)) => (
             host,
@@ -106,6 +107,6 @@ async fn resolve(target: &str, default_port: u16) -> io::Result<Vec<SocketAddr>>
         ),
         None => (target, default_port),
     };
-    let addresses = lookup(host).await?;
+    let addresses = lookup(host, dns).await?;
     Ok(addresses.into_iter().map(|address| SocketAddr::from((address, port))).collect())
 }
